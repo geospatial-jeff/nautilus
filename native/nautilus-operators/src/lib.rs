@@ -16,13 +16,13 @@
 
 mod collect;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::util::display::array_value_to_string;
 use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, Place, ReductionSpec, StateCost};
-use nautilus_core::telemetry::{Tier, Value};
+use nautilus_core::telemetry::{InstanceRecorder, Tier, Value};
 use nautilus_core::{
     Chunk, Column, Decoder, Encoded, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result,
     STRIP_CELLS, Shape, Sink, Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
@@ -344,19 +344,17 @@ struct Keeper {
 }
 
 impl Keeper {
-    /// Records that these groups have closed. `made` has the group and the rows of each that had any cell.
-    fn record(&self, closed: &[usize], made: &[(usize, u64)], mark: Rank, out: &dyn Out) {
-        let Some(recorder) = out.recorder() else { return };
+    /// Records that these groups have closed, each with the rows of its result.
+    fn record(&self, closed: BTreeMap<usize, u64>, mark: Rank, recorder: &InstanceRecorder) {
         recorder.closed(self.output, closed.len() as u64);
         recorder.holds_state(self.shares.reduction.state_bytes());
-        for &group in closed {
+        for (group, rows) in closed {
             recorder.event(Tier::CountersPlusEvents, "group.closed", || {
                 let key = |(name, values): &(String, ArrayRef)| {
                     let value = array_value_to_string(values, group).unwrap_or_default();
                     format!("{name}={value}")
                 };
                 let keys: Vec<_> = self.spec.group_keys.iter().map(key).collect();
-                let rows = made.iter().find(|(of, _)| *of == group).map_or(0, |(_, rows)| *rows);
                 let mut fields: Vec<(_, Value)> = vec![
                     ("output", self.output.into()),
                     ("group", group.into()),
@@ -393,15 +391,17 @@ impl Operator for Keeper {
     }
 
     fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        let closed: Vec<_> = self.shares.closing(mark).collect();
-        let mut made = vec![];
+        // Before they close. A group that got no cell has no result, and closes too.
+        let mut closed = out.recorder().map(|_| self.shares.closing(mark).map(|group| (group, 0)).collect());
         for state in self.shares.close(mark, out)? {
             let group = state.group as usize;
             let part = Payload::Result(self.shares.reduction.finish(state)?);
-            made.push((group, part.rows()));
+            closed.iter_mut().for_each(|closed: &mut BTreeMap<_, _>| _ = closed.insert(group, part.rows()));
             out.send(To::Any { stage: ENCODE }, self.output, part)?;
         }
-        self.record(&closed, &made, mark, out);
+        if let (Some(recorder), Some(closed)) = (out.recorder(), closed) {
+            self.record(closed, mark, recorder);
+        }
         Ok(())
     }
 }
