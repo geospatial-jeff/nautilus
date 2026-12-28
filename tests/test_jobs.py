@@ -208,7 +208,8 @@ def test_season(season: pathlib.Path, tmp_path: pathlib.Path, frames: list[list[
     assert frames == [[]]
 
 
-@pytest.mark.parametrize("season", [400], indirect=True)
+# With 0.4 s an answer, Ctrl-C falls into the run; with 5 s, into the reading of the headers.
+@pytest.mark.parametrize("season", [400, 5000], indirect=True)
 def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
     sent: list[float] = []
 
@@ -216,7 +217,6 @@ def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
         sent.append(time.monotonic())
         os.kill(os.getpid(), signal.SIGINT)
 
-    # The headers take 0.4 s and the first tiles as long, so this falls into the run.
     threading.Timer(0.6, interrupt).start()
     with pytest.raises(KeyboardInterrupt):
         load("season/engine_job").main()
