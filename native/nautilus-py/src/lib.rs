@@ -29,7 +29,7 @@ static ALLOCATOR: nautilus_runtime::allocator::Allocator = nautilus_runtime::all
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Raster, explain, hand_built, raster, run};
+    use super::{Raster, explain, raster, run};
 }
 
 /// The table per output, and the report.
@@ -48,22 +48,6 @@ fn run<'py>(
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let options = Options { threads, memory };
     finish(py, |cancel| nautilus_engine::run(document, &constants, options, cancel))
-}
-
-/// Runs a plan that is written by hand in `nautilus-engine/src/hand_built.rs`.
-#[pyfunction]
-#[pyo3(signature = (job, arguments, constants, threads, memory))]
-fn hand_built<'py>(
-    py: Python<'py>,
-    job: &str,
-    arguments: &str,
-    constants: Vec<Bound<'py, PyAny>>,
-    threads: Option<usize>,
-    memory: Option<u64>,
-) -> PyResult<Outcome<'py>> {
-    let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let options = Options { threads, memory };
-    finish(py, |cancel| nautilus_engine::run_hand_built(job, arguments, &constants, options, cancel))
 }
 
 /// What the planner decides for a plan.
