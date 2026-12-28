@@ -4,14 +4,10 @@
 //! The planner ([`planner`]) takes all decisions, and everything that can be wrong with a computation is an error
 //! there, before the first split is read and before an output is created. What comes after it only carries out the
 //! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain`] prints the same plan and stops there.
-//!
-//! [`hand_built`] has the plans of two target jobs, with which the planner's are compared.
 
 mod explain;
-pub mod hand_built;
 mod memory;
 mod names;
-mod old_order;
 pub mod order;
 pub mod planner;
 
@@ -69,22 +65,14 @@ pub fn run(
     execute(planned, store, limits, cancel)
 }
 
-/// Runs a job of [`hand_built`]. `arguments` is a JSON object, which the job describes.
-pub fn run_hand_built(
-    job: &str,
-    arguments: &str,
-    constants: &[Constant],
-    options: Options,
-    cancel: &mut dyn FnMut() -> bool,
-) -> Result<Report> {
-    let (store, limits) = (Store::new(REQUESTS), options.limits()?);
-    let physical = hand_built::plan(job, arguments, constants, &store, limits.threads)?;
-    execute(Planned { physical, leader: order::Leader::Source }, store, limits, cancel)
-}
-
 /// What [`run`] would do with the same arguments, as text. Reads headers and footers but no data, and creates no
 /// output. A limit that is too small is no error here, because the text says what the run needs.
-pub fn explain(
+pub fn explain(document: &str, constants: &[Constant], options: Options) -> Result<String> {
+    explain_with_cancel(document, constants, options, &mut || false)
+}
+
+/// As [`explain`], with `cancel` as in [`run`].
+pub fn explain_with_cancel(
     document: &str,
     constants: &[Constant],
     options: Options,
