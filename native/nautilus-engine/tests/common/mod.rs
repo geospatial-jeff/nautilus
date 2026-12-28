@@ -135,7 +135,7 @@ pub fn document(name: &str) -> Value {
 }
 
 pub fn plan(document: &Value, constants: &[Constant], files: &Files, instances: usize) -> Result<PhysicalPlan> {
-    planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances)
+    Ok(planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances)?.physical)
 }
 
 /// The season as `benchmarks/targets/season` has it, but of invented tile sizes: images of 10,980 x 10,980 pixels of

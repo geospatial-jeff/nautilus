@@ -24,13 +24,22 @@ use nautilus_parquet::{FileWriter, Files};
 use nautilus_zarr::GroupWriter;
 
 use crate::names::{self, Grouping, Meaning, Names};
-use crate::order;
+use crate::order::{self, Leader};
 
 /// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
 const WIDEST_RANGE: i64 = 1 << 22;
 
-/// Plans for this many instances of the scan. Reads headers through `fetch`.
-pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: usize) -> Result<PhysicalPlan> {
+/// A plan that can run, and what `explain` has to know beside it.
+#[derive(Debug)]
+pub struct Planned {
+    /// The plan.
+    pub physical: PhysicalPlan,
+    /// Who decided the order of its splits.
+    pub leader: Leader,
+}
+
+/// Plans for this many instances of the scan. Reads headers through `fetch` and creates nothing.
+pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: usize) -> Result<Planned> {
     let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
     let node = &plan.nodes[names::source_of(plan, first.input)];
     if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
@@ -63,12 +72,13 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
 
     let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft, instances));
     let mut outputs = outputs.collect::<Result<Vec<_>>>()?;
-    order::arrange(&mut splits, &mut outputs, grid.blocks(), instances)?;
+    let leader = order::arrange(&mut splits, &mut outputs, grid.blocks(), instances)?;
     let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
     let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
     let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
     drop(planner);
-    Ok(PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state })
+    let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state };
+    Ok(Planned { physical, leader })
 }
 
 fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Arc<dyn Source>> {

@@ -5,7 +5,6 @@
 //! compares what they need, instead of guessing from the shape of the plan.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::compute::{cast, take};
@@ -84,35 +83,41 @@ fn follows(last: &Split, next: &Split, grid: &BlockGrid) -> bool {
     last.item == next.item && to == from + 1 && row(from) == row(to) && next.reads_of(0).all(touch)
 }
 
+/// Whose groups the order of the splits brings together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leader {
+    /// Nobody's: the order is that of the source, item after item.
+    Source,
+    /// Those of this output.
+    Output(usize),
+}
+
 /// Orders the splits, and sets the closing ranks of all outputs to match.
 ///
 /// The orders tried are that of the source, item after item, and for each output the one that brings each of its
 /// groups together and, within a group, each row of blocks. The one that needs the fewest bytes at once wins; among
 /// equals the first, because the source's order reads every file from front to back.
-pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32, instances: usize) -> Result<()> {
-    let mut orders: Vec<Option<Arc<[u32]>>> = vec![None];
-    orders.extend(outputs.iter().map(|output| Some(output.reduction.group_of_item.clone())));
-    let mut best = (u64::MAX, 0);
-    for (number, order) in orders.iter().enumerate() {
-        sort(splits, order.as_deref());
+pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32, instances: usize) -> Result<Leader> {
+    let mut best = (Leader::Source, u64::MAX);
+    for leader in std::iter::once(Leader::Source).chain((0..outputs.len()).map(Leader::Output)) {
+        sort(splits, outputs, leader);
         close(splits, outputs, blocks);
         let needed = largest(splits, &nautilus_operators::state_costs(outputs, splits, instances)?).needed();
-        if needed < best.0 {
-            best = (needed, number);
+        if needed < best.1 {
+            best = (leader, needed);
         }
     }
-    sort(splits, orders[best.1].as_deref());
+    sort(splits, outputs, best.0);
     close(splits, outputs, blocks);
-    Ok(())
+    Ok(best.0)
 }
 
-fn sort(splits: &mut [Split], group_of_item: Option<&[u32]>) {
-    match group_of_item {
-        None => splits.sort_unstable_by_key(|split| (split.item, split.blocks[0])),
-        Some(group) => {
-            splits.sort_unstable_by_key(|split| (group[split.item as usize], split.blocks[0], split.item));
-        }
-    }
+fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
+    let Leader::Output(at) = leader else {
+        return splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
+    };
+    let group = &outputs[at].reduction.group_of_item;
+    splits.sort_unstable_by_key(|split| (group[split.item as usize], split.blocks[0], split.item));
 }
 
 /// Sets when each group closes, given the splits in rank order: with the last split that can add to it.
