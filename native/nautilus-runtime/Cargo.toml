@@ -1,0 +1,23 @@
+[package]
+name = "nautilus-runtime"
+description = "Threads, tickets, advances, fetching, the memory limit and the allocator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+nautilus-store.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+libc.workspace = true
+mimalloc.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

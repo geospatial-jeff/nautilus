@@ -1,0 +1,17 @@
+[package]
+name = "nautilus-operators"
+description = "Turns a physical plan into the instances of the four stages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+nautilus-expr.workspace = true
+nautilus-reduce.workspace = true
+arrow.workspace = true
