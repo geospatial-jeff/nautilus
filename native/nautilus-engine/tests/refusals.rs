@@ -144,6 +144,7 @@ fn every_refusal_names_what_is_wrong() {
         |columns: Value, rasters: Value| json!({"select": {"input": 0, "columns": columns, "rasters": rasters}});
     let field = |constant: usize| json!([{"name": "field", "constant": constant}]);
     let images = |bands: &[&str], window| inputs.images(bands, window);
+    let to = |path: &str| json!({"input": 1, "sink": {"write_parquet": {"path": path}}});
 
     let cases: Vec<Case> = vec![
         // Keys.
@@ -323,6 +324,13 @@ fn every_refusal_names_what_is_wrong() {
             vec![inputs.parquet(1), inputs.parquet(1)],
             Invalid,
             &["two outputs", "out/table.parquet"],
+        ),
+        (
+            "two outputs to one file, by two paths",
+            vec![inputs.rows(), count(0, &["narrow"])],
+            vec![to("table.parquet"), to(std::env::current_dir().unwrap().join("table.parquet").to_str().unwrap())],
+            Invalid,
+            &["two outputs", "/table.parquet"],
         ),
     ];
     for (name, nodes, outputs, kind, parts) in cases {
