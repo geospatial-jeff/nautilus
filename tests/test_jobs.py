@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Iterator
 from types import CodeType, ModuleType
 from typing import Any
@@ -25,7 +26,8 @@ import rasterio
 import rasterio.transform
 import zarr
 
-from nautilus import _native
+import nautilus as nt
+from nautilus import _native, col
 
 TARGETS = pathlib.Path(__file__).parents[1] / "benchmarks/targets"
 
@@ -67,18 +69,14 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """Gets, for every plan that the engine runs during the test, the Python frames that ran meanwhile."""
     during: list[list[str]] = []
 
-    def count(name: str) -> None:
-        real = getattr(_native, name)
+    real = _native.run
 
-        def counted(*arguments: Any) -> Any:
-            results = []
-            during.append(python_frames_during(lambda: results.append(real(*arguments))))
-            return results[0]
+    def counted(*arguments: Any) -> Any:
+        results = []
+        during.append(python_frames_during(lambda: results.append(real(*arguments))))
+        return results[0]
 
-        monkeypatch.setattr(_native, name, counted)
-
-    count("run")
-    count("hand_built")
+    monkeypatch.setattr(_native, "run", counted)
     return during
 
 
@@ -185,6 +183,18 @@ def season(
         serving.terminate()
 
 
+def cube(folder: pathlib.Path) -> str:
+    """A Zarr group with float32 cells over time, latitude and longitude, and those cells at ``cells.npy``."""
+    cells = np.random.default_rng(4).normal(280, 10, (6, 8, 12)).astype("float32")
+    group = zarr.open_group(folder / "cube.zarr", mode="w")
+    names = ("time", "latitude", "longitude")
+    for name, size in zip(names, cells.shape, strict=True):
+        group.create_array(name, data=np.arange(size) / 2, dimension_names=(name,))
+    group.create_array("temperature", data=cells, chunks=(1, 4, 6), dimension_names=names)
+    np.save(folder / "cells.npy", cells)
+    return str(folder / "cube.zarr")
+
+
 def test_season(season: pathlib.Path, tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
     expected = tmp_path / "expected"
     expected.mkdir()
@@ -211,4 +221,50 @@ def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
     with pytest.raises(KeyboardInterrupt):
         load("season/engine_job").main()
     assert time.monotonic() - sent[0] < 1
+    assert list(season.iterdir()) == []
+
+
+@pytest.mark.xfail(reason="waits for nautilus-reduce")
+def test_the_mean_of_every_cell_over_time_is_an_array(tmp_path: pathlib.Path) -> None:
+    source = cube(tmp_path)
+    cells = nt.read_zarr(source).filter(col("temperature") > 275)
+    grouped = cells.group_by("latitude", "longitude")
+    result = grouped.agg(warmest=col("temperature").max(), n=nt.count())
+    nt.run([result.write_zarr(tmp_path / "out.zarr")], threads=2)
+    expected = np.load(tmp_path / "cells.npy")
+    expected[expected <= 275] = np.nan
+    out = zarr.open_group(tmp_path / "out.zarr", mode="r")
+    np.testing.assert_array_equal(out["warmest"], np.nanmax(expected, axis=0))
+    np.testing.assert_array_equal(out["n"], np.isfinite(expected).sum(axis=0))
+
+
+def test_dimensions_that_only_the_store_knows(tmp_path: pathlib.Path) -> None:
+    cells, warmest = nt.read_zarr(cube(tmp_path)), col("temperature").max()
+    with pytest.raises(ValueError, match="^group_by: there is no column latitud"):
+        cells.group_by("latitud").agg(warmest=warmest).collect()
+    labels = nt.raster(np.zeros((8, 11), np.int32))
+    with pytest.raises(ValueError, match="^select: .*8 x 11.*8 x 12"):
+        cells.select("temperature", f=labels).group_by("f").agg(warmest=warmest).collect()
+    with pytest.raises(ValueError, match="^write_zarr: .*latitude, longitude"):
+        nt.run([cells.group_by("latitude").agg(warmest=warmest).write_zarr(tmp_path / "out")])
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_mistake_in_a_season_costs_no_more_than_the_headers(season: pathlib.Path) -> None:
+    scenes = json.loads(pathlib.Path(os.environ["SEASON_MANIFEST"]).read_text())["scenes"]
+    address = os.environ["SEASON_BASE_URL"]
+    red = [f"{address}/{scene['bands']['red']['key']}" for scene in scenes]
+    table = pa.table({"month": [scene["month"] for scene in scenes], "red": red})
+
+    def largest(window: nt.Window, value: nt.Expr) -> None:
+        images = nt.read_cog(table, bands=["red"], window=window, align_to="red")
+        pixels = images.select("month", value=value).group_by("month")
+        nt.run([pixels.agg(largest=col("value").max()).write_parquet(season / "out.parquet")])
+
+    with pytest.raises(ValueError, match="^select: value: .*uint16 and float32"):
+        largest(nt.Window(0, 0, 256, 256), col("red") + col("red").cast("float32"))
+    with pytest.raises(ValueError, match="^read_cog: .*window"):
+        largest(nt.Window(1024, 0, 1280, 256), col("red"))
+    with urllib.request.urlopen(f"{address.removesuffix('/sentinel-cogs')}/_report") as response:
+        assert json.load(response)["requests"] == 2 * len(scenes)
     assert list(season.iterdir()) == []

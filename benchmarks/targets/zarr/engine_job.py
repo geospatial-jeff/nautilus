@@ -1,13 +1,12 @@
 # Owner: package 2 (Python API and binding).
-"""Mean per latitude with nautilus, from the plan written by hand in the engine."""
-
-import json
+"""Mean per latitude with nautilus."""
 
 import pyarrow as pa
 
-from nautilus import _native
+import nautilus as nt
+from nautilus import col
 
 
 def job(source: str) -> pa.Table:
-    tables, _ = _native.hand_built("zarr", json.dumps({"path": source}), [], 8, None)
-    return pa.table(tables[0])
+    means = nt.read_zarr(source).group_by("latitude").agg(mean=col("temperature").mean())
+    return means.collect(threads=8)

@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import pyarrow as pa
@@ -104,16 +104,46 @@ def test_what_cannot_run_is_refused_before_the_run(rows: tuple[str, pa.Table]) -
     source, _ = rows
     with pytest.raises(MemoryError):
         totals(source).collect(memory="1MB")
-    with pytest.raises(ValueError, match="there is no column nothing"):
-        nt.read_parquet(source).group_by("key").agg(n=col("nothing").count()).collect()
-    with pytest.raises(NotImplementedError, match="value"):
-        nt.read_parquet(source).group_by("value").agg(n=col("key").count()).collect()
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="read_parquet: "):
         totals(source + "/none").collect()
+
+
+# What only the files can tell: the mistake, the exception and its message, which begins with the verb.
+table, value, key = nt.read_parquet, col("value"), col("key")
+MISTAKES: list[tuple[Callable[[str], nt.Dataset | nt.Grouped], type[Exception], str]] = [
+    (lambda source: table(source).filter(col("vlue") > 0), ValueError, "filter: there is no column vlue; the columns are unused, value, key"),
+    (lambda source: table(source).filter(value), ValueError, "filter: "),
+    (lambda source: table(source).filter(key | (value > 0)), ValueError, "filter: "),
+    (lambda source: table(source).select("key", "ky"), ValueError, "select: there is no column ky"),
+    (lambda source: table(source).select("key", a=key + col("unused")), ValueError, "select: a: .*int64 and int32"),
+    # TODO key * 0.5, once the planner uses the types of nautilus-expr.
+    (lambda source: table(source).group_by("ky"), ValueError, "group_by: there is no column ky"),
+    (lambda source: table(source).group_by("value"), NotImplementedError, "group_by: the key value of type float64"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("mistake", "exception", "message"), MISTAKES)
+def test_a_mistake_that_the_files_show_names_its_verb_before_data_is_read(
+    rows: tuple[str, pa.Table],
+    mistake: Callable[[str], nt.Dataset | nt.Grouped],
+    exception: type[Exception],
+    message: str,
+) -> None:
+    source, _ = rows
+    # Without its data every file still opens, and reading any of it would be another error.
+    for path in pathlib.Path(source).iterdir():
+        content = path.read_bytes()
+        footer = int.from_bytes(content[-8:-4], "little") + 8
+        path.write_bytes(b"PAR1" + b"\xff" * (len(content) - footer - 4) + content[-footer:])
+    wrong = mistake(source)
+    if isinstance(wrong, nt.Dataset):
+        wrong = wrong.group_by("key")
+    with pytest.raises(exception, match=f"^{message}"):
+        wrong.agg(n=nt.count()).collect()
 
 
 def test_explain_names_columns_and_keys(rows: tuple[str, pa.Table], tmp_path: pathlib.Path) -> None:
     source, _ = rows
     text = nt.explain([totals(source).write_parquet(tmp_path / "out.parquet")], threads=2)
-    assert "columns key, value" in text and "9 splits, 2 threads" in text
+    assert all(name in text for name in ("key", "total", "9 splits", "2 threads", "out.parquet"))
     assert not (tmp_path / "out.parquet").exists()
