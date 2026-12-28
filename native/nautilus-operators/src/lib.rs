@@ -19,7 +19,7 @@ use arrow::array::RecordBatch;
 use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, Place, StateCost};
 use nautilus_core::{
     Chunk, Column, Decoder, Encoded, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result,
-    STRIP_CELLS, Sink, Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
+    STRIP_CELLS, Shape, Sink, Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
 };
 
 pub use collect::Collect;
@@ -248,9 +248,22 @@ impl Pixels {
             return None;
         }
 
-        let Pixels { selected, columns } = std::mem::take(self);
+        let Pixels { mut selected, mut columns } = std::mem::take(self);
         let mut shape = of.shape;
         shape[along] = (cells / step) as u32;
+        // Clouds cover whole pieces: the filter drops every cell of a quarter of the season's. One cell of such a piece
+        // still goes to the owner. If none did, a block that is dropped whole would be absent from the result, where
+        // it has to be there with counts of 0.
+        if let Some(kept) = selected.as_mut().filter(|kept| !kept.contains(&1)) {
+            shape = Shape::ones(shape.len());
+            kept.truncate(1);
+            for (values, valid) in &mut columns {
+                let mut first = Values::with_capacity(values.value_type(), 1);
+                first.extend(&values.slice(0..1));
+                *values = first;
+                valid.iter_mut().for_each(|valid| valid.truncate(1));
+            }
+        }
         let whole = |(values, valid): (_, Option<Vec<u8>>)| Column {
             valid: valid.map(Into::into),
             ..Column::dense(values, shape.len())

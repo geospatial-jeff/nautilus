@@ -291,6 +291,14 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool) {
     }
     if names.len() > 2 {
         assert_eq!(found[1], found[2], "owners and scan");
+        // Also a block in which the filter dropped every cell.
+        let group = |split: &Split| world.group_of_item[split.item as usize];
+        let read = world.splits.iter().flat_map(|split| split.blocks.iter().map(move |&block| (group(split), block)));
+        let written = kept[1].parts.iter().map(|part| match part {
+            ResultData::Block { group, block, .. } => (*group, *block),
+            ResultData::Table(_) => panic!("owners give blocks"),
+        });
+        assert_eq!(written.collect::<BTreeSet<_>>(), read.collect(), "a block for each that was read");
     }
 }
 
