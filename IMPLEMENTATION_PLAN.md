@@ -6,18 +6,21 @@ for tickets, state and memory.
 ## Goal of this prototype
 
 Three jobs, timed and checked by `benchmarks/targets/`. "Needed" is what a short program reaches in the same round,
-so always compare inside one round. "Probe" is a program written for that one job before the engine existed.
+so always compare inside one round. "Probe" is a program on the planned runtime, written for these jobs only.
 
-| Line | Needed | Probes | Engine |
+| Line | Needed | Probe | Engine |
 |---|---|---|---|
-| 1. Season, scale M, 25 and 100 ms a request | control / 1.5: 8.3 and 10.2 s; peak RSS at most 2.2 GB at `memory="2GB"` | 3.9 and 4.2 s at 1.2 GB | not built |
-| 2. Parquet, sum and count by key, 8 threads | DuckDB: 993M rows/s | 1,279 to 1,690M | not built |
-| 3. Zarr, mean per latitude, 8 threads | numpy loop: 1,130M cells/s | 1,370 to 1,475M | not built |
+| 1. Season, scale M, 25 and 100 ms a request | control / 1.5: 8.3 and 10.2 s; peak RSS at most 2.2 GB at `memory="2GB"` | 4.3 and 4.4 s at 1.1 GB | not built |
+| 2. Parquet, sum and count by key, 8 threads | DuckDB: 993M rows/s | 1,620M | not built |
+| 3. Zarr, mean per latitude, 8 threads | numpy loop: 1,130M cells/s | 1,360M | not built |
 | 4. No Python on the data path | no Python frame between start and result | | not built |
 
 Work that moves none of these lines is not done before they hold.
 
 ## Step 1: the skeleton · next, one agent
+
+At its end all three jobs run through the contracts below, with the probe's code behind them. Each package of step 2
+then replaces one working part and can run its real job from its first hour.
 
 ### Remove the Python engine
 
@@ -25,9 +28,10 @@ Work that moves none of these lines is not done before they hold.
 
 | Fate | Paths |
 |---|---|
-| Deleted | everything in `src/nautilus/`, `tests/`, `examples/`, `conformance/`, `deploy/`, `overrides/`; `docs/` except the two `nautilus-lockup*.svg`; `benchmarks/geospatial/`, `benchmarks/baseline.json`; `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `mkdocs.yml`, `PERFORMANCE_CHANGELOG.md`; the workflows `bench-pinned`, `bench-rebaseline`, `compose`, `docs` |
-| Rewritten | `README.md` (what runs today, and nothing else), `pyproject.toml`, `.github/workflows/ci.yml`, `.gitignore` |
-| Unchanged | `benchmarks/targets/`; `infra/`, which describes a machine and not the engine; `CLAUDE.md` and `.claude/`, which are the owner's. Their examples name deleted files, and `perf-loop` describes deleted commands: the owner decides |
+| Deleted | everything in `src/nautilus/`, `tests/`, `examples/`, `conformance/`, `deploy/`, `overrides/`; `docs/` except the two `nautilus-lockup*.svg`; `benchmarks/geospatial/`, `benchmarks/baseline.json`; `infra/`, whose only purpose is the benchmark gate of the old engine; `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `mkdocs.yml`, `PERFORMANCE_CHANGELOG.md`; the workflows `bench-pinned`, `bench-rebaseline`, `compose`, `docs` |
+| Rewritten | `README.md` (what runs today, and nothing else), `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, `.gitignore` |
+| Unchanged | `benchmarks/targets/`, `.python-version` |
+| The owner decides | `CLAUDE.md` and `.claude/`: their examples name deleted files, and `perf-loop` describes deleted commands |
 
 `src/nautilus/` becomes the definition API: typed Python that builds a plan, and the compiled module
 `nautilus._native`. It has no runtime, no command line and no operator classes.
@@ -36,13 +40,14 @@ Work that moves none of these lines is not done before they hold.
 
 | Crate | Its job | May use |
 |---|---|---|
-| `nautilus-core` | the plan format and the contracts below; no behaviour | arrow, serde |
-| `nautilus-runtime` | threads, tickets, advances, saves, fetching, the memory limit, the allocator | core, store |
+| `nautilus-core` | the plan format, the physical plan and the contracts below; no behaviour | arrow, serde |
+| `nautilus-runtime` | threads, tickets, advances, fetching, the memory limit, the allocator | core, store |
 | `nautilus-store` | byte ranges from HTTP, object stores and local files | core |
 | `nautilus-expr` | compiles expressions to kernels and runs them over strips | core |
 | `nautilus-reduce` | the state layouts of `group_by` | core |
+| `nautilus-operators` | turns a physical plan into the instances of the four stages: scan, state, encode, sink | core, expr, reduce |
 | `nautilus-cog`, `nautilus-zarr`, `nautilus-parquet` | one format each, reading and writing | core |
-| `nautilus-engine` | the planner; builds the operators and calls the runtime | all above |
+| `nautilus-engine` | the planner, `explain`, and the call that runs a plan | all above |
 | `nautilus-py` | the binding; sets the global allocator | engine, pyo3 |
 
 A test reads `cargo metadata` and fails if any crate but `nautilus-py` depends on pyo3. The skeleton declares every
@@ -51,77 +56,131 @@ version parquet uses), crossbeam-channel 0.5, mimalloc 0.1, pyo3 0.30.1, pyo3-ar
 
 ### Contracts, in `nautilus-core`
 
-The skeleton may correct these while it makes them compile; the committed crate then counts, not this list. The doc
-comments in the crate carry the full contract, `DESIGN.md`'s three rules for tickets included.
+The skeleton may correct these while it makes the three jobs run through them; the committed crate then counts, not
+this list. The doc comments in the crate carry the full contract, `DESIGN.md`'s three rules for tickets included.
+
+What moves:
 
 ```rust
 pub type Rank = u64;                       // place of a split in the order of a run
-
 pub struct Split {
     pub item: u32,                         // row of the item table (a scene, a time step, a row group)
     pub blocks: Vec<BlockId>,              // neighbours, fetched together
     pub reads: Vec<ReadRange>,             // object and byte range; the store joins those that touch
-    pub decoded_bytes: u64,                // what the plan keeps of all blocks
+    pub decoded_bytes: u64,                // what the plan keeps of all blocks, the filter mask included
 }
+pub struct Chunk<'a> {                     // cells of one block, or of a part of it
+    pub item: u32, pub block: BlockId,
+    pub offset: Shape,                     // the first cell, counted from the first cell of the block
+    pub shape: Shape,
+    pub selected: Option<Cow<'a, [u8]>>,   // the filter, one byte per cell; None keeps all. Never folded into `valid`
+    pub columns: Vec<Column<'a>>,
+}
+pub struct Column<'a> {
+    pub values: Values<'a>,                // a typed slice, borrowed or owned
+    pub valid: Option<Cow<'a, [u8]>>,      // one byte per value, 0 is missing; None if nothing can be missing
+    pub repeat: Shape,                     // cells of the chunk per value: 2 x 2 for a half-resolution band
+}
+pub struct Strip<'a> {                     // about 1,024 cells in one row of the last dimension
+    pub chunk: &'a Chunk<'a>,              // where they are
+    pub cells: Range<usize>,
+    pub selected: Option<&'a [u8]>,
+    pub columns: &'a [Column<'a>],         // one value per cell
+}
+pub struct State {                         // what has been folded of one group: a mean is still a sum and a count
+    pub group: u32, pub block: Option<BlockId>, pub columns: Vec<Values<'static>>, pub lease: Lease,
+}
+pub struct ResultPart { pub data: ResultData, pub lease: Lease }   // finished: a mean is a mean
+pub enum ResultData {
+    Table(RecordBatch),                    // keys as columns; groups without rows are absent
+    Block { group: u32, block: BlockId, shape: Shape, columns: Vec<Column<'static>> },
+}
+pub enum Encoded { Written { name: String, bytes: u64 }, Table(RecordBatch) }
+pub struct Lease;                          // bytes that closed state had paid; given back when it is dropped
+```
+
+Who does the work:
+
+```rust
 pub trait Source: Send + Sync {
     fn schema(&self) -> &DatasetSchema;    // per column: name, type, the dimensions it varies along
-    fn grid(&self) -> &BlockGrid;
-    fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>>;       // one block each; the planner orders and joins
-    fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>>; // one per thread, reuses its buffers
+    fn grid(&self) -> &BlockGrid;          // blocks are clipped to the window
+    fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>>;        // one block each; the planner orders and joins
+    fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>>; // one per scan instance, reuses its buffers
 }
 pub trait Decoder: Send {
     /// `bytes[i]` is what `split.reads[i]` names. `each` gets one block, or part of one, at a time.
     fn decode(&mut self, split: &Split, bytes: &[Bytes], each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>) -> Result<()>;
 }
-pub struct Chunk<'a> { pub item: u32, pub block: BlockId, pub shape: Shape, pub columns: Vec<Column<'a>> }
-pub struct Column<'a> {
-    pub values: Values<'a>,                // a typed slice, borrowed or owned
-    pub valid: Option<Cow<'a, [u8]>>,      // one byte per value, 0 is missing
-    pub repeat: Shape,                     // cells of the chunk per value: 2 x 2 for a half-resolution band
+pub trait Program: Send {                  // the compiled expressions of all outputs; one per scan instance
+    /// Calls `each` with the number of an output and a strip of its columns, after its filter.
+    fn run(&mut self, chunk: &Chunk<'_>, each: &mut dyn FnMut(usize, &Strip<'_>) -> Result<()>) -> Result<()>;
 }
-pub struct Strip<'a> {                     // what a compiled expression hands to a reduction
-    pub chunk: &'a Chunk<'a>,
-    pub cells: Range<usize>,
-    pub selected: Option<&'a [u8]>,        // the filter; one byte per cell
-    pub columns: &'a [Column<'a>],
-}
-
-pub trait Reduction: Send {
+pub trait Reduction: Send {                // built by `nautilus-reduce` from a `ReductionSpec`
     fn update(&mut self, strip: &Strip<'_>) -> Result<()>;
-    fn merge(&mut self, partial: Partial) -> Result<()>;
-    fn close(&mut self, mark: Rank) -> Result<Vec<Partial>>;        // takes out the groups that `mark` closes
+    fn merge(&mut self, state: State) -> Result<()>;
+    fn close(&mut self, mark: Rank) -> Result<Vec<State>>;          // takes out the groups that `mark` closes
+    fn finish(&self, state: State) -> Result<ResultPart>;           // only owners and mergers call this
     fn state_bytes(&self) -> u64;
-    fn save(&self, out: &mut dyn Write) -> Result<()>;
-    fn load(&mut self, saved: &mut dyn Read) -> Result<()>;
+    fn save(&self, out: &mut dyn Write) -> Result<()> { Err(Error::cannot_save()) }     // until step 4
+    fn load(&mut self, saved: &mut dyn Read) -> Result<()> { Err(Error::cannot_save()) }
 }
-pub trait Sink: Send {
-    fn write(&mut self, part: Partial) -> Result<()>;
-    fn save(&self, out: &mut dyn Write) -> Result<()>;
-    fn load(&mut self, saved: &mut dyn Read) -> Result<()>;
-    fn commit(&mut self) -> Result<Option<RecordBatch>>;            // makes the output visible; a batch for `collect`
+pub trait Sink: Send {                     // one instance per output; its encoders compress the blocks, not it
+    fn encoder(&self) -> Result<Box<dyn Encoder>>;
+    fn add(&mut self, part: Encoded) -> Result<()>;
+    fn commit(&mut self) -> Result<Option<RecordBatch>>;            // makes the output visible; a table for `collect`
+    // save and load as above
 }
-pub trait Operator: Send {                                          // what the runtime runs
-    fn on_data(&mut self, payload: Payload, out: &Out<'_>) -> Result<()>;
-    fn on_advance(&mut self, mark: Rank, out: &Out<'_>) -> Result<()>;
-    fn save(&self, out: &mut dyn Write) -> Result<()>;              // no default: a stateless operator says so
-    fn load(&mut self, saved: &mut dyn Read) -> Result<()>;
+pub trait Encoder: Send {                  // one per encode instance, reuses its buffer
+    /// Compresses a part and writes it if it is an object of its own, such as a Zarr chunk.
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
 }
-pub enum Payload { Split(FetchedSplit), Chunk(Chunk<'static>), Partial(Partial) }
+pub trait Operator: Send {                 // what the runtime runs
+    fn on_data(&mut self, output: usize, payload: Payload, out: &dyn Out) -> Result<()>;
+    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()>;
+    // save and load as above
+}
+pub trait Out {                            // the runtime's side; adds the ticket of the frame being handled
+    fn send(&self, to: To, output: usize, payload: Payload) -> Result<()>;  // `To`: an instance, or any of a stage
+    fn lease(&self, bytes: u64) -> Lease;  // for state that leaves: what the reader paid for it
+    fn publish(&self, output: usize, table: RecordBatch);           // the result of `collect`
+}
+pub enum Payload { Split(FetchedSplit), Chunk(Chunk<'static>), State(State), Result(ResultPart), Encoded(Encoded) }
 ```
 
-`Partial` is the state or result of one group as Arrow arrays, with the values that are constant in the group and, for
-pixels, its block. `Out::send(stage, instance, payload)` adds the current ticket. The runtime's entry is
-`run(graph: Graph, limits: Limits, cancel: &Cancel) -> Result<Report>`, where `Graph` holds the splits in rank order,
-the stages, the ranks at which groups close, and the bytes to set aside.
+What the planner decides, `PhysicalPlan`: the source; the splits in rank order; the bytes to set aside, and those to
+pay for state at each rank; and for each output its program, its sink, whether the scan or owners hold its state,
+and
+
+```rust
+pub struct ReductionSpec {
+    pub group_of_item: Arc<[u32]>,         // the keys that are constant in a split, together one number per item
+    pub group_keys: Vec<(String, ArrayRef)>,                        // their values per group, of any type
+    pub closes: Vec<Rank>,                 // per group; an owner gets those of its block
+    pub keys: Vec<(String, KeyLayout)>,    // the keys that vary within a split
+    pub aggregates: Vec<Aggregate>,        // function, column, type of the result
+}
+pub enum KeyLayout {
+    Cell { dimension: usize },
+    Axis { dimension: usize, group: Arc<[u32]>, values: ArrayRef }, // the group of each place along the axis
+    Raster(Arc<Labels>),
+    Range { column: usize, low: i64, len: u32 },
+}
+```
+
+`value.count().cast("uint16")` sets the type of the aggregate, and so the width of its state; a count that does not
+fit is an error. The runtime's entry is `run(graph: Graph, limits: Limits, cancel: &Cancel) -> Result<Report>`,
+where `Graph` holds the splits, the stages with their instances, and the ranks at which groups close.
 
 ### The binding
 
 The plan crosses as a JSON document, whose format `nautilus-core` defines and versions, and a list of constants
-(tables as Arrow streams, rasters). So the Python side can be tested without an engine and a plan can be kept in a file.
-`nt.raster` turns its array into runs of equal labels when it is called and lets the array go, so that 151 MB of
-numpy do not count against the limit. The calling thread wakes a few times a second only to look for Ctrl-C.
+(tables as Arrow streams, rasters). So the Python side can be tested without an engine and a plan can be kept in a
+file. `nt.raster` turns its array into runs of equal labels when it is called and lets the array go, so that 151 MB
+of numpy do not count against the limit. The calling thread wakes a few times a second only to look for Ctrl-C.
 
-This program is the definition API to build. It is the whole of line 1:
+This program is the definition API to build. With imports and `job = jobs.load()` before it, it is `engine_job.py` of
+line 1:
 
 ```python
 scenes = pa.Table.from_pylist(
@@ -145,7 +204,7 @@ monthly = ndvi.group_by("month", "y", "x").agg(ndvi_max=value.max(), clear_count
 weekly = ndvi.group_by("iso_year", "iso_week", "field_id").agg(mean_ndvi=value.mean(), n_clear=value.count())
 report = nt.run(
     [monthly.write_zarr(job.out / "monthly.zarr"), weekly.write_parquet(job.out / "field_week.parquet")],
-    memory="2GB",
+    memory=int(os.environ.get("SEASON_MEMORY_LIMIT", 2_000_000_000)),    # bytes, or text such as "2GB"
 )
 ```
 
@@ -153,13 +212,27 @@ Lines 2 and 3 are `nt.read_parquet(path).group_by("key").agg(...)` and
 `nt.read_zarr(path).group_by("latitude").agg(...)`, each ended by `.collect(threads=8)`, which returns a
 `pyarrow.Table`. `nt.explain(outputs)` returns text.
 
-### The trivial job
+### The three jobs
 
-`read_parquet` of integer keys, sum and count, `collect`: line 2 in its narrowest form. It goes through every
-layer: Python, plan, planner, fetching, scan, partial results, owner, sink, Arrow back to Python.
+- **Parquet** goes through every layer: the definition API, the plan, a planner that knows only this job, the four
+  stages.
+- **Season and Zarr** start from physical plans written by hand in `native/nautilus-engine/src/hand_built.rs`, which
+  `nautilus._native.hand_built(job, ...)` runs. Their `engine_job.py` calls it until the planner makes these plans.
 
-**Done when** the job returns the right table from Python on two or more threads; a failing operator raises in Python and
-leaves no thread; everything above compiles with its doc comments; and these commands pass from a clean checkout:
+The code to start from is outside the repository, in the folders that the board names: the four stages, the tickets
+and the Zarr output in the architect's second probe, the budget in the runtime probe, eleven kernels in place of one
+loop and the labels as runs in the array probe.
+
+**First test, before the jobs:** a graph whose scan holds state of groups that close in the middle of the input, under
+random delays. Every value must be in exactly one result.
+
+**Done when**
+
+- all three jobs are EQUAL in their runners, the season at scales S and M, inside its limit;
+- one round at scale M shows what the contracts cost against the probe. More than 20% on a line is explained on the
+  board before the wave starts, because a contract may have to change;
+- a failing operator raises in Python and leaves no thread;
+- these commands pass from a clean checkout:
 
 ```sh
 uv venv --python 3.14 && uv pip install maturin==1.17.1 pytest ruff black mypy pyarrow numpy
@@ -171,59 +244,68 @@ uv run --no-sync maturin develop --release            # python-source = "src", m
 uv run --no-sync pytest -q && uv run --no-sync mypy && uv run --no-sync ruff check . && uv run --no-sync black --check .
 ```
 
-Use one checkout and one environment per builder: `maturin develop` writes the compiled module into `src/nautilus/`.
+**One checkout, one environment and one build directory per builder.** `maturin develop` writes the compiled module
+into `src/nautilus/`. Never share a build directory between checkouts: cargo takes the same crate in two checkouts
+for one and compares only times, so a build can finish at once with the other builder's code in it. To save time and
+disk, copy the skeleton's: `cp -cRp SKELETON/native/target native/target` costs almost nothing on this file system,
+and only our own crates are built again.
 
-## Step 2: the first wave · eight packages
+## Step 2: the first wave · eight packages and one integrator
 
-Each package first commits the narrowest version that its job needs, taken from the probes, so that lines 1 and 3
-run early. Then it does the rest of its acceptance. Paths have one owner. `native/nautilus-core`, `native/Cargo.toml`
-and the lock file belong to package 3: whoever needs a change there asks for it on the board. All packages depend on
-the skeleton; "needs" lists what else must exist for the *last* check. Until then a package tests against the
-contracts. Rust tests live in the crate they test. The doc comments that state a crate's job and what must not be
-broken in it are part of its package.
+All eight start together from the skeleton, and none waits for another. Paths have one owner. A change to
+`nautilus-core` or `native/Cargo.toml` is asked of package 4 on the board. Rust tests live in the crate they test.
+The doc comments that state a crate's job and what must not be broken in it are part of its package.
 
-| # | Owns | Needs | Accepted when |
-|--:|---|---|---|
-| 1 Runtime and memory | `native/nautilus-runtime` | 3, 4 for the season | Random graphs, delays, orders and saves: every payload is handled exactly once, no advance or save overtakes one, no hang at the smallest limit that is accepted. An error, a panic or Ctrl-C ends the run within 1 s, leaves no thread and commits nothing. Season at 1, 2 and 4 GB: peak RSS at most 1.1 times the limit in 5 of 5 runs, and at 1 GB at most 1.2 times the time at 4 GB. The report gives time per operator, time spent waiting for memory, requests, and peaks of declared, live and resident bytes |
-| 2 Python API | `src/nautilus`, `native/nautilus-py`, `tests/`, `README.md`, `pyproject.toml`, `ci.yml` | 3 | The program above builds the expected plan, compared with a stored document. A wrong name, type or dimension raises before a byte of data is read, and names the verb that caused it. Line 4: with `sys.monitoring` counting Python frames on every thread, all three jobs run none between start and result |
-| 3 Planner | `native/nautilus-engine`, `native/nautilus-core` | 4 to 8 | All three jobs run from Python. Blocks equal those of a brute-force search on random grids. A window that touches 4 of 1,024 tiles fetches 4. The largest open state it computes equals the one a replay of the order finds. Grids that do not divide and a limit that is too small are refused, with names and sizes. `explain` shows stages, state layouts, order, requests and memory. The two outputs of the season share one scan |
-| 4 COG and fetching | `native/nautilus-cog`, `native/nautilus-store`, `benchmarks/targets/season/engine_job.py` | 1, 3, 5 to 8 | Line 1 is EQUAL, at most 4.7 s at 25 ms and 5.1 s at 100 ms. At most 1,600 requests. 20 random windows that cut tiles equal what rasterio reads. A 503, a cut answer and a stall are retried; a file that is not supported is refused by name |
-| 5 Zarr | `native/nautilus-zarr`, `benchmarks/targets/zarr/engine_job.py` | 3, 7, 8 | Line 3 is EQUAL and faster than the numpy loop in 5 of 5 runs on 8 threads. zarr-python reads what the sink writes, also for a window that cuts tiles. A run killed at a random moment leaves nothing that opens as an array |
-| 6 Parquet | `native/nautilus-parquet`, `benchmarks/targets/parquet/engine_job.py` | 3, 8 | Line 2 is EQUAL and faster than DuckDB in 5 of 5 runs on 8 threads. Only the columns used are read. The range of an integer key is taken from the footers. Nulls arrive as missing. A killed run leaves no file that looks finished |
-| 7 Expressions | `native/nautilus-expr` | | Equal to numpy on random expressions of `+ - * /`, comparisons, `& \| ~`, `is_in` and `cast`, with NaN, overflow, missing cells and repeated bands. NDVI at most 2 thread-ns a pixel (1.7 in the probe). A subexpression that two outputs use runs once |
-| 8 Reductions | `native/nautilus-reduce` | | Sum, count, min, max and mean, in every layout of `DESIGN.md`'s table, equal to numpy and pyarrow on random input. Saved at a random point, loaded and continued gives the same result, and so does folding in parts and merging. Labels at most 1 thread-ns a pixel (0.8 in the probe). A hash table of 1,000 integer keys costs at most 2.5 thread-ns a row |
+A package is accepted by results that do not depend on what else the machine is doing: values, counts, bytes, and
+ratios between two programs that take turns in one process. The loop to compare with is kept in the crate's
+`benches/`. Seconds are measured only by the integrator.
 
-Where to start from (the probes are outside the repository; the board says where):
+| # | Owns | Accepted when |
+|--:|---|---|
+| 1 Runtime and memory | `native/nautilus-runtime` | Random graphs with and without keys, state in the scan, groups that close midway, random delays and orders: every payload is handled exactly once, no advance overtakes one, each stage is told only when the one before has delivered. No hang at the smallest limit that is accepted. After every run, a failed one too, all bytes are given back. An error, a panic or Ctrl-C ends the run within 1 s, leaves no thread and commits nothing. Season M at 1, 2 and 4 GB: peak RSS at most 1.1 times the limit in 5 of 5 runs. The report gives time per operator, time spent waiting for memory, requests, and peaks of paid, live and resident bytes |
+| 2 Python API | `src/nautilus`, `native/nautilus-py`, `tests/`, `benchmarks/targets/*/engine_job.py`, `README.md`, `pyproject.toml`, `uv.lock`, `ci.yml` | The program above and those of lines 2 and 3 build the expected plans, compared with stored documents. A wrong name, type or dimension raises before a byte of data is read, and names the verb that caused it. Line 4: with `sys.monitoring` counting Python frames on every thread, all three jobs run none between start and result |
+| 3 Planner and `explain` | `native/nautilus-engine` | Its plans for the three jobs equal the hand-built ones, which are then deleted. Blocks equal those of a brute-force search on random grids. A window that touches 4 of 1,024 tiles fetches 4; the season needs at most 1,600 requests. The largest open state it computes equals the one a replay of the order finds. The two outputs of the season share one scan. Everything in `DESIGN.md` that is refused is refused before the first read, with names and sizes. `explain` shows stages, who holds each state, order, requests and memory |
+| 4 Operators and contracts | `native/nautilus-operators`, `native/nautilus-core`, `native/Cargo.toml` | Against an `Out` that only records: the same reduction held by the scan and by owners gives the same result, for 1 to 12 scan instances and random orders of splits and advances. A filter and missing values stay apart on the way to an owner: counts of rows and of a column differ as in pyarrow. The four stages take at most 1.05 times the thread time of the same kernels called in a loop |
+| 5 COG and fetching | `native/nautilus-cog`, `native/nautilus-store` | 20 random windows that cut tiles, and tiles at the edge of an image, equal what rasterio reads; the nodata value arrives as missing. A 503, a cut answer and a stall are retried. A compression or layout that is not supported is refused by name. Decoding takes at most 1.05 times the thread time of the probe's |
+| 6 Zarr and Parquet | `native/nautilus-zarr`, `native/nautilus-parquet` | **Zarr:** an array with real zeros and zarr-python's default settings gives numpy's mean. Cells are missing by `_FillValue` (for floats xarray writes it as base64 text), `missing_value` or the argument `missing`, and only then has a column a mask; absent chunks read as `fill_value`. zarr-python reads what the sink writes, zstd level 1, NaN and `_FillValue` for missing floats. Format 2 and unknown codecs are refused by name. **Parquet:** only the columns used are read, the range of an integer key comes from the footers, nulls arrive as missing. **Both:** a run killed at a random moment leaves nothing that opens, and a second run over its remains is right. Decoding takes at most 1.1 times the thread time of the probe's |
+| 7 Expressions | `native/nautilus-expr` | Equal to numpy on random expressions of `+ - * /`, comparisons, `& \| ~`, `is_in` and `cast`, with NaN, overflow and repeated bands, and to pyarrow with missing cells. A subexpression that two outputs use runs once. NDVI takes at most 3 times the loop written by hand (2.5 in the probe) |
+| 8 Reductions | `native/nautilus-reduce` | Sum, count, min, max and mean, in every layout of `KeyLayout`, equal to numpy and pyarrow on random input, also when folded in parts and merged. Keys that are constant in a split may be text. A `cast` on a count sets the width of the state, and an overflow is an error: the season's monthly state is 6 bytes a pixel. Labels and narrow integer keys take at most 1.25 times the probe's loops |
 
-- **1:** the ticket runtime of the architect's probe, and the budget and allocator of the runtime probe.
-- **4, 5, 7, 8:** the array probe: reading the TIFF index, 11 kernels in place of one loop, labels as runs, the Zarr
-  fold.
-- **6, 8:** the array probe's Parquet scan, and `table/ints.rs` and `table/packed.rs` of the `nautilus-kernels` crate
-  on `moonshot`.
+**9 Integration** owns `DESIGN.md`, this file, `native/Cargo.lock` and `benchmarks/targets/` except `engine_job.py`.
+It merges a package as soon as it is accepted, runs all tests, and then asks for a quiet machine and runs one round,
+5 runs of each program. Seconds count here and nowhere else:
 
-**The wave is done** when all four lines hold in one round of `benchmarks/targets`, run from Python on the merged branch,
-and the table at the top has the figures.
+| Measured in one round | Must be | Examined above |
+|---|---|---|
+| Season M at 2 GB, 25 and 100 ms | control / 1.5 | 5.1 and 5.3 s |
+| Season M at 1 GB | | 1.2 times the time at 4 GB |
+| Parquet, median | faster than DuckDB | 1.2 times the probe's time |
+| Zarr, median | faster than the numpy loop | 1.1 times the probe's time |
+
+**The wave is done** when all four lines hold in one round, run from Python on the merged branch, and the table at
+the top has the figures.
 
 **Look at this first,** because it would change the design and not just a package: whether the random tests of
-package 1 find a lost payload; whether the memory limit holds with Python in the process, which no probe had; and
-what the general engine loses against the probes. More than 20% on any line is examined before anything is polished.
+package 1 find a lost payload, and whether the memory limit holds with Python in the process, which no probe had.
 
 ## Step 3: tune to the lines
 
-Only what the report shows to be the largest cost, one change at a time. Known candidates: buffers the scan hands to
-owners can be reused instead of mapped anew; expressions that are a plain column can skip the strips; the first run
-in a fresh process can be slower (Zarr: 1,159M against 1,430M in one of three rounds), and it is the one that is timed.
+Only what the report shows to be the largest cost, one change at a time. Known candidates: the reader pays only for the
+decoded blocks that are in memory (see the known limits in `DESIGN.md`); buffers the scan hands to owners are reused
+instead of mapped anew; expressions that are a plain column skip the strips.
 
 ## Step 4: what a script cannot do
 
 In this order, because each uses the one before:
 
-1. **Resume.** The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from it.
-   Accepted when the season, killed at 100 random moments, always ends EQUAL and never reads a finished month again.
+1. **Resume.** `save` and `load` for every operator, reduction and sink, tested at random points of random runs. The
+   runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from it. Accepted
+   when the season, killed at 100 random moments, always ends EQUAL and never reads a finished month again.
 2. **Scenes that arrive.** A source whose list grows. Accepted when the season, fed scene by scene, ends EQUAL.
 3. **Event time.** Months and weeks close by the scenes' time and an allowed delay. Accepted when scenes in shuffled
    order give the same result, and one that is too late is reported.
 4. **Results kept up to date.** The monthly output has the current maximum while the month is open.
 
-After that, by what the next real job asks for: a second machine, or DataFusion behind one crate for joins, sorts,
-text keys and SQL.
+After that, by what the next real job asks for: a hash table for integer keys without a narrow range (the probe's
+took 2.5 thread-ns a row, and `table/ints.rs` on `moonshot` is one to start from), array outputs for any window, a
+second machine, or DataFusion behind one crate for joins, sorts, text keys and SQL.
