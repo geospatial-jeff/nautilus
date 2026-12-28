@@ -1,55 +1,10 @@
-//! Stand-ins for `nautilus_expr::result_columns`, `nautilus_reduce::result_type` and `Group::open_for`, which their
+//! Stand-ins for `nautilus_reduce::result_type` and `Group::open_for`, which their
 //! packages are about to commit. This file goes when they are merged.
 
-use nautilus_core::physical::{Function, OutputColumns};
-use nautilus_core::plan::{BinaryOp, Expr, Literal};
+use nautilus_core::physical::Function;
+use nautilus_core::plan::Literal;
 use nautilus_core::{Error, Fetch, Result, ValueType};
 use nautilus_zarr::Group;
-
-pub struct ResultColumn {
-    pub value_type: ValueType,
-    pub missing: bool,
-}
-
-pub fn result_columns(
-    columns: &[(String, ValueType)],
-    _missing: &[bool],
-    output: &OutputColumns,
-) -> Result<Vec<ResultColumn>> {
-    if let Some(filter) = &output.filter
-        && type_of(columns, filter)? != ValueType::Bool
-    {
-        return Err(Error::invalid("the condition must be a bool"));
-    }
-    output.columns.iter().map(|e| Ok(ResultColumn { value_type: type_of(columns, e)?, missing: false })).collect()
-}
-
-fn type_of(columns: &[(String, ValueType)], expr: &Expr) -> Result<ValueType> {
-    use BinaryOp::*;
-    Ok(match expr {
-        Expr::Column(name) => {
-            let found = columns.iter().find(|(known, _)| known == name);
-            found.ok_or_else(|| Error::invalid(format!("there is no column {name}")))?.1
-        }
-        Expr::Literal(_) => return Err(Error::invalid("a number alone has no type")),
-        Expr::Cast { value, to } => type_of(columns, value).map(|_| *to)?,
-        Expr::Not(value) | Expr::IsIn { value, .. } => type_of(columns, value).map(|_| ValueType::Bool)?,
-        Expr::Binary { op, left, right } => {
-            let of = match (&**left, &**right) {
-                (Expr::Literal(Literal::Int(_) | Literal::Float(_)), other)
-                | (other, Expr::Literal(Literal::Int(_) | Literal::Float(_))) => type_of(columns, other)?,
-                (left, right) => {
-                    let (a, b) = (type_of(columns, left)?, type_of(columns, right)?);
-                    if a != b {
-                        return Err(Error::invalid(format!("{op:?} of {} and {}; cast one", a.name(), b.name())));
-                    }
-                    a
-                }
-            };
-            if matches!(op, Add | Subtract | Multiply | Divide) { of } else { ValueType::Bool }
-        }
-    })
-}
 
 pub fn result_type(function: Function, value: Option<ValueType>) -> Result<ValueType> {
     match (function, value) {

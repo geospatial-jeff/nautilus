@@ -6,10 +6,10 @@
 
 use std::collections::HashSet;
 
-use crate::until::ResultColumn;
 use nautilus_core::physical::OutputColumns;
 use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, Node, Plan};
 use nautilus_core::{Error, Result, SchemaColumn, Source, ValueType, Varies};
+use nautilus_expr::ResultColumn;
 
 /// What a name stands for.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,7 +129,7 @@ impl<'a> Names<'a> {
 
     /// The type of each column of an output, and whether it can have missing cells after the output's filter.
     pub fn results(&self, columns: &OutputColumns) -> Result<Vec<ResultColumn>> {
-        crate::until::result_columns(&self.cells, &self.missing, columns)
+        nautilus_expr::result_columns(&self.cells, &self.missing, columns)
     }
 
     fn scope(&self, at: usize) -> Result<Scope> {

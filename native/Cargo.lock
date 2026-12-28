@@ -1260,6 +1260,7 @@ dependencies = [
  "libdeflater",
  "nautilus-cog",
  "nautilus-core",
+ "nautilus-expr",
  "nautilus-operators",
  "nautilus-parquet",
  "nautilus-reduce",
