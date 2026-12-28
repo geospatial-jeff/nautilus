@@ -43,8 +43,8 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 
 /// Two ranges of an object with at most this many bytes between them are one request. The tiles of a COG have 8 bytes
-/// between them.
-const JOIN_GAP: u64 = 4096;
+/// between them. Whoever joins blocks to a split so that they are one request uses the same number.
+pub const JOIN_GAP: u64 = 4096;
 const IO_THREADS: usize = 2;
 
 /// How long an open request may bring nothing, neither the head of the answer nor more of its body. Object stores
