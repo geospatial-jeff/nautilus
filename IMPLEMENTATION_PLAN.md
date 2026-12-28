@@ -102,23 +102,32 @@ In this order; `DESIGN.md`, "What attaches later", says where each attaches.
 7. **The same digits in every run,** which needs splits folded in a fixed order.
 8. **Metrics of your own,** as counts of what an expression selects, since no code of yours runs in the engine.
 
-## For the owner to decide
+## Step 5: investigate nine query patterns
 
-The engine could have these query patterns and does not. Each needs a yes or a no before it gets a place above.
+`main` has these, and nothing in the design of this engine rules them out. The owner decided on 2026-12-28 to leave them
+for after the steps above; nobody builds them now. For each the investigation says what it would take in the planner and
+the operators, and whether it is worth that.
 
-- From `main`: results without grouping; further steps after a `group_by`; keys of any type and of any range; joins; a
-  group for rows with a missing key; union; text columns; numbers of different types in one calculation; one row per
-  element of a list.
-- From the first prototype on `moonshot`: skipping what a filter rules out; Zarr format 2, Icechunk, shards, packed
-  cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window, with other compressions and
-  types and with masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
+1. **Results without grouping:** filter and compute, and write or collect the rows. The most basic pattern of the nine.
+2. **Further steps after a `group_by`:** a filter, a computation or a second `group_by` on its result.
+3. **Wider keys and aggregates:** two integer columns together, integers of any range, text, dates; sums of decimals.
+4. **Joins** of two inputs on equal keys.
+5. **Rows without a key as a group of their own.** `group_by` leaves them out, as xarray and pandas do and `main` does
+   not.
+6. **Union** of two inputs with the same columns. Today only the files of one folder are read as one table.
+7. **Text columns,** and splitting text into words.
+8. **Numbers of different types in one calculation,** which has to be written with a `cast` today.
+9. **One row per element of a list column.**
 
-For joins, sorts, text keys and SQL the proposal is DataFusion behind one crate, and for integer keys of any range a
-hash table, for which `table/ints.rs` on `moonshot` is a start; its probe took 2.5 thread-ns a row. Array outputs for
-a window that begins inside a block wait for a job that needs them.
+`DESIGN.md` proposes DataFusion for joins and text keys, and a hash table for integers of any range. `table/ints.rs`
+on the branch `moonshot` is a start for the latter; a probe with such a table took 2.5 thread-ns a row.
 
-Five patterns are gone, because no Python runs on the data and a row is one cell: a Python function per batch and per
-row, operators and state of your own, calls to outside services, and images or embeddings as cells.
+The first prototype, on `moonshot`, had more that is undecided: skipping what a filter rules out; Zarr format 2,
+Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window, with
+other compressions and types and with masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
+
+Five patterns of `main` are gone for good, because no Python runs on the data and a row is one cell: a Python function
+per batch and per row, operators and state of your own, calls to outside services, and images or embeddings as cells.
 
 ## Known costs
 
