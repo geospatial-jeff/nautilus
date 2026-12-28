@@ -172,8 +172,8 @@ _MARKDOWN_RANK_TOP = 16
 def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
     """A compact, token-bounded digest for an agent to read. It surfaces raw facts (every number here
     also appears in ``to_json()``) under axis-explicit rankings; it draws no conclusions. RunSummary,
-    stages and errors are always shown in full; the per-instance table truncates to fit the budget.
-    """
+    stages and errors are always shown in full; the per-instance table leaves out instances
+    that handled nothing, and truncates to fit the budget."""
     max_chars = token_budget * 4
     m, s = report.meta, report.summary
 
@@ -220,12 +220,17 @@ def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
     # The ranking is bounded to a fixed number of entries so it cannot grow without limit on
     # a wide parallel run (per_operator has one entry per subtask), and is then charged against the
     # budget like the rest of the always-shown sections — so the final digest actually honors token_budget.
-    ranked = report.by_io_wait()
+    ranked = [s for s in report.by_io_wait() if s.io_wait_micros_total]
     top = ranked[:_MARKDOWN_RANK_TOP]
     order = ", ".join(f"{r.operator_id}#{r.subtask_index}" for r in top)
     if len(ranked) > _MARKDOWN_RANK_TOP:
         order += ", …"
-    tail = ["", f"rankings · by io-wait: {order}", "", "full data: result.telemetry.to_json()"]
+    tail = [
+        "",
+        f"rankings · by io-wait: {order or 'none waited'}",
+        "",
+        "full data: result.telemetry.to_json()",
+    ]
 
     table_header = [
         "",
@@ -239,6 +244,8 @@ def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
     used = len("\n".join(head + errors + table_header + tail)) + 40  # +margin for joins
     truncated = False
     for stat in report.by_self_time():
+        if not (stat.busy_micros_total or stat.rows_in_total or stat.error_count):
+            continue
         row = (
             f"| {stat.operator_id} | {stat.subtask_index} | {stat.rows_in_total} | "
             f"{stat.rows_out_total} | {stat.busy_micros_total} | {stat.cpu_micros_total} | "

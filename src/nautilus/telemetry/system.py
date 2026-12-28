@@ -41,6 +41,8 @@ class SystemSampler:
         self._gauges: dict[str, Gauge] = {}
         # The sampling thread writes the gauges and whoever asks for a report reads them.
         self._lock = threading.Lock()
+        # Cumulative (all, idle) CPU seconds of the host at the start of the interval.
+        self._prev_cpu: tuple[float, float] | None = None
         # Cumulative (bytes_sent, bytes_recv) at the start of the interval, so a sample can emit the delta since it.
         self._prev_net: tuple[int, int] | None = None
         self._has_interval_readings = False
@@ -91,7 +93,7 @@ class SystemSampler:
         if ps is not None:
             _guard(lambda: self._set("host.mem_percent", ps.virtual_memory().percent))
             if sample_cpu:
-                _guard(lambda: self._set("host.cpu_percent", ps.cpu_percent(None)))
+                _guard(lambda: self._sample_host_cpu(ps))
                 _guard(lambda: self._sample_net(ps))
         self._has_interval_readings |= sample_cpu
 
@@ -112,7 +114,7 @@ class SystemSampler:
             self._proc = None
         # Prime the host readings independently of the process probe, so a host-reading failure never disables
         # process sampling.
-        _guard(lambda: psutil.cpu_percent(None))
+        _guard(lambda: self._sample_host_cpu(psutil))
         _guard(lambda: self._sample_net(psutil))
 
     def _run(self) -> None:
@@ -127,6 +129,24 @@ class SystemSampler:
                 self._gauges[name].set(float(value))
             else:
                 self._gauges[name] = Gauge(float(value))
+
+    def _sample_host_cpu(self, ps: Any) -> None:
+        """Emit the host's CPU utilization since the previous sample. The first sample only primes the baseline.
+
+        Not ``psutil.cpu_percent``: it remembers its previous reading per thread, and a run is sampled from two. It
+        also gives 0 when the system's figures have not moved, which macOS can leave for a second.
+        """
+        times = ps.cpu_times()
+        # Linux counts the time of guests in user time already.
+        total = sum(times) - getattr(times, "guest", 0) - getattr(times, "guest_nice", 0)
+        cur = (total, times.idle + getattr(times, "iowait", 0))
+        prev = self._prev_cpu
+        if prev is not None and cur[0] <= prev[0]:
+            return
+        self._prev_cpu = cur
+        if prev is not None:
+            idle = (cur[1] - prev[1]) / (cur[0] - prev[0])
+            self._set("host.cpu_percent", min(100.0, max(0.0, 100 * (1 - idle))))
 
     def _sample_net(self, ps: Any) -> None:
         """Emit bytes sent/received across all host NICs since the previous sample. The first sample only

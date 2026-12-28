@@ -26,11 +26,17 @@ def test_markdown_has_summary_and_explicit_rankings() -> None:
 
 
 def test_markdown_keeps_to_its_budget_and_says_what_is_missing() -> None:
-    many = tuple(stage("scan", "source", at, operator__rows_in=at) for at in range(500))
+    many = tuple(stage("scan", "source", at, operator__rows_in=at + 1) for at in range(500))
     rep = report(instances=many)
     md = rep.to_markdown(token_budget=1000)
     assert len(md) <= 4000 and "more operators omitted" in md
     assert "| scan | 500 |" in md, "the stages are always there"
+
+
+def test_markdown_leaves_out_instances_that_handled_nothing() -> None:
+    md = report(instances=(stage("scan", "source", 0, operator__rows_in=1), stage("scan", "source", 1)))  # fmt: skip
+    text = md.to_markdown()
+    assert "| scan | 0 |" in text and "| scan | 1 |" not in text and "| scan | 2 |" in text
 
 
 def test_query_helpers_project_not_diagnose() -> None:

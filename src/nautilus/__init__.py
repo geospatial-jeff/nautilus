@@ -1,7 +1,7 @@
 # Owner: package 2 (Python API and binding).
 """Describe a computation over arrays and tables; a compiled engine runs it.
 
-Nothing here computes. A verb returns a new :class:`Dataset` that remembers what was asked for, ``run`` and
+Nothing here computes. A verb returns a new ``Dataset`` that remembers what was asked for, ``run`` and
 ``collect`` hand the whole plan to the engine once, and no Python code runs until the result exists.
 
     import nautilus as nt
@@ -17,13 +17,14 @@ from nautilus._dataset import (
     Output,
     Window,
     explain,
+    raster,
     read_cog,
     read_parquet,
     read_zarr,
     run,
 )
 from nautilus._expr import Aggregate, Expr, col, count
-from nautilus._native import Raster, raster
+from nautilus._native import Raster
 from nautilus._result import RunResult
 from nautilus._version import __version__
 from nautilus.telemetry import RecorderRegistry, TelemetryConfig, Tier

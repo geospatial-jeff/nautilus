@@ -1,103 +1,181 @@
-# DSL reference (`nautilus.dsl`)
+# DSL reference (`nautilus`)
 
-The fluent `Stream` DSL is the readable way to build a pipeline. A `Stream` is an **immutable** handle on
-a dataflow under construction: every combinator returns a *new* `Stream` that adds one operator, so a
-stream value is reusable and side-effect-free. You build one with `source(...)`, extend it with
-combinators, and execute it with a terminal (`run` / `collect`). It produces a
-[`LogicalGraph`](glossary.md) and nothing more — the runners are imported only when you call a terminal,
-so building a stream never starts the engine.
+The fluent `Dataset` DSL is the readable way to describe a computation. A `Dataset` is an **immutable**
+description of a table with one row per cell: every combinator returns a *new* `Dataset` that adds one verb,
+so a dataset value is reusable and side-effect-free. You start one with `read_parquet(...)`, `read_zarr(...)`
+or `read_cog(...)`, extend it with combinators, and execute it with a terminal (`run` / `collect`). It
+produces a [plan document](glossary.md) and nothing more — no file is opened until you call a terminal, so
+building a dataset never starts the engine.
 
 ```python
-from nautilus import source            # also: from nautilus.dsl import source
+import nautilus as nt
+from nautilus import col
 
-result = source(lines).tokenize("line", "word").count_by("word").run()
+result = nt.read_parquet("readings.parquet").group_by("station").agg(mean=col("temperature").mean()).collect()
+# [{'station': 1, 'mean': 15.0}, {'station': 2, 'mean': 30.0}, {'station': 3, 'mean': 19.0}]
 ```
 
 This page is the readable overview — what each combinator does and when to reach for it. For exact
 signatures and types, see the [API reference](api.md).
 
-## Starting a stream
+## Starting a dataset
 
 | Function | What it does |
 |---|---|
-| `source(src)` | Start a stream. `src` is a `SourceOperator`, a bare `pyarrow.RecordBatch` (wrapped with a terminal EOS), or a sequence of batches/frames. |
+| `read_parquet(path)` | The rows of a Parquet file, or of all `*.parquet` files of a folder. |
+| `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr group (format 3), with its coordinates. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
+| `read_cog(scenes, bands=…, window=…, align_to=…)` | The pixels of a stack of Cloud-Optimized GeoTIFFs. `scenes` is a table with a row per scene; its columns named in `bands` hold the addresses of the images. `window` is a `Window(row, column, height, width)` in pixels of the band `align_to`, and a band of lower resolution is repeated onto that grid. All images must show the same ground; the scenes of another place need a `read_cog` and a run of their own. |
+
+The engine reads files only. To compute over a `pyarrow` table, write it with `pyarrow.parquet.write_table`
+first.
 
 ## Combinators
 
-Each returns a new `Stream`. `parallelism` (default 1) runs that operator as that many instances; a keyed
-combinator shuffles its input on the key so each key's rows meet on one instance.
+Each returns a new `Dataset`. They take [expressions](#expressions) and not Python functions, because no
+Python code runs between the start of a run and its result.
 
 | Method | What it adds |
 |---|---|
-| `.map(fn)` | A pure batch → batch function (`MapBatch`). |
-| `.filter(mask_fn)` | Keep rows where `mask_fn(batch)` (a boolean Arrow array) is true (`FilterRows`). |
-| `.select(*cols)` | Keep only these columns, in this order. |
-| `.drop(*cols)` | Drop these columns, keeping the rest in their original order. |
-| `.rename({old: new})` | Rename columns by an `{old: new}` mapping; unnamed columns and their order are unchanged. |
-| `.with_column(name, fn)` | Add a column `name = fn(batch)` (an Arrow array, one value per row), replacing it if it already exists. |
-| `.tokenize(in_col, out_col="word", lowercase=True)` | Split a string column into one row per whitespace token (`Tokenize`). |
-| `.explode(column)` | One row per element of a list `column` (unnest); other columns repeated, empty/null lists dropped. Vectorized. |
-| `.flat_map(fn)` | Expand each row into `fn(row) -> iterable of rows`, flattened. Per-row Python — the slow escape hatch; prefer `.explode`. |
-| `.count_by(key_col, count_col="count")` | Count occurrences per key, emitted at end of stream; shuffled on `key_col` (`KeyedCount`). |
-| `.agg_by(key_cols, **aggs)` | Grouped `sum`/`count`/`mean`/`min`/`max` per key, emitted at end of stream; shuffled on `key_cols` (`KeyedAgg`). Each keyword names an output column as `(input_col, func)`, e.g. `.agg_by("lat", mean=("temp", "mean"), hi=("temp", "max"))`. Its `count` is `COUNT(col)` — non-null values of that column; `.count_by` is the separate `COUNT(*)`, rows per key. A null key forms its own group. |
-| `.apply(operator, key_columns=None)` | The escape hatch: append any `OneInputOperator` instance. Keyed by `key_columns` if given, else the operator's own `key_columns()`. At parallelism > 1 the instance is deep-copied per subtask. |
-| `.join(other, on=…, how="inner")` | Equi-join with another stream — inner or outer — see below. |
-| `.union(other)` | Concatenate two same-schema streams — every row from both, duplicates kept (SQL `UNION ALL`). |
-| `.map_async(fn, max_in_flight=8, ordered=True)` | Async `batch → batch` (`AsyncMapBatch`): awaits `fn(batch)` per batch, up to `max_in_flight` in flight. Keyless and stateless; `ordered=False` emits in completion order. |
+| `.filter(condition)` | Keep rows where `condition` is true. A row where it is missing is dropped. |
+| `.select(*names, **columns)` | Replace all columns: keep those in `names`, and add each `name=expression`. This is also how you drop a column (leave it out), rename one (`new=col("old")`) and add one. |
+| `.select(name=nt.raster(array, missing=None))` | Add a column with the label that a 2-D array of integers has at each cell's place, such as the number of a field. It can only be a key. `missing` is the label of cells that belong to no group, and so do the cells that a numpy masked array masks. |
+| `.group_by(*keys).agg(name=…)` | Grouped `sum`/`count`/`mean`/`min`/`max` per key. Each keyword names an output column, e.g. `.group_by("lat").agg(mean=col("temp").mean(), hi=col("temp").max())`. `col("temp").count()` is `COUNT(col)` — the values of that column that are not missing; `nt.count()` is the separate `COUNT(*)`, rows per key. Rows with a missing key are left out. `.cast("uint16")` on an aggregate sets its type. |
 
-The column ops (`.select` / `.drop` / `.rename` / `.with_column`) resolve names against each batch's
-schema at run time — nautilus learns schemas from the first batch — so a name absent from the actual data
-raises when the stream runs, not when you build it.
+There is no `map`, `flat_map`, `apply`, `map_async`, `tokenize` or `explode`: the first four take a Python
+function, and the last two need text or lists in a cell, which holds a number or a bool. The Python engine on
+the branch `main` has them.
+
+A name that is absent from the data raises at the verb if the verb before it says which columns there are, as
+`.select` and `read_cog` do. Otherwise it raises when the dataset runs, once the headers of the files have been
+read and before any data is.
+
+### Expressions
+
+`col("name")` is a value per cell, and operators make others from it. Two columns must have the same type;
+nothing is converted unless you say so with `.cast`.
+
+| Expression | What it gives |
+|---|---|
+| `a + b`, `a - b`, `a * b` | The type of the operands. A number takes the type of the column, so `col("n") * 0.5` needs a float column. Integers wrap around as in numpy. |
+| `a / b` | The type of the operands for floats, float64 for integers. |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | A bool. An integer column can also be compared with a number such as `0.5`. |
+| `a & b`, `a \| b`, `~a` | A bool, from bools. Put each comparison in parentheses: `(col("a") > 0) & (col("b") < 5)`. |
+| `.is_in([4, 5, 6])` | Whether the value is one of these numbers. |
+| `.cast("float32")` | The value in another type, named and converted as in numpy. |
+
+The result is missing where an operand is, except that false `&` missing is false and true `|` missing is
+true. NaN is a value and not a missing one.
+
+```python
+rows = nt.read_parquet("readings.parquet").filter(col("temperature") > 12)
+fahrenheit = rows.select("station", warm=col("temperature") * 1.8 + 32)
+fahrenheit.group_by("station").agg(warmest=col("warm").max(), rows=nt.count()).collect()
+# [{'station': 1, 'warmest': 68.0, 'rows': 1}, {'station': 2, 'warmest': 86.0, 'rows': 1},
+#  {'station': 3, 'warmest': 75.2, 'rows': 2}]
+```
+
+### Which keys work
+
+What a key can be depends on where its value changes. A key that cannot be used raises
+`NotImplementedError` before any data is read.
+
+| Key | Example | How many |
+|---|---|---|
+| A column of the `scenes` of `read_cog`, of any type | `"month"` | any number, beside one of the rows below |
+| The coordinate along which a Zarr array is read, if it has one value per chunk | `"time"` | one, beside one of the rows below |
+| All other dimensions of the cells | `"y", "x"` | together; the result has one value per cell, for `.write_zarr` |
+| Another coordinate of a Zarr group | `"latitude"` | one |
+| A raster | `field=nt.raster(fields)` | one |
+| An integer column whose values span at most 4,194,304 | `"station"` | one |
+
+A computed key has no range in the headers, so cast it to an integer type of 8 or 16 bits. Columns of the
+scenes, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
 
 ## Joining
 
-`.join(other, on="k")` (or `left_on=…, right_on=…` for differently-named keys) produces an equi-join
-(`HashJoin`): a row for every left and right row whose join keys are equal. Both inputs are shuffled on
-their join keys, so equal keys meet on one instance. The output is this stream's columns followed by
-`other`'s non-key columns; a colliding non-key column name is rejected. A stream cannot be joined to
-itself, and the two sides must name the same number of key columns.
-
-`how` selects which non-matching rows are also kept: `"inner"` (default) keeps only matched pairs;
-`"left"` also keeps each left row with no right match (its right columns null); `"right"` keeps each
-unmatched right row (its left columns null, its join key carried from the right); `"outer"` keeps both.
-An inner join runs at any `parallelism`; an outer join runs at `parallelism=1` only (a wider shuffle can
-route an instance no rows on a side, leaving the absent side's null columns untypable), so an outer join
-with `parallelism > 1` is rejected.
+The native engine has no join. Collect both sides and join the `pyarrow` tables:
 
 ```python
-joined = source(orders).join(source(customers), on="customer_id")            # inner
-unmatched_kept = source(orders).join(source(customers), on="customer_id", how="left")
+import pyarrow as pa
+
+means = nt.read_parquet("readings.parquet").group_by("station").agg(mean=col("temperature").mean())
+stations = pa.table({"station": [1, 2], "name": ["Oslo", "Rome"]})
+
+joined = means.collect().join(stations, keys="station", join_type="inner")
+# [{'station': 1, 'mean': 15.0, 'name': 'Oslo'}, {'station': 2, 'mean': 30.0, 'name': 'Rome'}]
+unmatched_kept = means.collect().join(stations, keys="station", join_type="left outer")
+# [{'station': 1, 'mean': 15.0, 'name': 'Oslo'}, {'station': 2, 'mean': 30.0, 'name': 'Rome'},
+#  {'station': 3, 'mean': 19.0, 'name': None}]
 ```
+
+To give every pixel the number of its field, no join is needed: a raster of labels does it ([an example](examples.md)). `.join` is part of the Python engine on the branch `main`.
 
 ## Union
 
-`.union(other)` concatenates two streams into one — every row from both, duplicates kept, like SQL `UNION
-ALL`. There is no key and no shuffle: each side's batches flow straight through, so it holds no state and
-runs at any `parallelism`. The two inputs must share a schema; since nautilus learns schemas from the
-data, a mismatch raises when the stream runs, not when you build it. A stream cannot be unioned with
-itself — build the two sides as separate streams.
+There is no `.union`. A folder of Parquet files is read as one table — every row from all files, duplicates
+kept, like SQL `UNION ALL`. The files must have the same columns, in the same order and of the same types; a
+mismatch raises when the dataset runs, not when you build it.
 
 ```python
-all_events = source(clicks).union(source(views))
+import pathlib
+import pyarrow.parquet as pq
+
+pathlib.Path("events").mkdir()
+pq.write_table(pa.table({"user": [1, 2]}), "events/clicks.parquet")
+pq.write_table(pa.table({"user": [2, 2]}), "events/views.parquet")
+
+all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collect()
+# [{'user': 1, 'n': 1}, {'user': 2, 'n': 3}]
 ```
 
 ## Terminals
 
 | Method | What it does |
 |---|---|
-| `.run(workers=None, parallelism=None, key_groups=None, daemons=None, …)` | Synchronous: compile and run to completion, returning a `RunResult`. `workers > 1` deploys the *same* graph across that many spawned worker processes; `daemons=[(host, port), …]` deploys it across long-lived worker daemons instead (the multi-node path, worker count taken from the roster); `parallelism` sets every operator's instance count uniformly. |
-| `.run_async(…)` | The `await`-able single-process form, for use inside a running event loop. |
-| `.collect()` | Run and return the rows as `{column: value}` dicts (a convenience over `run().to_pylist()`). |
-| `.to_graph(parallelism=None)` | The `LogicalGraph` this stream describes, without running it. |
+| `.collect(threads=None, memory=None)` | Run and return the rows as a `pyarrow.Table`; `.to_pylist()` on it gives `{column: value}` dicts. |
+| `nt.run([outputs], threads=None, memory=None)` | Synchronous: compute all outputs in one pass over their input and return the [report](telemetry-reference.md) of the run. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. |
+| `.write_parquet(path)` | An output for `nt.run`: one Parquet file with a row per group. |
+| `.write_zarr(path)` | An output for `nt.run`: a Zarr group with an array per aggregate, for a result with one value per cell. |
+| `nt.explain([outputs])` | What a run would do, as text, without running it. |
 
-There is no whole-stream `count`, `sort`, or `limit` combinator — those aren't streaming operations. Get
-the rows with `.collect()`, then count, sort, or slice them in Python.
+Only the result of `.group_by(…).agg(…)` can be collected or written, and no verb can follow it. All outputs
+of a run must read the same input. An output that exists already is refused and not replaced.
+
+There is no whole-dataset `count`, `sort`, or `limit` combinator. Get the rows with `.collect()`, then count,
+sort, or slice the `pyarrow.Table`.
 
 ## When to use what
 
-- The **`Stream` DSL** is the default — readable, supports joins, and the one scale-up knob (`workers=` /
-  `parallelism=`) is the only thing that changes between a single-process and a distributed run.
-- The one-liner **`run(src, [op, ...])`** is the shortest path for the simplest case (a source and a flat
-  list of operators, uniform parallelism).
-- Drop to the explicit **`LogicalGraph`** ([`nautilus.api`](glossary.md)) only to build a shape the DSL
-  doesn't express.
+- **`.collect()`** is the default for a result that fits in memory as a table, such as one row per station.
+- **`nt.run([...])`** writes files. Use it for a value per pixel, for several outputs from one scan, and
+  whenever you want the report.
+- **`nt.explain([...])`** goes before a long run: it shows the order of reading, where the state of every
+  `group_by` is held, and the memory that the run needs at least.
+
+```python
+print(nt.explain([means.write_parquet("means.parquet")], threads=4, memory="2GB"))
+```
+<!-- the numbers differ from run to run -->
+```text
+read Files(readings.parquet: 1 files, 1 row groups)
+  columns   station, temperature
+  parts     1 split, each of 1 item and at most 1 block
+  requests  none; at most 0.1 MB from local files
+  order     item after item
+stages on 4 threads
+  scan      4 instances: decode, filter, compute, fold small state
+  state     1 instance: fold what the scan sends, or merge what it folded
+  encode    4 instances: compress
+  sink      1 instance: write, and make an output visible at the end
+output means.parquet
+  key       station: an array indexed by value, from 1 to 3
+  compute   mean: mean of temperature, as float64
+  state     held by the scan: 0.1 MB a group for 5 copies, one per instance and a merged one
+            at most 0.1 MB open; 0 of 1 close before the end
+memory at least 113 MB of the limit of 2000 MB
+  process   100 MB now
+  buffers   13 MB for decoders and encoders
+  requests  0 MB for 0 open at a time
+  state     0.1 MB open at once, when split 1 of 1 is read (means.parquet 0.1 MB)
+  split     0.1 MB for that split
+```

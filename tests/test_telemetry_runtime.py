@@ -1,7 +1,9 @@
 """Every run ships a telemetry report end-to-end, which agrees with the data and describes itself from the catalog."""
 
 import json
+import os
 import pathlib
+import signal
 import threading
 import time
 from collections.abc import Iterator
@@ -143,10 +145,29 @@ def test_everything_in_the_catalog_is_recorded_by_some_run(
     with pytest.raises(ValueError) as caught:
         totals(source).run(telemetry=FULL)
     reports = [written.telemetry, fetched.telemetry, caught.value.telemetry]  # type: ignore[attr-defined]
-    assert set().union(*map(check_against_the_catalog, reports)) == set(METRIC_SPECS)
+    missing = set(METRIC_SPECS) - set().union(*map(check_against_the_catalog, reports))
+    assert missing <= {"host.cpu_percent"}, "macOS has a new figure only about once a second"
     events = {ev.name for report in reports for ev in report.events}
-    # The first needs a run that is too large for a test, the second a signal.
+    # The first needs a run that is too large for a test; the second has a test of its own.
     assert events == set(EVENT_SPECS) - {"memory.waited", "run.cancelled"}
+
+
+def test_step_micros_covers_payloads_and_advances(source: str) -> None:
+    report = totals(source).run().telemetry
+    for o in report.operators:
+        step = next((p.value for p in o.counters if p.name == "runtime.step_micros"), None)
+        if step is None:
+            continue
+        timed = [h for h in o.histograms if h.name.endswith("_micros")]
+        # step accumulates in nanoseconds, so it exceeds the truncated sums by at most a microsecond per call.
+        assert sum(h.sum for h in timed) <= step + 1
+        assert step <= sum(h.sum + h.count for h in timed) + 1
+
+
+def test_state_and_groups_are_visible(source: str) -> None:
+    report = totals(source).run().telemetry
+    assert (report.peak("state.stage_bytes") or 0) > 0 and report.peak("state.groups_open") == 1
+    assert report.peak("output.groups_total") == report.total("output.groups_closed") == 1
 
 
 def test_counts_that_are_called_deterministic_are(source: str) -> None:
@@ -336,6 +357,23 @@ def test_progress_can_be_asked_for_while_a_run_is_under_way(served: str) -> None
     assert after.summary.total_rows_in == 1024 * 1024
     assert after.to_dict() == result[0].telemetry.to_dict(), "it stands still once the run is over"
     assert after.total("io.requests") >= 2
+
+
+def test_a_run_that_is_cancelled_has_a_report(served: str) -> None:
+    registry = RecorderRegistry()
+
+    def interrupt() -> None:
+        while not registry.report().peak("io.in_flight"):
+            time.sleep(0.005)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    with pytest.raises(KeyboardInterrupt) as caught:
+        pixels(served).run(registry=registry)
+    report = caught.value.telemetry  # type: ignore[attr-defined]
+    assert (report.status, report.errors) == ("cancelled", ())
+    assert "run.cancelled" in {ev.name for ev in report.events}
+    check_against_the_catalog(report)
 
 
 def test_a_registry_serves_one_run(source: str) -> None:

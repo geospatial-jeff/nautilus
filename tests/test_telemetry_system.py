@@ -2,6 +2,7 @@
 
 import sys
 import time
+from typing import NamedTuple
 
 import pytest
 
@@ -36,14 +37,22 @@ class _FakeNetIO:
         self.bytes_recv = recv
 
 
+class _FakeCpuTimes(NamedTuple):
+    user: float
+    idle: float
+
+
 class _FakePsutil:
-    """Stands in for the psutil module for host sampling: cpu_percent, virtual_memory, net counters."""
+    """Stands in for the psutil module for host sampling: cpu_times, virtual_memory, net counters."""
 
     def __init__(self) -> None:
         self._net_calls = 0
+        self._cpu_calls = 0
+        self.moves = True
 
-    def cpu_percent(self, interval: float | None) -> float:
-        return 88.0
+    def cpu_times(self) -> _FakeCpuTimes:
+        self._cpu_calls += self.moves
+        return _FakeCpuTimes(user=3.0 * self._cpu_calls, idle=1.0 * self._cpu_calls)
 
     def virtual_memory(self) -> _FakeVM:
         return _FakeVM()
@@ -61,13 +70,14 @@ def _gauges(sampler: SystemSampler) -> dict[str, float]:
 
 def test_sample_once_writes_process_and_host_gauges() -> None:
     sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil())
+    sampler.sample_once()  # primes what is measured from one sample to the next
     sampler.sample_once()
     gauges = _gauges(sampler)
     assert gauges["process.rss_bytes"] == 123_456.0
     assert gauges["process.num_threads"] == 7.0
     assert gauges["process.num_fds"] == 11.0
     assert gauges["process.cpu_percent"] == 42.0
-    assert gauges["host.cpu_percent"] == 88.0
+    assert gauges["host.cpu_percent"] == 75.0
     assert gauges["host.mem_percent"] == 55.5
 
 
@@ -100,6 +110,15 @@ def test_a_last_sample_leaves_out_what_covers_an_interval() -> None:
     assert gauges["host.mem_percent"] == 55.5 and gauges["process.rss_bytes"] == 123_456.0
     assert "host.cpu_percent" not in gauges and "process.cpu_percent" not in gauges
     assert "host.net_bytes_sent" not in gauges
+
+
+def test_host_cpu_is_left_out_while_the_system_has_no_new_figures() -> None:
+    fake = _FakePsutil()
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=fake)
+    sampler.sample_once()
+    fake.moves = False
+    sampler.sample_once()
+    assert "host.cpu_percent" not in _gauges(sampler)
 
 
 def test_net_delta_recorded_across_two_samples() -> None:
