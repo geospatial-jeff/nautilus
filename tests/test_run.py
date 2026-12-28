@@ -10,11 +10,12 @@ from collections.abc import Callable, Iterator
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
 import nautilus as nt
-from nautilus import col
+from nautilus import _dataset, col
 
 
 @pytest.fixture
@@ -57,6 +58,46 @@ def test_sum_and_count_equal_pyarrow(rows: tuple[str, pa.Table], threads: int | 
     found = totals(source).collect(threads=threads).sort_by("key")
     # The engine also says that a key and a count are never null.
     assert found.cast(expected.schema).equals(expected)
+
+
+def test_missing_cells_and_dropped_rows_are_counted_as_in_pyarrow(tmp_path: pathlib.Path) -> None:
+    random = np.random.default_rng(5)
+    size = 30_000
+    a, b = (pa.array(random.normal(0, 1, size), mask=random.random(size) < 0.2) for _ in range(2))
+    k = pa.array(random.integers(0, 50, size), mask=random.random(size) < 0.1)
+    table = pa.table({"a": a, "b": b, "k": k})
+    pq.write_table(table, tmp_path / "input.parquet", row_group_size=7_000)
+
+    rows = nt.read_parquet(tmp_path / "input.parquet").filter((col("a") > -1) | (col("b") > 1))
+    difference = col("a") - col("b")
+    grouped = rows.group_by("k").agg(rows=nt.count(), n=difference.count(), least=difference.min())
+
+    kept = table.filter((pc.field("a") > -1) | (pc.field("b") > 1))
+    # A missing key makes no group.
+    kept = kept.filter(pc.field("k").is_valid())
+    kept = kept.append_column("d", pc.subtract(kept["a"], kept["b"]))
+    expected = kept.group_by("k").aggregate([([], "count_all"), ("d", "count"), ("d", "min")])
+    expected = expected.rename_columns(["k", "rows", "n", "least"]).sort_by("k")
+    assert grouped.collect().sort_by("k").cast(expected.schema).equals(expected)
+
+
+def test_results_have_the_types_that_the_verbs_expect(rows: tuple[str, pa.Table]) -> None:
+    source, _ = rows
+    types = ("int8", "uint16", "int32", "uint64", "float32", "float64")
+    key = col("key") + 5  # The smallest is then 0, which every type holds.
+    cells = {f"{t}": key.cast(t) for t in types}
+    cells |= {f"half_{t}": key.cast(t) / 2 for t in types} | {"bool": key.cast("int32") > 0}
+    known = nt.read_parquet(source).select(k=col("unused").cast("int16"), **cells)
+    aggregates = {}
+    for name in cells:
+        value = col(name)
+        aggregates |= {f"{name}_max": value.max(), f"{name}_count": value.count()}
+        aggregates |= {f"{name}_sum": value.sum(), f"{name}_mean": value.mean()}
+    totals = known.group_by("k").agg(**aggregates, rows=nt.count().cast("uint32"))
+    assert totals._columns is not None
+    expected = {name: column.type for name, column in totals._columns.items()}
+    found = {field.name: _dataset._type_name(field.type) for field in totals.collect().schema}
+    assert found == expected
 
 
 def test_the_file_that_is_written_equals_what_collect_returns(
