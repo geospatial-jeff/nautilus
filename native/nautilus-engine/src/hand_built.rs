@@ -18,7 +18,7 @@ use nautilus_parquet::FileWriter;
 use nautilus_zarr::{Group, GroupWriter};
 use serde_json::Value;
 
-use crate::order::{self, Groups};
+use crate::old_order::{self as order, Groups};
 
 /// Builds the plan of `season` or `zarr`. `arguments` is a JSON object:
 ///
