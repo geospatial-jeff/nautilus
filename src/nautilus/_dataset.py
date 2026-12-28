@@ -253,9 +253,12 @@ def read_parquet(path: str | os.PathLike[str]) -> Dataset:
 def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) -> Dataset:
     """The cells of a Zarr group: a row per cell of its largest arrays, which must have the same dimensions.
 
-    The columns are those arrays, and the coordinate array of each dimension under the dimension's name. A cell is
-    missing if it holds the ``_FillValue`` or ``missing_value`` of its array's attributes, or ``missing``. The
-    ``fill_value`` of a Zarr array is a value and does not mean missing.
+    The columns are those arrays, and the arrays along one of their dimensions, such as the coordinates. A cell is
+    missing if it holds the ``_FillValue`` or ``missing_value`` of its array's attributes, or ``missing``, which does
+    not apply to coordinates. The ``fill_value`` of a Zarr array is a value and does not mean missing.
+
+    Numbers are used as they are stored. An array of cells that is packed with ``scale_factor`` or ``add_offset`` is
+    refused, but times that xarray stores as "days since" some day arrive as those numbers.
     """
     arguments: dict[str, Any] = {"path": os.fspath(path)}
     if missing is not None:
@@ -320,6 +323,9 @@ def run(
     ``threads`` is the number of threads that compute; one per core if left out. ``memory`` is a limit on the whole
     process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out. A plan that cannot stay
     inside it raises ``MemoryError`` before any data is read.
+
+    An error or Ctrl-C ends the run. Then there is no output, except that Ctrl-C while the outputs are being made
+    visible raises after all of them are there.
     """
     return _run(outputs, threads=threads, memory=memory)[1]
 

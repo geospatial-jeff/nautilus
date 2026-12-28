@@ -98,7 +98,10 @@ fn refuses(folder: &Path) {
     refused("refused", &["packed"], Unsupported, &["scale_factor"]);
     refused("refused", &["good", "other_chunks"], Unsupported, &["good", "other_chunks", "[2, 3]", "[4, 3]"]);
     refused("refused", &["good", "other_shape"], Unsupported, &["other_shape", "z", "y, x"]);
-    refused("refused", &["god"], Invalid, &["there is no column god", "good", "y, x"]);
+    let unknown = open("refused", &["god", "y"], false).unwrap();
+    assert!(unknown.schema().columns.is_empty());
+    let known = ["big", "blosc", "good", "gzip", "other_chunks", "packed", "sharded", "time", "y", "x"];
+    assert_eq!(unknown.names(), known);
     refused("format2", &["t"], Unsupported, &["Zarr format 2"]);
     refused("single", &["t"], Invalid, &["single array"]);
     refused("empty", &["t"], Invalid, &["no array"]);

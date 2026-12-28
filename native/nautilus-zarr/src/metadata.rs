@@ -294,6 +294,10 @@ mod tests {
         assert!(missing("float64", json!({"_FillValue": "NaN"}), None)[0].is_nan());
         // What xarray writes for 1e20 in a float32.
         assert_eq!(missing("float32", json!({"_FillValue": "AAAAgB2vFUQ="}), None), [1e20f32 as f64]);
+        // The default of netCDF. Without its feature float_roundtrip serde_json reads it one unit in the last place
+        // off, and then it hides no cell.
+        let default = serde_json::from_str(r#"{"_FillValue": 9.969209968386869e36}"#).unwrap();
+        assert_eq!(missing("float64", default, None), [9.969209968386869e36]);
         assert_eq!(missing("float32", json!({"missing_value": -9999}), Some(Literal::Float(0.5))), [-9999.0, 0.5]);
         assert_eq!(missing("int16", json!({"_FillValue": -1, "missing_value": [7, 8]}), None), [-1.0, 7.0, 8.0]);
         assert!(missing("uint8", json!({}), Some(Literal::Int(-9999))).is_empty());
