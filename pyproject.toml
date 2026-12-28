@@ -13,7 +13,16 @@ authors = [{ name = "Jeff Albrecht", email = "geospatialjeff@gmail.com" }]
 dependencies = ["pyarrow>=22"]
 
 [dependency-groups]
-dev = ["maturin==1.17.1", "pytest>=8", "ruff>=0.5", "black>=24", "mypy>=1.10", "numpy>=2"]
+dev = [
+    "maturin==1.17.1",
+    "pytest>=8",
+    "ruff>=0.5",
+    "black>=24",
+    "mypy>=1.10",
+    "numpy>=2",
+    "rasterio>=1.5",
+    "zarr>=3.2",
+]
 
 [tool.uv]
 # `uv run` and `uv sync` would build the engine again. `maturin develop` builds it.
