@@ -1,0 +1,17 @@
+[package]
+name = "nautilus-cog"
+description = "Reads cloud-optimized GeoTIFFs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+libdeflater.workspace = true
