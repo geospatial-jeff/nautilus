@@ -27,10 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv venv --python 3.14
-      # Editable install so mkdocstrings can import nautilus to build the API page from its docstrings.
-      - run: uv pip install -e ".[docs]"
-      - run: uv run mkdocs build --strict
+      # The engine is not built: mkdocstrings reads the docstrings of the API page from the files in src/.
+      - run: uv venv --python '>=3.14' && uv sync --locked --only-group docs
+      - run: uv run --no-sync mkdocs build --strict
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

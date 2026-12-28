@@ -3,17 +3,17 @@
 The public Python API, generated from source docstrings. Only this page is language-specific — after the
 Rust port it's regenerated from `rustdoc`; the guides and references don't change.
 
-## `source`
+## `read_parquet`
 
-::: nautilus.dsl.source
+::: nautilus.read_parquet
     options:
       show_root_heading: false
 
-## `Stream`
+## `Dataset`
 
-Every combinator returns a new `Stream`, so a value is reusable and side-effect-free.
+Every combinator returns a new `Dataset`, so a value is reusable and side-effect-free.
 
-::: nautilus.dsl.Stream
+::: nautilus.Dataset
     options:
       members_order: source
       show_root_heading: false
