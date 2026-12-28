@@ -1237,8 +1237,10 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
+ "libc",
  "libdeflater",
  "nautilus-core",
+ "serde_json",
 ]
 
 [[package]]

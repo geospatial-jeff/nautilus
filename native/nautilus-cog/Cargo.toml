@@ -15,3 +15,11 @@ nautilus-core.workspace = true
 arrow.workspace = true
 bytes.workspace = true
 libdeflater.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "decode"
+harness = false
