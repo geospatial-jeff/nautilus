@@ -117,8 +117,14 @@ impl<'a> Names<'a> {
         if let Some(name) = twice(keys.iter().chain(aggregates.iter().map(|call| &call.name))) {
             return Err(Error::invalid(format!("group_by: the result would have two columns {name}")));
         }
-        let keys = keys.iter().map(|name| Ok((name.as_str(), scope.find(name, "group_by")?.clone())));
-        let keys = keys.collect::<Result<_>>()?;
+        let key = |name: &'a String| {
+            let meaning = scope.find(name, "group_by")?;
+            if let Meaning::Cells(_) = meaning {
+                self.cells_of(name, meaning).map_err(|e| e.at("group_by"))?;
+            }
+            Ok((name.as_str(), meaning.clone()))
+        };
+        let keys = keys.iter().map(key).collect::<Result<_>>()?;
         let value = |call: &'a AggregateCall| {
             let verb = format!("group_by: {}", call.name);
             Ok((call, call.value.as_ref().map(|value| self.translate(&scope, value, "group_by", &verb)).transpose()?))
@@ -218,7 +224,10 @@ impl<'a> Names<'a> {
                 columns(value, &mut read);
                 let unreadable = read.iter().find(|name| !self.cells.iter().any(|(known, _)| known == **name));
                 let Some(stored) = unreadable.and_then(|name| schema.column(name)) else { return Ok(value.clone()) };
-                return Err(Error::unsupported(format!("the column {name} of type {}", stored.data_type)));
+                return Err(Error::unsupported(format!(
+                    "the column {} of type {}; per cell there can only be numbers and bool",
+                    stored.name, stored.data_type
+                )));
             }
             Meaning::Outer(at) if schema.columns[*at].varies == Varies::Item => "has one value per item",
             Meaning::Outer(_) => "has one value per place along a dimension",

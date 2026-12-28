@@ -337,7 +337,7 @@ impl Planner<'_> {
                         dimensions.join(", ")
                     )));
                 }
-                self.check_chunks().map_err(|e| e.at("write_zarr"))?;
+                self.check_corner().map_err(|e| e.at("write_zarr"))?;
                 let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
                 let writer = GroupWriter::new(
                     Path::new(path),
@@ -353,37 +353,26 @@ impl Planner<'_> {
         Ok(PhysicalOutput { name, columns, reduction: Arc::new(reduction), held, sink })
     }
 
-    /// Refuses blocks that cannot be the chunks of an array. Those begin at its first cell and have one size, and only
-    /// the last along a dimension may be cut. Each other chunk would have to be glued from up to four blocks.
-    fn check_chunks(&self) -> Result<()> {
-        let grid = self.source.grid();
-        let fits = |axis: usize| {
-            let sizes: Vec<_> = grid.axes[axis].starts.windows(2).map(|ends| ends[1] - ends[0]).collect();
-            Some(axis) == grid.item_axis
-                || sizes
-                    .split_last()
-                    .is_none_or(|(last, whole)| whole.iter().all(|s| *s == sizes[0]) && *last <= sizes[0])
-        };
-        if (0..grid.axes.len()).all(fits) {
+    /// Refuses a window that does not begin at the corner of a block. The chunks of an array begin at its first cell, so
+    /// each would have to be glued from up to four blocks.
+    fn check_corner(&self) -> Result<()> {
+        // Only images have a window. The blocks of a Zarr array are its chunks, from its first cell on.
+        let Some((first, block)) = self.window else { return Ok(()) };
+        if first.iter().zip(block).all(|(first, block)| first % block == 0) {
             return Ok(());
         }
-        let Some((first, block)) = self.window else {
-            return Err(Error::unsupported("an array from blocks that differ in size"));
-        };
+        let cells = self.source.grid().window();
         let nearest = |axis: usize| {
             let (at, size) = (first[axis], block[axis]);
-            if fits(axis) { at } else { (at + size / 2) / size * size }
+            let near = (at + size / 2) / size * size;
+            // A corner that the window does not reach may lie outside the image.
+            if near < at + cells[axis] { near } else { at / size * size }
         };
+        let ([row, column], [height, width], corner) = (first, block, [nearest(0), nearest(1)]);
         Err(Error::unsupported(format!(
-            "the window begins at row {}, column {}, inside a block of {} x {} cells, and an array would need chunks \
-             glued from several blocks; the nearest corner of a block is at row {}, column {}. A table can be made \
-             from any window",
-            first[0],
-            first[1],
-            block[0],
-            block[1],
-            nearest(0),
-            nearest(1),
+            "the window begins at row {row}, column {column}, inside a block of {height} x {width} cells; the nearest \
+             corner from which an array can be written is row {}, column {}. A table can be made from any window",
+            corner[0], corner[1]
         )))
     }
 }
