@@ -1278,6 +1278,7 @@ version = "0.2.0"
 dependencies = [
  "nautilus-core",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
