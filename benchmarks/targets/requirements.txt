@@ -1,0 +1,8 @@
+async-geotiff==0.6.0
+duckdb==2.0.1
+numpy==2.5.5
+obstore==0.12.1
+psutil==7.2.2
+pyarrow==27.0.0
+rasterio==1.5.2
+zarr==3.5.0
