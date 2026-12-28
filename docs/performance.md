@@ -5,19 +5,17 @@ engine. The numbers below are medians from the runners in `benchmarks/targets/` 
 and 4 slow cores), each beside a short program that does the same job without nautilus. Yours will differ
 — run the benchmarks on your own hardware.
 
-<!-- p2-docs-closer: the figures of this page are those of IMPLEMENTATION_PLAN.md at 683e8c3, measured by the builders.
-Replace them with the referee's round once p2-closer has written it, and check the sentence below the table. -->
-
 | Workload | Throughput | Program to beat | Benchmark |
 |---|---|---|---|
-| Parquet: sum and count by key, 2^28 rows, 8 threads | ~2,440M rows/s | DuckDB: ~1,000M rows/s | `parquet` |
-| Zarr: mean per latitude, 249M cells, 8 threads | ~1,390M cells/s | numpy loop: ~1,150M cells/s | `zarr` |
-| Satellite images over HTTP: a season of 64 Sentinel-2 scenes | 3.7 s | asyncio and numpy, 8 threads (`control.py`): 12.5 s | `season` |
+| Parquet: sum and count by key, 2^28 rows, 8 threads | ~2,516M rows/s | DuckDB: ~1,002M rows/s | `parquet` |
+| Zarr: mean per latitude, 249M cells, 8 threads | ~1,394M cells/s | numpy loop: ~1,147M cells/s | `zarr` |
+| Satellite images over HTTP: a season of 64 Sentinel-2 scenes | 3.6 s | asyncio and numpy, 8 threads (`control.py`): 12.5 s | `season` |
 
 The project's own builders measured these on 2026-12-28, on a machine where other programs also ran; they
 used 1 to 2 cores while `control.py` was timed. Compare only within a row, and take the season's
 comparison as rough: its two programs ran in different rounds of that day. nautilus ran the Zarr and
-season jobs from plans written by hand, which the planner now makes itself.
+season jobs from plans written by hand, which the planner now makes itself. Since then each job was run
+once more, while other programs used 3 of the 12 cores: 1,933M rows/s, 1,325M cells/s and 6.4 s.
 
 There is no row for Python per row or per batch, because there is no way to run it: a Python callable that
 does nothing held an eight-thread native pipeline to about 70,000 batches a second.
@@ -28,8 +26,8 @@ does nothing held an eight-thread native pipeline to about 70,000 batches a seco
 
     | Benchmark | What it stresses | Median | Peak resident memory |
     |---|---|---|---|
-    | `season`, 25 ms a request | Decoding, NDVI and a state per pixel and month | 3.7 s | up to 1.3 GB |
-    | `season`, 100 ms a request | The same, with four times the wait for each request | 4.0 s | up to 1.3 GB |
+    | `season`, 25 ms a request | Decoding, NDVI and a state per pixel and month | 3.6 s | up to 1.26 GB |
+    | `season`, 100 ms a request | The same, with four times the wait for each request | 3.9 s | up to 1.26 GB |
 
     `control.py` took 15.3 s at 100 ms.
 
@@ -55,4 +53,4 @@ of the season is 5.4 GB of real images and is not in the repository; `benchmarks
 what it must hold.
 
 The [performance changelog](https://github.com/geospatial-jeff/nautilus/blob/main/PERFORMANCE_CHANGELOG.md)
-records each optimization of the Python engine and its measured effect. It is on the branch `main`.
+records each optimization and its measured effect.
