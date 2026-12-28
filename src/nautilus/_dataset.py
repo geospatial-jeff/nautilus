@@ -381,9 +381,9 @@ def run(
     config = telemetry or DEFAULT_CONFIG
     registry = registry or RecorderRegistry()
     recorder, sampler = registry._begin(config, document, threads=threads, memory=limit)
-    if sampler is not None:
-        sampler.start()
     try:
+        if sampler is not None:
+            sampler.start()
         tables = _native.run(document, constants, threads, limit, recorder)
     except BaseException as error:
         if sampler is not None:
