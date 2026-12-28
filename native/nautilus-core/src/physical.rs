@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
+use arrow::datatypes::{Field, Schema, SchemaRef};
 
 use crate::plan::Expr;
 use crate::{BlockId, Error, Native, Rank, Result, Sink, Source, Split, ValueType, Wanted};
@@ -94,6 +95,8 @@ pub struct ReductionSpec {
     pub group_keys: Vec<(String, ArrayRef)>,
     /// Number of groups.
     pub groups: u32,
+    /// The types of the strip's columns, which [`Aggregate::column`] and [`KeyLayout::Range`] name by their place.
+    pub columns: Vec<ValueType>,
     /// The keys that vary within a split. No keys means one value per group.
     pub keys: Vec<(String, KeyLayout)>,
     /// What is computed.
@@ -102,12 +105,39 @@ pub struct ReductionSpec {
     pub grid: Arc<crate::BlockGrid>,
 }
 
+impl ReductionSpec {
+    /// The columns of [`ResultData::Table`](crate::ResultData::Table): the keys of the group, the keys that vary within
+    /// a split, the aggregates. `None` if the result is one value per cell,
+    /// [`ResultData::Block`](crate::ResultData::Block), which is when a key is a [`KeyLayout::Cell`].
+    pub fn table_schema(&self) -> Option<SchemaRef> {
+        let mut fields = vec![];
+        for (name, values) in &self.group_keys {
+            fields.push(Field::new(name, values.data_type().clone(), true));
+        }
+        for (name, key) in &self.keys {
+            let data_type = match key {
+                KeyLayout::Cell { .. } => return None,
+                KeyLayout::Axis { values, .. } => values.data_type().clone(),
+                KeyLayout::Raster(labels) => labels.values.data_type().clone(),
+                KeyLayout::Range { value_type, .. } => value_type.arrow(),
+            };
+            fields.push(Field::new(name, data_type, false));
+        }
+        for aggregate in &self.aggregates {
+            // Only a count has a value for a group whose values are all missing.
+            fields.push(Field::new(&aggregate.name, aggregate.result.arrow(), aggregate.function != Function::Count));
+        }
+        Some(Arc::new(Schema::new(fields)))
+    }
+}
+
 /// How a key that varies within a split becomes an index into the state. A place that has no group carries
 /// [`KeyLayout::MISSING`], and its cells belong to no group.
 #[derive(Clone, Debug)]
 pub enum KeyLayout {
-    /// The cell's own place along a dimension. Together with the other dimensions of the block this makes a dense
-    /// array per block, which owners hold.
+    /// The cell's own place along a dimension. There is such a key for every dimension but the items' own
+    /// ([`BlockGrid::item_axis`](crate::BlockGrid::item_axis)), over which the reduction folds, and in their order.
+    /// Together they make a dense array per block, which owners hold.
     Cell {
         /// The dimension of the cells.
         dimension: usize,
@@ -216,7 +246,8 @@ pub struct Aggregate {
     pub function: Function,
     /// Which of the strip's columns; `None` counts rows. Only a count may have `None`.
     pub column: Option<usize>,
-    /// The type of the result, and for a count the width of its state. A count that does not fit is an error.
+    /// The type of the result, which may be any: the finished value is cast to it, and one that does not fit is an
+    /// error. For a count it is also the width of the state.
     pub result: ValueType,
 }
 
@@ -232,14 +263,6 @@ pub enum Function {
     Max,
     /// A float64 sum divided by the count.
     Mean,
-}
-
-/// The number of blocks that [`HeldBy::Owners`] has, and with it the number of owners of an output.
-pub fn owners(held: &HeldBy) -> usize {
-    match held {
-        HeldBy::Scan { .. } => 1,
-        HeldBy::Owners { closes } => closes.len(),
-    }
 }
 
 /// The place of a reduction, which decides the size of its state.

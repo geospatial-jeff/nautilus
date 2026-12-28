@@ -51,7 +51,8 @@ arrow = { version = "60.3.0", default-features = false }
 parquet = { version = "60.3.0", default-features = false, features = ["arrow", "snap", "zstd"] }
 bytes = "1.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without the feature a float in a plan is read up to one unit in the last place off, and `==` misses the cell.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 object_store = { version = "0.14.3", default-features = false, features = ["http"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time"] }
 futures = "0.3"

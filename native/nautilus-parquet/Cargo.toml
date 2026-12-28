@@ -17,4 +17,10 @@ bytes.workspace = true
 parquet.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "decode"
+harness = false
