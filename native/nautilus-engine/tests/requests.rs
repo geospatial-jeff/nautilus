@@ -1,0 +1,94 @@
+//! What a plan reads: only the tiles that the window touches, in few requests, and once for all outputs.
+
+mod common;
+
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use common::{Files, document, plan, season, tiff_header, tile_ranges};
+use nautilus_core::physical::PhysicalPlan;
+use nautilus_core::plan::Constant;
+use nautilus_store::requests;
+use serde_json::json;
+
+fn requests_of(plan: &PhysicalPlan) -> usize {
+    plan.splits.iter().map(|split| requests(&split.reads)).sum()
+}
+
+#[test]
+fn a_window_that_touches_4_of_1024_tiles_reads_4() {
+    let (tile, sizes) = (64, vec![1000; 1024]);
+    let mut files = Files::default();
+    files.files.insert("http://server/a.tif".into(), tiff_header([32 * tile; 2], tile, 2, &sizes));
+    let table: Vec<(&str, ArrayRef)> = vec![
+        ("day", Arc::new(Int64Array::from(vec![1]))),
+        ("a", Arc::new(StringArray::from(vec!["http://server/a.tif"]))),
+    ];
+    let constants = [Constant::Table(RecordBatch::try_from_iter(table).unwrap())];
+    // Two cells on each side of the corner between the tiles 5 and 6 along both dimensions.
+    let window = json!({"row": 6 * tile - 2, "column": 6 * tile - 2, "height": 4, "width": 4});
+    let document = json!({
+        "version": 1,
+        "nodes": [
+            {"read_cog": {"items": 0, "bands": ["a"], "window": window, "align_to": "a"}},
+            {"group_by": {"input": 0, "keys": ["day"], "aggregates": [
+                {"name": "mean", "function": "mean", "value": {"column": "a"}}]}}
+        ],
+        "outputs": [{"input": 1, "sink": "collect"}]
+    });
+    let found = plan(&document, &constants, &files, 8).unwrap();
+    let read: Vec<_> = found.splits.iter().flat_map(|split| &split.reads).map(|r| r.range.clone().unwrap()).collect();
+    let tiles = tile_ranges(1024, &sizes);
+    let expected = [5 * 32 + 5, 5 * 32 + 6, 6 * 32 + 5, 6 * 32 + 6].map(|at: usize| tiles[at].clone());
+    assert_eq!(read, expected);
+    assert_eq!(requests_of(&found), 2, "neighbours in a row of tiles are one request");
+}
+
+#[test]
+fn the_season_needs_at_most_1600_requests() {
+    let mut files = Files::default();
+    let constants = season(&(0..64).collect::<Vec<_>>(), &mut files);
+    let found = plan(&document("season"), &constants, &files, 12).unwrap();
+    let headers = files.reads.lock().unwrap().len();
+    // One per image, and one per image and row of blocks.
+    assert_eq!((headers, requests_of(&found)), (64 * 3, 64 * 3 * 6));
+    assert!(headers + requests_of(&found) <= 1600);
+}
+
+#[test]
+fn both_outputs_of_the_season_share_one_scan() {
+    let mut files = Files::default();
+    let constants = season(&(0..13).collect::<Vec<_>>(), &mut files);
+    let both = document("season");
+    let mut one = both.clone();
+    one["outputs"].as_array_mut().unwrap().truncate(1);
+    let (both, one) = [both, one].map(|document| plan(&document, &constants, &files, 12).unwrap()).into();
+    assert_eq!((both.outputs.len(), one.outputs.len()), (2, 1));
+    assert_eq!(both.splits, one.splits, "the second output reads nothing more");
+    assert_eq!(both.outputs[0].columns, both.outputs[1].columns, "and computes nothing more");
+}
+
+#[test]
+fn a_split_never_grows_beyond_what_a_thread_should_hold() {
+    let mut files = Files::default();
+    // A row of 100 tiles, of which 8 cost 64 MiB or a little less.
+    let (tile, sizes) = (1024, vec![6_000_000; 100]);
+    files.files.insert("http://server/a.tif".into(), tiff_header([tile, 100 * tile], tile, 2, &sizes));
+    let table: Vec<(&str, ArrayRef)> = vec![("a", Arc::new(StringArray::from(vec!["http://server/a.tif"])))];
+    let constants = [Constant::Table(RecordBatch::try_from_iter(table).unwrap())];
+    let document = json!({
+        "version": 1,
+        "nodes": [
+            {"read_cog": {"items": 0, "bands": ["a"], "align_to": "a",
+                "window": {"row": 0, "column": 0, "height": tile, "width": 100 * tile}}},
+            {"group_by": {"input": 0, "keys": ["y", "x"], "aggregates": [
+                {"name": "most", "function": "max", "value": {"column": "a"}}]}}
+        ],
+        "outputs": [{"input": 1, "sink": {"write_zarr": {"path": "out.zarr"}}}]
+    });
+    let found = plan(&document, &constants, &files, 8).unwrap();
+    assert!(found.splits.iter().all(|split| split.cost() <= 64 << 20));
+    let blocks: Vec<_> = found.splits.iter().flat_map(|split| split.blocks.clone()).collect();
+    assert_eq!(blocks, (0..100).collect::<Vec<_>>());
+    assert!(found.splits.len() < 20, "and still joins: {} splits", found.splits.len());
+}

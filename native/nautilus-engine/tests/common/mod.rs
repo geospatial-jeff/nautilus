@@ -2,8 +2,8 @@
 #![allow(dead_code, reason = "each test uses a part")]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use bytes::Bytes;
@@ -28,16 +28,16 @@ impl Random {
     }
 }
 
-/// Files in memory. Counts what is asked for, so that a test can say what planning reads.
+/// Files in memory. Remembers what is asked for, so that a test can say what planning reads.
 #[derive(Default)]
 pub struct Files {
     pub files: BTreeMap<String, Vec<u8>>,
-    pub reads: AtomicUsize,
+    pub reads: Mutex<Vec<ReadRange>>,
 }
 
 impl Fetch for Files {
     fn read(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>> {
-        self.reads.fetch_add(reads.len(), Relaxed);
+        self.reads.lock().unwrap().extend_from_slice(reads);
         let one = |read: &ReadRange| match (self.files.get(&*read.object), &read.range) {
             (Some(file), Some(range)) => {
                 let end = |at: u64| (at as usize).min(file.len());
@@ -64,22 +64,29 @@ impl Fetch for Files {
     }
 }
 
+/// Where [`tiff_header`] puts the tiles.
+pub fn tile_ranges(count: usize, sizes: &[usize]) -> Vec<Range<u64>> {
+    let mut end = 8 + 2 + 12 * ENTRIES + 4 + 8 * count;
+    let range = |size: &usize| {
+        let start = end + 8;
+        end = start + size;
+        start as u64..end as u64
+    };
+    sizes.iter().map(range).collect()
+}
+
+const ENTRIES: usize = 9;
+
 /// The header of a tiled TIFF with deflate and predictor 2, as the season's files are. The tiles follow it, `sizes`
 /// bytes each, with 8 bytes before each one.
 pub fn tiff_header([height, width]: [usize; 2], tile: usize, bytes: usize, sizes: &[usize]) -> Vec<u8> {
     let count = height.div_ceil(tile) * width.div_ceil(tile);
     assert_eq!(sizes.len(), count);
     let long = |v: usize| (4u16, 1u32, v as u32);
-    const ENTRIES: usize = 9;
     let index = 8 + 2 + 12 * ENTRIES + 4;
     // One value is in the entry itself, more are at the place that it names.
     let list = |at: usize, first: usize| if count == 1 { long(first) } else { (4, count as u32, at as u32) };
-    let mut at = index + 8 * count;
-    let mut offsets = vec![];
-    for size in sizes {
-        offsets.push(at + 8);
-        at += 8 + size;
-    }
+    let offsets: Vec<_> = tile_ranges(count, sizes).into_iter().map(|range| range.start as usize).collect();
     let entries: [_; ENTRIES] = [
         (256u16, long(width)),
         (257, long(height)),
