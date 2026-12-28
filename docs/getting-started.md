@@ -84,37 +84,41 @@ needs no `if __name__ == "__main__":`. The native engine does not run across sev
 
 ## See what it did
 
-Every run records telemetry. `nt.run` returns it as a dict, and a few lines print where the time went:
+Every run records telemetry. `nt.run` returns it with the result, and a few lines print where the time went:
 
 ```python
 stations = nt.read_parquet("readings.parquet").group_by("station")
 means = stations.agg(mean=col("temperature").mean())
-report = nt.run([means.write_parquet("means.parquet")])
+report = nt.run([means.write_parquet("means.parquet")]).telemetry
 
-wall, waited = report["seconds"] * 1e6, report["waited_for_memory_seconds"] * 1e6
-print(f"summary   splits={report['splits']}   wall {wall:.0f}us   waited for memory {waited:.0f}us")
-print(" stage   instances  calls  busy_us")
-for name, stage in report["stages"].items():
-    busy = stage["busy_seconds"] * 1e6
-    print(f" {name:7} {stage['instances']:9} {stage['calls']:6} {busy:8.0f}")
+s = report.summary
+print(f"summary   rows_in={s.total_rows_in} rows_out={s.total_rows_out} errors={s.total_errors}   wall {s.wall_micros}us")
+print("stages in the order of the data")
+print(" stage   instances  rows_in  busy_us")
+for stage in s.per_stage:
+    print(f" {stage.operator_id:7} {stage.num_subtasks:9} {stage.rows_in_total:8} {stage.busy_micros_total:8}")
 ```
 
 <!-- the numbers differ from run to run -->
 
 ```text
-summary   splits=1   wall 767us   waited for memory 0us
- stage   instances  calls  busy_us
- scan           12     13       37
- state           1      2       18
- encode         12     13       19
- sink            1      2      310
+summary   rows_in=6 rows_out=3 errors=0   wall 767us
+stages in the order of the data
+ stage   instances  rows_in  busy_us
+ scan           12        6       37
+ state           1        3       18
+ encode         12        3       19
+ sink            1        3      310
 ```
 
-The `sink` did most of the work: creating a file takes longer than averaging six rows. With a million rows it
-is the `scan`, which decodes the input and adds it up. The file was read as one piece, a *split*, and the reader
-never waited for memory. Reading telemetry like this is how you tune a pipeline; the
-[telemetry reference](telemetry-reference.md) lists every metric. An output never replaces a file, so delete
-`means.parquet` before you run this again.
+The `sink` did most of the work: creating a file takes longer than averaging six rows. The `scan` turned 6 rows
+into 3 partial results, one per station. With a million rows the scan does most of the work, because it decodes the
+input and adds it up. Reading telemetry like this is how you tune a pipeline; the
+[telemetry reference](telemetry-reference.md) lists every metric.
+
+`report.to_markdown()` is a digest of all of this to hand to a coding agent, and `report.to_json()` is the full
+report, which explains every metric in it. For the rows and the report of one run call `means.run()` in place of
+`means.collect()`. An output never replaces a file, so delete `means.parquet` before you run this again.
 
 ## Next
 

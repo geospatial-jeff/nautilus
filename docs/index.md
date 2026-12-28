@@ -61,7 +61,7 @@ stations.agg(mean=col("temperature").mean()).collect(threads=4)
 
     ---
 
-    Every run records the time of each stage, the bytes read, and the peak memory — read them to see where time goes.
+    Every run records rows, the time of each stage, the bytes read, and the peak memory — read them to see where time goes.
 
     [:octicons-arrow-right-24: Telemetry](telemetry-reference.md)
 
