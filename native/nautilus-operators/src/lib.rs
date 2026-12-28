@@ -18,8 +18,8 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, Place, StateCost};
 use nautilus_core::{
-    Chunk, Column, Decoder, Encoded, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result, Sink,
-    Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
+    Chunk, Column, Decoder, Encoded, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result,
+    STRIP_CELLS, Sink, Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
 };
 
 pub use collect::Collect;
@@ -184,18 +184,11 @@ impl Operator for Scan {
         decoder.decode(&fetched.split, &fetched.bytes, &mut |chunk| {
             program.run(chunk, &mut |output, strip| match &mut uses[output] {
                 Use::Fold(shares, _) => shares.reduction.update(strip),
-                Use::PassOn(pixels, _) => {
-                    pixels.add(strip);
-                    Ok(())
-                }
-            })?;
-            for (output, of) in uses.iter_mut().enumerate() {
-                if let Use::PassOn(pixels, first) = of {
+                Use::PassOn(pixels, first) => {
                     let to = To::Instance { stage: STATE, instance: *first + chunk.block as usize };
-                    out.send(to, output, Payload::Chunk(pixels.take(chunk)))?;
+                    pixels.add(strip).map_or(Ok(()), |piece| out.send(to, output, Payload::Chunk(piece)))
                 }
-            }
-            Ok(())
+            })
         })
     }
 
@@ -211,8 +204,12 @@ impl Operator for Scan {
     }
 }
 
-/// Strips put together to one chunk. The filter and the mask of every column stay apart, because only the reduction
-/// knows which cells its aggregates count.
+/// The most cells of a piece that goes to an owner. No column of a piece reaches 1 MiB, from which on the allocator
+/// maps fresh memory: with whole tiles the page faults took 4% of the season's thread time.
+const PIECE_CELLS: usize = 64 * STRIP_CELLS;
+
+/// Strips put together to a piece of a chunk. The filter and the mask of every column stay apart, because only the
+/// reduction knows which cells its aggregates count.
 #[derive(Default)]
 struct Pixels {
     selected: Flags,
@@ -224,15 +221,15 @@ struct Pixels {
 struct Flags(Option<Vec<u8>>);
 
 impl Flags {
-    /// Appends the flags of a strip, which begins at cell `from` of `cells`.
-    fn add(&mut self, more: Option<&[u8]>, from: usize, cells: usize, strip: usize) {
+    /// Appends the flags of the `strip` cells that follow the first `before` of a piece of `cells` cells.
+    fn add(&mut self, more: Option<&[u8]>, before: usize, cells: usize, strip: usize) {
         match (&mut self.0, more) {
             (None, None) => {}
-            (Some(flags), None) => flags.resize(from + strip, 1),
+            (Some(flags), None) => flags.resize(before + strip, 1),
             (flags, Some(more)) => {
                 let flags = flags.get_or_insert_with(|| {
                     let mut flags = Vec::with_capacity(cells);
-                    flags.resize(from, 1);
+                    flags.resize(before, 1);
                     flags
                 });
                 flags.extend_from_slice(more);
@@ -242,34 +239,46 @@ impl Flags {
 }
 
 impl Pixels {
-    fn add(&mut self, strip: &Strip<'_>) {
-        let cells = strip.chunk.shape.cells();
+    /// Takes in the next strip of a chunk, and returns the piece that it completes.
+    fn add(&mut self, strip: &Strip<'_>) -> Option<Chunk<'static>> {
+        let of = strip.chunk;
+        // A piece is a number of steps along the first dimension that has more than one. It ends where a strip ends,
+        // because a step is one or more rows, or else a cell and a piece then a number of whole strips.
+        let along = of.shape.iter().position(|&cells| cells > 1).unwrap_or(0);
+        let step: usize = of.shape[along + 1..].iter().map(|&cells| cells as usize).product();
+        let cells = (PIECE_CELLS / step).max(1) * step;
+        let from = strip.cells.start / cells * cells;
+        let cells = cells.min(of.shape.cells() - from);
+
         if self.columns.is_empty() {
             let empty = |c: &Column<'_>| (Values::with_capacity(c.values.value_type(), cells), Flags::default());
             self.columns = strip.columns.iter().map(empty).collect();
         }
-        let (from, len) = (strip.cells.start, strip.cells.len());
-        self.selected.add(strip.selected, from, cells, len);
+        let (before, len) = (strip.cells.start - from, strip.cells.len());
+        self.selected.add(strip.selected, before, cells, len);
         for ((values, valid), column) in self.columns.iter_mut().zip(strip.columns) {
             values.extend(&column.values);
-            valid.add(column.valid.as_deref(), from, cells, len);
+            valid.add(column.valid.as_deref(), before, cells, len);
         }
-    }
+        if strip.cells.end < from + cells {
+            return None;
+        }
 
-    fn take(&mut self, of: &Chunk<'_>) -> Chunk<'static> {
         let Pixels { selected, columns } = std::mem::take(self);
+        let mut shape = of.shape;
+        shape[along] = (cells / step) as u32;
         let whole = |(values, valid): (_, Flags)| Column {
             valid: valid.0.map(Into::into),
-            ..Column::dense(values, of.shape.len())
+            ..Column::dense(values, shape.len())
         };
-        Chunk {
+        Some(Chunk {
             item: of.item,
             block: of.block,
-            offset: of.offset,
-            shape: of.shape,
+            offset: of.shape.place(from).plus(&of.offset),
+            shape,
             selected: selected.0.map(Into::into),
             columns: columns.into_iter().map(whole).collect(),
-        }
+        })
     }
 }
 

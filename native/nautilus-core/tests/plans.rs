@@ -42,7 +42,8 @@ fn a_plan_that_this_engine_does_not_know_is_refused() {
 
 #[test]
 fn a_literal_comes_back_as_the_number_it_was() {
-    let numbers = [0.1, 5.0, -0.0, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Literal::Float);
+    let numbers =
+        [0.1, 1.8233521453552415, 5.0, -0.0, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Literal::Float);
     for literal in numbers.into_iter().chain([i64::MIN, 0, i64::MAX].map(Literal::Int)).chain([Literal::Bool(true)]) {
         let written = serde_json::to_string(&literal).unwrap();
         let read: Literal = serde_json::from_str(&written).unwrap();
