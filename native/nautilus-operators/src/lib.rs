@@ -205,7 +205,7 @@ impl Operator for Scan {
 }
 
 /// The most cells of a piece that goes to an owner. No column of a piece reaches 1 MiB, from which on the allocator
-/// maps fresh memory, whose pages cost: with whole tiles the season took 4% more thread time.
+/// gives freed memory back and maps it anew each time: with whole tiles the season took 4% more thread time.
 const PIECE_CELLS: usize = 64 * STRIP_CELLS;
 
 /// Strips put together to a piece of a chunk. The filter and the mask of every column stay apart, because only the

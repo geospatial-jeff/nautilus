@@ -1,0 +1,113 @@
+//! The limit is a promise about the resident memory of the process. This runs a graph that allocates what it has paid
+//! for, much more in total than the limit, and then asks the operating system.
+//!
+//! The only test of its file, because the peak is that of the whole process.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use common::{mix, operator};
+use nautilus_core::physical::StateCost;
+use nautilus_core::{Error, ErrorKind, Lease, Native, Out, Payload, Rank, Result, Split, Stage, State, To};
+use nautilus_runtime::{Graph, Limits, allocator, memory, run};
+use nautilus_store::Store;
+
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::Allocator;
+
+const THREADS: usize = 8;
+const OWNERS: usize = 4;
+const SPLITS: u64 = 2500;
+const SPLITS_PER_GROUP: u64 = 50;
+/// Bytes that each owner holds of a group.
+const STATE: usize = 4 << 20;
+const LIMIT: u64 = 600_000_000;
+
+fn state(group: u32, bytes: Vec<u8>, lease: Lease) -> Payload {
+    Payload::State(State { group, block: None, columns: vec![u8::values(bytes)], lease })
+}
+
+/// From 40 KB to 8 MB, so that blocks of every kind come and go: small, counted and mapped ones.
+fn decoded_bytes(rank: u64) -> u64 {
+    (40_000 << (mix(&[rank]) % 8)) + mix(&[rank, 1]) % 40_000
+}
+
+/// The scan decodes, the owners fold into arrays, and encoders get those. `fails_at` is a split that is damaged.
+fn graph(fails_at: Option<u64>) -> Graph {
+    let scan = move |payload, out: &dyn Out| {
+        let Payload::Split(split) = payload else { panic!("{payload:?}") };
+        let rank = split.split.item as u64;
+        if Some(rank) == fails_at {
+            return Err(Error::data("a bad tile"));
+        }
+        let cells = vec![rank as u8 | 1; split.split.decoded_bytes as usize];
+        let to = To::Instance { stage: 1, instance: rank as usize % OWNERS };
+        out.send(to, 0, state((rank / SPLITS_PER_GROUP) as u32, cells, Lease::none()))
+    };
+    let owner = || {
+        let held = Arc::new(Mutex::new(BTreeMap::<u32, Vec<u8>>::new()));
+        let folded = held.clone();
+        let on_data = move |payload, _: &dyn Out| {
+            let Payload::State(state) = payload else { panic!("{payload:?}") };
+            let cells = u8::slice(&state.columns[0]).unwrap();
+            let mut held = held.lock().unwrap();
+            let sums = held.entry(state.group).or_insert_with(|| vec![0; STATE]);
+            sums.iter_mut().zip(cells).for_each(|(sum, cell)| *sum = sum.wrapping_add(*cell));
+            Ok(())
+        };
+        let mut passed = 0;
+        let on_advance = move |mark: Rank, out: &dyn Out| -> Result<()> {
+            for group in passed / SPLITS_PER_GROUP..mark / SPLITS_PER_GROUP {
+                let sums = folded.lock().unwrap().remove(&(group as u32)).unwrap_or_default();
+                out.send(To::Any { stage: 2 }, 0, state(group as u32, sums, out.lease(STATE as u64)))?;
+            }
+            passed = mark;
+            Ok(())
+        };
+        operator(on_data, on_advance)
+    };
+    let nothing = |_, _: &dyn Out| Ok(());
+    let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: vec![], decoded_bytes: decoded_bytes(rank) };
+    let stage = |name, keyed, instances| Stage { name, keyed, instances };
+    let groups = (0..SPLITS / SPLITS_PER_GROUP).map(|group| (group * SPLITS_PER_GROUP, (group + 1) * SPLITS_PER_GROUP));
+    Graph {
+        splits: (0..SPLITS).map(split).collect(),
+        stages: vec![
+            stage("scan", false, (0..THREADS).map(|_| operator(scan, nothing)).collect()),
+            stage("state", true, (0..OWNERS).map(|_| owner()).collect()),
+            stage("encode", false, (0..THREADS).map(|_| operator(|_, _| Ok(()), nothing)).collect()),
+        ],
+        closes: groups.clone().map(|(_, closes)| closes).collect(),
+        state: groups.map(|(opens, closes)| StateCost { opens, closes, bytes: (STATE * OWNERS) as u64 }).collect(),
+        fixed_bytes: memory::resident_bytes(),
+        outputs: 0,
+        store: Store::new(1),
+    }
+}
+
+/// Bytes that are allocated now in blocks of 64 KiB and more.
+fn live_bytes() -> u64 {
+    allocator::reset_peak();
+    allocator::peak()
+}
+
+#[test]
+fn resident_memory_stays_within_a_tenth_of_the_limit() {
+    let limits = Limits { threads: THREADS, memory: LIMIT };
+    let all: u64 = (0..SPLITS).map(decoded_bytes).sum();
+    assert!(all > 5 * LIMIT, "{all}");
+    let before = live_bytes();
+
+    let report = run(graph(None), limits, &mut || false).unwrap();
+    assert!(report.peak_paid_bytes <= LIMIT);
+    assert!(report.peak_live_bytes > LIMIT / 2, "the run used only {} bytes", report.peak_live_bytes);
+    assert!(report.peak_resident_bytes >= report.peak_live_bytes);
+    assert!(report.peak_resident_bytes <= LIMIT / 10 * 11, "{} bytes were resident", report.peak_resident_bytes);
+    assert!(report.waited_for_memory_seconds > 0.0);
+    assert_eq!((report.unreturned_bytes, live_bytes()), (0, before));
+
+    let error = run(graph(Some(SPLITS / 2)), limits, &mut || false).unwrap_err();
+    assert_eq!((error.kind, live_bytes()), (ErrorKind::Data, before));
+}

@@ -229,6 +229,29 @@ impl Job {
     }
 }
 
+/// An operator made of two functions.
+struct Calls<D, A>(D, A);
+impl<D, A> Operator for Calls<D, A>
+where
+    D: FnMut(Payload, &dyn Out) -> Result<()> + Send,
+    A: FnMut(Rank, &dyn Out) -> Result<()> + Send,
+{
+    fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
+        self.0(payload, out)
+    }
+    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
+        self.1(mark, out)
+    }
+}
+
+/// See [`Calls`].
+pub fn operator(
+    on_data: impl FnMut(Payload, &dyn Out) -> Result<()> + Send + 'static,
+    on_advance: impl FnMut(Rank, &dyn Out) -> Result<()> + Send + 'static,
+) -> Box<dyn Operator> {
+    Box::new(Calls(on_data, on_advance))
+}
+
 /// What a payload goes back to, as its ticket should have it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
