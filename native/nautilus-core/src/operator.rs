@@ -41,7 +41,8 @@ pub trait Program: Send {
     ///   owner receives whole chunks.
     /// - The columns of a strip are those that the plan lists for the output, one value per cell.
     /// - `Strip::selected` is the output's filter. Where it is 0 the values are not defined.
-    /// - A column may have a mask ([`Column::valid`](crate::Column::valid)) in one strip of a chunk and none in the next.
+    /// - A column has a mask ([`Column::valid`](crate::Column::valid)) in all strips of a chunk or in none of them, and
+    ///   so has the filter.
     /// - An expression that several outputs use is computed once.
     fn run(&mut self, chunk: &Chunk<'_>, each: &mut dyn FnMut(usize, &Strip<'_>) -> Result<()>) -> Result<()>;
 }
@@ -174,13 +175,14 @@ pub trait Operator: Send {
 /// The runtime's side of a call. Valid only during that call.
 pub trait Out {
     /// Hands a payload to a later stage, with the ticket of the payload or advance that is being handled.
-    /// Never waits. An error means that the plan is wrong: a stage or an instance that does not exist.
+    /// Never waits. Gives an error once the run has failed, so that a long call ends early, and if there is no such
+    /// stage or instance. The operator returns it.
     fn send(&self, to: To, output: usize, payload: Payload) -> Result<()>;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
     ///
     /// All leases of a run together must be exactly what [`StateCost`](crate::physical::StateCost) lists, also for
     /// groups of which this instance has seen nothing: bytes that nobody takes over are never given back, and the
-    /// reader waits for them.
+    /// run fails.
     fn lease(&self, bytes: u64) -> Lease;
     /// The table that `collect` returns for this output.
     fn publish(&self, output: usize, table: RecordBatch);
