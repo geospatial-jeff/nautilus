@@ -70,6 +70,15 @@ def process_usage(pid: int) -> Usage | None:
     return Usage(rss=info[8], footprint=info[9], peak_footprint=info[30])
 
 
+def descendants(pid: int) -> list[int]:
+    """The processes that ``pid`` started and those that they started. psutil's ``children`` looks at every
+    process of the machine for this, which takes 5 ms, too long for something called 20 times a second.
+    """
+    found = (ctypes.c_int * 1024)()
+    n = ctypes.CDLL(None).proc_listchildpids(pid, found, ctypes.sizeof(found))
+    return [each for child in found[: max(n, 0)] for each in (child, *descendants(child))]
+
+
 def cpu_seconds(usage: resource.struct_rusage) -> float:
     return usage.ru_utime + usage.ru_stime
 
@@ -80,13 +89,13 @@ def machine_cpu_seconds() -> float:
     return sum(core.user + core.system + core.nice for core in psutil.cpu_times(percpu=True))
 
 
-def wait_until_quiet(seconds: float = 60) -> None:
-    """Return once other programs use less than 1.5 cores, or after ``seconds``."""
+def wait_until_quiet(cores: float, seconds: float = 60) -> None:
+    """Return once other programs use at most ``cores``, or after ``seconds``."""
     give_up = time.monotonic() + seconds
     while time.monotonic() < give_up:
         before = machine_cpu_seconds()
         time.sleep(2)
-        if (machine_cpu_seconds() - before) / 2 < 1.5:
+        if (machine_cpu_seconds() - before) / 2 <= cores:
             return
 
 
@@ -149,7 +158,7 @@ def rounds(
             if any(not record["equal"] for record in records[name]):
                 continue
             for attempt in range(1, _ATTEMPTS + 1):
-                wait_until_quiet()
+                wait_until_quiet(parsed.max_other_cores)
                 record = run(name, parsed.programs[name])
                 print(f"{line} {name}: {json.dumps(record)}", file=sys.stderr, flush=True)
                 quiet = record["other_cores_busy"] <= parsed.max_other_cores

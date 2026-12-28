@@ -22,7 +22,6 @@ from typing import Any
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 import compare
 import measure
-import psutil
 
 FOLDER = pathlib.Path(__file__).resolve().parent
 PROGRAMS = {"control": "control.py", "tile_loop": "tile_loop.py"}
@@ -42,11 +41,7 @@ class PeakMemory(threading.Thread):
 
     def run(self) -> None:
         while not self._done.wait(0.05):
-            try:
-                children = psutil.Process(self._pid).children(recursive=True)
-            except psutil.Error:
-                continue
-            pids = [self._pid, *(child.pid for child in children)]
+            pids = [self._pid, *measure.descendants(self._pid)]
             found = [usage for pid in pids if (usage := measure.process_usage(pid))]
             if not found:
                 continue
