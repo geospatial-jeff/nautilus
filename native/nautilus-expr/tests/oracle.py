@@ -150,7 +150,24 @@ def evaluate(expr, columns):
     result = cast(values, of["to"])
     if values.dtype.kind == "f" and result.dtype.kind in "iu":
         return result, arrow(result, valid(array))
-    return result, pc.cast(array, pa.from_numpy_dtype(result.dtype), safe=False)
+    by_arrow = pc.cast(array, pa.from_numpy_dtype(result.dtype), safe=False)
+    if values.dtype.kind in "iu" and values.dtype.itemsize == 8 and result.dtype == np.float32:
+        by_arrow = rounded_once(values, result, by_arrow)
+    return result, by_arrow
+
+
+def rounded_once(integers, by_numpy, by_arrow):
+    """What pyarrow casts from 64-bit integers to float32, with numpy's value where pyarrow is one step of float32 off.
+
+    That happens only from 2**53 on, where pyarrow's result is that of rounding to float64 first. nautilus rounds once,
+    as numpy does. It is put right here, because what is computed from the cast would differ too.
+    """
+    present = valid(by_arrow)
+    theirs, ours = by_arrow.drop_null().to_numpy(zero_copy_only=False), by_numpy[present]
+    is_large = np.abs(integers[present].astype("float64")) >= 2**53
+    is_next = (theirs == np.nextafter(ours, -np.inf)) | (theirs == np.nextafter(ours, np.inf))
+    np.testing.assert_array_equal(np.where(is_large & is_next, ours, theirs), ours)
+    return arrow(by_numpy, present)
 
 
 def read_cells(stream, dtype, shape, repeat):
