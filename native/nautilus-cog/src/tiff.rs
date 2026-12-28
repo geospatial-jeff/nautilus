@@ -19,8 +19,73 @@ pub(crate) struct Image {
     pub nodata: Option<u16>,
     /// Whether the tiles hold the difference to the pixel on the left (predictor 2).
     pub differences: bool,
+    /// `None` if the file does not say it.
+    pub place: Option<Place>,
     offsets: Vec<u64>,
     sizes: Vec<u64>,
+}
+
+/// Where an image lies: its affine transform and its coordinate system, as the tags of GeoTIFF give them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    /// The EPSG code. `None` too if the file describes a system that has no code.
+    pub system: Option<u64>,
+    /// x and y of the outer corner of the first pixel.
+    pub corner: [f64; 2],
+    /// What a step to the next column adds to x and y, and what one to the next row adds.
+    steps: [[f64; 2]; 2],
+}
+
+impl Place {
+    /// `scale`, `tie` and `matrix` are the values of ModelPixelScale, ModelTiepoint and ModelTransformation, empty for a
+    /// tag that is absent, and `keys` those of the GeoKeyDirectory. Tie points alone, without a scale, give no transform.
+    fn new(scale: &[f64], tie: &[f64], matrix: &[f64], keys: &[u64]) -> Option<Place> {
+        let (mut corner, steps) = match (scale, tie, matrix) {
+            (&[width, height, ..], &[column, row, _, x, y, ..], _) if width != 0. && height != 0. => {
+                ([x - column * width, y + row * height], [[width, 0.], [0., -height]])
+            }
+            (_, _, &[a, b, _, x, d, e, _, y, ..]) => ([x, y], [[a, d], [b, e]]),
+            _ => return None,
+        };
+        // A key that is stored in another tag, which none of these is, has the number of that tag in second place.
+        let key = |id| keys.chunks_exact(4).skip(1).find(|key| key[0] == id && key[1] == 0).map(|key| key[3]);
+        // GTRasterType 2: the coordinates are those of the middle of a pixel.
+        if key(1025) == Some(2) {
+            for (axis, corner) in corner.iter_mut().enumerate() {
+                *corner -= (steps[0][axis] + steps[1][axis]) / 2.;
+            }
+        }
+        // The projected system, or the geographic one of an image that has no other. 32767 is one without a code.
+        let system = key(3072).or_else(|| key(2048)).filter(|&code| code != 32_767);
+        Some(Place { system, corner, steps })
+    }
+
+    fn at(&self, row: f64, column: f64) -> [f64; 2] {
+        [0, 1].map(|axis| self.corner[axis] + column * self.steps[0][axis] + row * self.steps[1][axis])
+    }
+
+    /// Whether the pixels of two images cover the same ground. `repeat` and `other_repeat` say how many pixels of a common
+    /// grid one of their pixels is long, and `side` how many of them the images are wide. A tenth of a pixel of that grid
+    /// is allowed for, because writers round.
+    pub(crate) fn is_that_of(&self, repeat: u64, other: &Place, other_repeat: u64, side: u64) -> bool {
+        if self.system.zip(other.system).is_some_and(|(one, two)| one != two) {
+            return false;
+        }
+        let side = side as f64;
+        let pixel = self.steps[0][0].hypot(self.steps[0][1]) / repeat as f64;
+        [(0., 0.), (0., side), (side, 0.)].iter().all(|(row, column)| {
+            let one = self.at(row / repeat as f64, column / repeat as f64);
+            let two = other.at(row / other_repeat as f64, column / other_repeat as f64);
+            (one[0] - two[0]).hypot(one[1] - two[1]) <= pixel / 10.
+        })
+    }
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "x {}, y {}", self.corner[0], self.corner[1])?;
+        self.system.map_or(Ok(()), |code| write!(f, " in EPSG:{code}"))
+    }
 }
 
 /// Reads numbers from the start of a file, which may be cut off or wrong.
@@ -51,8 +116,8 @@ impl Header<'_> {
         Ok(self.bytes(at, bytes)?.iter().rev().fold(0, |number, byte| number << 8 | *byte as u64))
     }
 
-    /// The entries of the directory at `at` whose values are text or unsigned integers, and the place of the next
-    /// directory, which is 0 after the last. No tag that is looked at here has values of another type.
+    /// The entries of the directory at `at` whose values are text, unsigned integers or doubles, and the place of the
+    /// next directory, which is 0 after the last. No tag that is looked at here has values of another type.
     fn directory(&self, at: u64) -> Result<(Vec<Entry>, u64)> {
         let (count, mut entries) = (self.number(at, 2)?, vec![]);
         for entry in (0..count).map(|number| at + 2 + 12 * number) {
@@ -60,7 +125,7 @@ impl Header<'_> {
                 1 | 2 => 1,
                 3 => 2,
                 4 => 4,
-                16 => 8,
+                12 | 16 => 8,
                 _ => continue,
             };
             let (tag, count) = (self.number(entry, 2)?, self.number(entry + 4, 4)?);
@@ -76,6 +141,10 @@ impl Header<'_> {
 
     fn values(&self, entry: &Entry) -> Result<Vec<u64>> {
         (0..entry.count).map(|at| self.value(entry, at)).collect()
+    }
+
+    fn doubles(&self, entry: &Entry) -> Result<Vec<f64>> {
+        Ok(self.values(entry)?.into_iter().map(f64::from_bits).collect())
     }
 }
 
@@ -98,11 +167,13 @@ impl Image {
             value_type: ValueType::UInt8,
             nodata: None,
             differences: false,
+            place: None,
             offsets: vec![],
             sizes: vec![],
         };
         let (mut bits, mut format, mut compression, mut predictor, mut samples, mut tile_height) = (1, 1, 1, 1, 1, 0);
         let mut nodata = None;
+        let (mut scale, mut tie, mut matrix, mut keys) = (vec![], vec![], vec![], vec![]);
         let (entries, mut next) = head.directory(head.number(4, 4)?)?;
         for entry in &entries {
             let first = || head.value(entry, 0);
@@ -118,11 +189,16 @@ impl Image {
                 324 => image.offsets = head.values(entry)?,
                 325 => image.sizes = head.values(entry)?,
                 339 => format = first()?,
+                33550 => scale = head.doubles(entry)?,
+                33922 => tie = head.doubles(entry)?,
+                34264 => matrix = head.doubles(entry)?,
+                34735 => keys = head.values(entry)?,
                 // GDAL_NODATA: the number as text that ends with a zero byte.
                 42113 => nodata = Some(head.bytes(entry.start, entry.count)?),
                 _ => {}
             }
         }
+        image.place = Place::new(&scale, &tie, &matrix, &keys);
         let refuse = |what: String| Err(Error::unsupported(what));
         if image.tile == 0 {
             return refuse("an image in strips; it must be tiled".into());
@@ -291,6 +367,26 @@ mod tests {
             assert_eq!(parse(text, value_type), None, "{text}");
         }
         assert!(parse_nodata(b"none\0", ValueType::UInt8).is_err());
+    }
+
+    #[test]
+    fn a_place_comes_from_the_tags_of_geotiff() {
+        let (scale, tie) = ([10., 20., 0.], [2., 1., 0., 500., 800., 0.]);
+        let key = |id, value| [id, 0, 1, value];
+        let keys = |list: &[[u64; 4]]| [&[[1, 1, 0, list.len() as u64]], list].concat().concat();
+        let area = Place::new(&scale, &tie, &[], &keys(&[key(1025, 1), key(3072, 32613)])).unwrap();
+        // The tie point is the corner of the pixel in row 1 and column 2.
+        assert_eq!((area.corner, area.at(1., 2.), area.system), ([480., 820.], [500., 800.], Some(32613)));
+        let point = Place::new(&scale, &tie, &[], &keys(&[key(1025, 2), key(2048, 4326), key(3072, 32767)])).unwrap();
+        assert_eq!((point.corner, point.system), ([475., 830.], None));
+        let matrix = [10., 0., 0., 480., 0., -20., 0., 820., 0., 0., 0., 0., 0., 0., 0., 1.];
+        let same = Place::new(&[], &[], &matrix, &[]).unwrap();
+        assert!(same.is_that_of(1, &area, 1, 1000) && !same.is_that_of(1, &point, 1, 1000));
+        // Control points without a scale, or nothing at all.
+        assert!(
+            Place::new(&[], &tie, &[], &keys(&[key(3072, 32613)])).is_none()
+                && Place::new(&[], &[], &[], &[]).is_none()
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ import dataclasses
 import json
 import operator
 import os
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -325,13 +326,17 @@ def read_cog(scenes: Any, *, bands: Sequence[str], window: Window, align_to: str
     be keys.
 
     ``window`` counts pixels of the band ``align_to``. A band of lower resolution is repeated onto that grid; its
-    pixels must be a whole number of times as large. The dimensions are ``y`` and ``x``. All scenes must show the same
-    ground, because the window is counted from the corner of each image.
+    pixels must be a whole number of times as large. The dimensions are ``y`` and ``x``.
 
-    A pixel is missing where the file holds its nodata value. The numbers are those that are stored: a scale or an
-    offset that the file declares is not applied.
+    All images must show the same ground, because the window is counted from the corner of each. Those that say in their
+    headers that they lie elsewhere, or in another coordinate system, are refused: give the scenes of each place a
+    ``read_cog`` and a run of their own. An image that does not say where it lies is taken to lie where the others do.
 
-    An image must have square tiles, one band of uint8 or uint16 and Deflate compression; any other raises
+    A pixel is missing where the file holds its nodata value. A mask that is stored instead is refused, in the image or in
+    a file beside it (``x.tif.msk``); such a file beside an image on a server is not noticed, and its pixels count as
+    values. The numbers are those that are stored: a scale or an offset that the file declares is not applied.
+
+    An image must have square tiles, one band of uint8 or uint16 and Deflate compression. What is refused raises
     ``NotImplementedError`` when the plan is run. A mistake in the arguments raises ``ValueError`` or ``TypeError`` here.
     """
     with _naming("read_cog"):
@@ -374,12 +379,51 @@ def raster(array: Any, *, missing: int | None = None) -> _native.Raster:
 
     ``array`` is a numpy array or anything else with the buffer protocol, of any integer type but uint64; another type
     raises ``TypeError``. It must be stored row by row, or ``ValueError`` is raised; ``numpy.ascontiguousarray`` makes such
-    an array from a slice. ``missing`` is the label of the cells that belong to no group.
+    an array from a slice. ``missing`` is the label of the cells that belong to no group. Those that a numpy masked array
+    masks, such as what rasterio returns for ``read(1, masked=True)``, belong to none either.
 
     The labels are turned into runs of equal ones at once and the array is not kept, so pass it without a name of your
     own if its memory is to be free during the run.
     """
+    # numpy is no dependency, but whoever passes one of its arrays has imported it.
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(array, numpy.ndarray) and array.dtype.kind in "iu":
+        if isinstance(array, numpy.ma.MaskedArray):
+            array, missing = _without_mask(numpy, array, missing)
+        if not array.dtype.isnative:
+            # The engine compares the size of the integers and not the order of their bytes.
+            array = array.astype(array.dtype.newbyteorder("="), order="C")
+    elif _is_big_endian(array):
+        raise ValueError(
+            "raster: the integers are stored with the highest byte first; pass numpy.asarray(array)"
+        )
     return _native.raster(array, missing=missing)
+
+
+def _without_mask(numpy: Any, array: Any, missing: int | None) -> tuple[Any, int | None]:
+    """The labels as a plain array, and the label that now stands in the cells that were masked."""
+    if not numpy.ma.is_masked(array):
+        return array.data, missing
+    limits = numpy.iinfo(array.dtype)
+    if missing is not None and limits.min <= missing <= limits.max:
+        return array.filled(missing), missing
+    # What is stored under the mask can also be a label of a cell that is not masked, so another one is needed.
+    seen = array.compressed()
+    low, high = (int(seen.min()), int(seen.max())) if seen.size else (0, 0)
+    if high < limits.max:
+        return array.filled(high + 1), high + 1
+    if low > limits.min:
+        return array.filled(low - 1), low - 1
+    return array.astype("int64").filled(low - 1), low - 1
+
+
+def _is_big_endian(array: Any) -> bool:
+    """Whether these are integers whose bytes the engine would take in the wrong order."""
+    try:
+        order, kind = memoryview(array).format[:1], memoryview(array).format[1:]
+    except (TypeError, ValueError):
+        return False  # It is no array, which the engine says better.
+    return order in (">", "!") and kind in tuple("hilqHILQ")
 
 
 def run(
