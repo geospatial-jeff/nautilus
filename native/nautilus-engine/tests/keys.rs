@@ -58,10 +58,9 @@ impl Input {
                 bytes.extend(value.to_le_bytes());
             }
             let [time, row, column] = chunk;
-            files.files.insert(
-                format!("input.zarr/v/c/{time}/{row}/{column}"),
-                zstd::bulk::compress(&bytes, 0).unwrap(),
-            );
+            files
+                .files
+                .insert(format!("input.zarr/v/c/{time}/{row}/{column}"), zstd::bulk::compress(&bytes, 0).unwrap());
         }
         let folder = tempfile::tempdir().unwrap();
         for (name, bytes) in &files.files {

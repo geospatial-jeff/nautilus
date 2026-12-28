@@ -46,8 +46,9 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
         return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
     }
     check_targets(plan)?;
-    let Opened { source, window } = open(node, &names::used(plan), constants, fetch)?;
-    let planner = Planner { names: Names::new(plan, constants, &*source), constants, source: &*source, window };
+    let Opened { source, window, unused } = open(node, &names::used(plan), constants, fetch)?;
+    let names = Names::new(plan, constants, &*source, unused);
+    let planner = Planner { names, constants, source: &*source, window };
     let grid = Arc::new(source.grid().clone());
 
     let mut drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -86,14 +87,18 @@ struct Opened {
     source: Arc<dyn Source>,
     /// The first cell of the window in the images, and the cells of a block that nothing cuts.
     window: Option<([u64; 2], [u64; 2])>,
+    /// The names that the source has and its schema leaves out, because the plan does not use them.
+    unused: Vec<String>,
 }
 
 fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Opened> {
-    let whole = |source: Arc<dyn Source>| Opened { source, window: None };
+    let whole = |source: Arc<dyn Source>| Opened { source, window: None, unused: vec![] };
     Ok(match node {
         Node::ReadParquet { path } => whole(Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?)),
         Node::ReadZarr { path, missing } => {
-            whole(Arc::new(Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?))
+            let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?;
+            let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
+            Opened { source: Arc::new(group), window: None, unused }
         }
         Node::ReadCog { items, bands, window, align_to } => {
             let Some(Constant::Table(items)) = constants.get(*items) else {
@@ -101,7 +106,7 @@ fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch)
             };
             let stack = Stack::open(fetch, items, bands, *window, align_to).map_err(|e| e.at("read_cog"))?;
             let window = Some(([window.row, window.column], stack.tile()));
-            Opened { source: Arc::new(stack), window }
+            Opened { source: Arc::new(stack), window, unused: vec![] }
         }
         Node::Filter { .. } | Node::Select { .. } | Node::GroupBy { .. } => {
             return Err(Error::internal("a verb with an input is no source"));

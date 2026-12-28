@@ -3,7 +3,8 @@
 //!
 //! The planner ([`planner`]) takes all decisions, and everything that can be wrong with a computation is an error
 //! there, before the first split is read and before an output is created. What comes after it only carries out the
-//! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain`] prints the same plan and stops there.
+//! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain_with_cancel`]
+//! prints the same plan and stops there.
 
 pub mod explain;
 mod memory;

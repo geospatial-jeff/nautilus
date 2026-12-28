@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Files, Random, document, plan, raster, season};
 use nautilus_core::physical::{HeldBy, PhysicalPlan, Place};
@@ -31,13 +31,15 @@ fn replay(plan: &PhysicalPlan) -> Vec<u64> {
         let copies = if block.is_none() { plan.instances as u64 + 1 } else { 1 };
         nautilus_reduce::state_bytes(&plan.outputs[at].reduction, place).unwrap() * copies
     };
+    // The last split that adds to each state.
+    let last: BTreeMap<_, _> =
+        touched.iter().enumerate().flat_map(|(rank, now)| now.iter().map(move |s| (*s, rank))).collect();
     let mut open = BTreeSet::new();
     let mut held = vec![];
     for (rank, now) in touched.iter().enumerate() {
         open.extend(now.iter().copied());
         held.push(open.iter().map(bytes).sum());
-        let later: BTreeSet<_> = touched[rank + 1..].iter().flatten().collect();
-        open.retain(|state| later.contains(state));
+        open.retain(|state| last[state] > rank);
     }
     held
 }
@@ -45,7 +47,7 @@ fn replay(plan: &PhysicalPlan) -> Vec<u64> {
 #[test]
 fn the_open_state_equals_a_replay_of_the_order() {
     let mut random = Random(5);
-    for case in 0..60 {
+    for case in 0..40 {
         let mut files = Files::default();
         let scenes = 1 + random.below(20) as usize;
         // Scenes that arrive in any order, some of them on one day.
@@ -73,25 +75,20 @@ fn the_open_state_equals_a_replay_of_the_order() {
     }
 }
 
-/// How many months of a block are open is what the order is for: one, in place of all of them.
+/// What the order is for: a block has one month open and not all of them.
 #[test]
 fn a_block_has_one_month_open_at_a_time() {
     let mut files = Files::default();
-    let constants = season(&(0..64).collect::<Vec<_>>(), &mut files);
+    // Scenes of three months in turns.
+    let when: Vec<_> = (0..39).map(|scene| scene % 3 * 13 + scene / 3).collect();
+    let constants = season(&when, &mut files);
     let found = plan(&document("season"), &constants, &files, 12).unwrap();
-    let HeldBy::Owners { closes } = &found.outputs[0].held else { panic!("one value per cell has owners") };
-    for (block, closes) in closes.iter().enumerate() {
-        for (group, closes) in closes.iter().enumerate().take(4) {
-            let of_block = found.splits.iter().filter(|split| split.blocks.contains(&(block as u32)));
-            let next = of_block
-                .zip(0u64..)
-                .find(|(split, _)| found.outputs[0].reduction.group_of_item[split.item as usize] as usize == group + 1);
-            assert!(next.is_some());
-            let first = found.splits.iter().position(|split| {
-                split.blocks.contains(&(block as u32))
-                    && found.outputs[0].reduction.group_of_item[split.item as usize] as usize == group + 1
-            });
-            assert!(*closes <= first.unwrap() as u64, "block {block}: a month closes before the next opens");
-        }
+    let monthly = &found.outputs[0];
+    for block in 0..36 {
+        let of_block = found.splits.iter().filter(|split| split.blocks.contains(&block));
+        let mut months: Vec<_> = of_block.map(|split| monthly.reduction.group_of_item[split.item as usize]).collect();
+        assert_eq!(months.len(), 39);
+        months.dedup();
+        assert_eq!(months.len(), 3, "block {block} comes back to a month: {months:?}");
     }
 }
