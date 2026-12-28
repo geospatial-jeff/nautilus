@@ -7,8 +7,8 @@
 //!
 //! **Every byte that [`state_costs`] lists is leased exactly once.** The reader pays for the state of a group in every
 //! place where it can be, before anybody knows whether a cell will get there. So when a group closes, each place
-//! leases its share even if it holds nothing ([`Shares::close`]). A share that nobody leases is memory that the
-//! reader waits for until the run ends.
+//! leases its share even if it holds nothing ([`Shares::close`]). A share that nobody leases is never given back, and
+//! the run fails.
 
 mod collect;
 
@@ -205,37 +205,15 @@ impl Operator for Scan {
 }
 
 /// The most cells of a piece that goes to an owner. No column of a piece reaches 1 MiB, from which on the allocator
-/// maps fresh memory: with whole tiles the page faults took 4% of the season's thread time.
+/// maps fresh memory, whose pages cost: with whole tiles the season took 4% more thread time.
 const PIECE_CELLS: usize = 64 * STRIP_CELLS;
 
 /// Strips put together to a piece of a chunk. The filter and the mask of every column stay apart, because only the
 /// reduction knows which cells its aggregates count.
 #[derive(Default)]
 struct Pixels {
-    selected: Flags,
-    columns: Vec<(Values<'static>, Flags)>,
-}
-
-/// One byte per cell, not stored before the first strip that has any: until then all are 1.
-#[derive(Default)]
-struct Flags(Option<Vec<u8>>);
-
-impl Flags {
-    /// Appends the flags of the `strip` cells that follow the first `before` of a piece of `cells` cells.
-    fn add(&mut self, more: Option<&[u8]>, before: usize, cells: usize, strip: usize) {
-        match (&mut self.0, more) {
-            (None, None) => {}
-            (Some(flags), None) => flags.resize(before + strip, 1),
-            (flags, Some(more)) => {
-                let flags = flags.get_or_insert_with(|| {
-                    let mut flags = Vec::with_capacity(cells);
-                    flags.resize(before, 1);
-                    flags
-                });
-                flags.extend_from_slice(more);
-            }
-        }
-    }
+    selected: Option<Vec<u8>>,
+    columns: Vec<(Values<'static>, Option<Vec<u8>>)>,
 }
 
 impl Pixels {
@@ -251,14 +229,20 @@ impl Pixels {
         let cells = cells.min(of.shape.cells() - from);
 
         if self.columns.is_empty() {
-            let empty = |c: &Column<'_>| (Values::with_capacity(c.values.value_type(), cells), Flags::default());
+            let empty = |c: &Column<'_>| (Values::with_capacity(c.values.value_type(), cells), None);
             self.columns = strip.columns.iter().map(empty).collect();
         }
-        let (before, len) = (strip.cells.start - from, strip.cells.len());
-        self.selected.add(strip.selected, before, cells, len);
+        // A program gives a mask in all strips of a chunk or in none. If one were left out, the owner would find the
+        // piece's mask too short and fail.
+        let add = |flags: &mut Option<Vec<u8>>, more: Option<&[u8]>| {
+            if let Some(more) = more {
+                flags.get_or_insert_with(|| Vec::with_capacity(cells)).extend_from_slice(more);
+            }
+        };
+        add(&mut self.selected, strip.selected);
         for ((values, valid), column) in self.columns.iter_mut().zip(strip.columns) {
             values.extend(&column.values);
-            valid.add(column.valid.as_deref(), before, cells, len);
+            add(valid, column.valid.as_deref());
         }
         if strip.cells.end < from + cells {
             return None;
@@ -267,8 +251,8 @@ impl Pixels {
         let Pixels { selected, columns } = std::mem::take(self);
         let mut shape = of.shape;
         shape[along] = (cells / step) as u32;
-        let whole = |(values, valid): (_, Flags)| Column {
-            valid: valid.0.map(Into::into),
+        let whole = |(values, valid): (_, Option<Vec<u8>>)| Column {
+            valid: valid.map(Into::into),
             ..Column::dense(values, shape.len())
         };
         Some(Chunk {
@@ -276,7 +260,7 @@ impl Pixels {
             block: of.block,
             offset: of.shape.place(from).plus(&of.offset),
             shape,
-            selected: selected.0.map(Into::into),
+            selected: selected.map(Into::into),
             columns: columns.into_iter().map(whole).collect(),
         })
     }
