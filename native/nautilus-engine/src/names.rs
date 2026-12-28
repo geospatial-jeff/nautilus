@@ -27,6 +27,8 @@ pub enum Meaning {
 /// The names that a verb leaves, and which rows.
 struct Scope {
     names: Vec<(String, Meaning)>,
+    /// Other names that the user could have written here. No verb uses them, so the source was opened without them.
+    unused: Vec<String>,
     filter: Option<Expr>,
 }
 
@@ -98,14 +100,17 @@ pub struct Names<'a> {
     /// The columns that expressions can read, and whether each can have missing cells.
     cells: Vec<(String, ValueType)>,
     missing: Vec<bool>,
+    /// The names of the source that its schema leaves out.
+    unused: Vec<String>,
 }
 
 impl<'a> Names<'a> {
-    pub fn new(plan: &'a Plan, constants: &'a [Constant], source: &'a dyn Source) -> Names<'a> {
+    /// `unused` are the names that the source has and its schema leaves out.
+    pub fn new(plan: &'a Plan, constants: &'a [Constant], source: &'a dyn Source, unused: Vec<String>) -> Names<'a> {
         let of_cells = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
         let typed = of_cells.filter_map(|c| Some(((c.name.clone(), ValueType::from_arrow(&c.data_type)?), c.missing)));
         let (cells, missing) = typed.unzip();
-        Names { plan, constants, source, cells, missing }
+        Names { plan, constants, source, cells, missing, unused }
     }
 
     /// The `group_by` at a node of the plan.
@@ -173,7 +178,7 @@ impl<'a> Names<'a> {
                 if let Some(name) = twice(names.iter().map(|(name, _)| name)) {
                     return Err(Error::invalid(format!("select: two columns {name}")));
                 }
-                Ok(Scope { names, filter: before.filter })
+                Ok(Scope { names, unused: vec![], filter: before.filter })
             }
             Node::GroupBy { .. } => {
                 Err(Error::unsupported("the result of group_by can only be written or collected yet"))
@@ -191,7 +196,7 @@ impl<'a> Names<'a> {
         let columns = schema.columns.iter().enumerate().map(meaning);
         let bare = schema.dimensions.iter().enumerate().filter(|(_, name)| schema.column(name).is_none());
         let names = columns.chain(bare.map(|(at, name)| (name.clone(), Meaning::Dimension(at))));
-        Scope { names: names.collect(), filter: None }
+        Scope { names: names.collect(), unused: self.unused.clone(), filter: None }
     }
 
     /// An expression over the names of `scope` as one over the source's columns, whose types fit. `verb` is what a
@@ -258,7 +263,8 @@ impl Scope {
     fn find(&self, name: &str, verb: &str) -> Result<&Meaning> {
         let found = self.names.iter().find(|(known, _)| known == name);
         found.map(|(_, meaning)| meaning).ok_or_else(|| {
-            let names: Vec<_> = self.names.iter().map(|(name, _)| name.as_str()).collect();
+            let names = self.names.iter().map(|(name, _)| name).chain(&self.unused);
+            let names: Vec<_> = names.map(String::as_str).collect();
             Error::invalid(format!("{verb}: there is no column {name}; the columns are {}", names.join(", ")))
         })
     }

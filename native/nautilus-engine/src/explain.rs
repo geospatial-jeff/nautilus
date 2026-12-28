@@ -12,7 +12,7 @@ use nautilus_core::{Rank, Result};
 use nautilus_store::Store;
 
 use crate::Limits;
-use crate::memory::{Need, mb};
+use crate::memory::{self, Need, mb};
 use crate::order::{self, Leader};
 
 /// The text for a plan. `headers` is the number of requests that planning has sent.
@@ -36,14 +36,14 @@ fn write(
     let columns = if plan.wanted.columns.is_empty() { "none".into() } else { plan.wanted.columns.join(", ") };
     writeln!(to, "  columns   {columns}")?;
     let blocks = plan.splits.iter().map(|split| split.blocks.len()).max().unwrap_or(0);
-    writeln!(to, "  splits    {splits}, each of 1 item and at most {blocks} blocks")?;
+    writeln!(to, "  parts     {}, each of 1 item and at most {}", many(splits, "split"), many(blocks, "block"))?;
     let bytes = plan.splits.iter().flat_map(|split| &split.reads).map(|read| read.size).sum();
     let is_local = plan.splits.iter().flat_map(|split| &split.reads).all(|read| Store::is_local(&read.object));
     if is_local {
         writeln!(to, "  requests  none; at most {} from local files", mb(bytes))?;
     } else {
         let requests: usize = plan.splits.iter().map(|split| nautilus_store::requests(&split.reads)).sum();
-        writeln!(to, "  requests  {requests} for at most {}, after {headers} for headers", mb(bytes))?;
+        writeln!(to, "  requests  {requests} for at most {}, and {headers} for headers before", mb(bytes))?;
     }
     match leader {
         Leader::Source => writeln!(to, "  order     item after item")?,
@@ -51,21 +51,24 @@ fn write(
             let output = &plan.outputs[at];
             let keys: Vec<_> = output.reduction.group_keys.iter().map(|(name, _)| name.as_str()).collect();
             let groups = if keys.is_empty() { String::new() } else { format!("{} after {0}, ", keys.join(" and ")) };
-            writeln!(to, "  order     {groups}row after row of blocks, so that {} has little open", output.name)?;
+            let name = memory::short(&output.name);
+            writeln!(to, "  order     {groups}row after row of blocks, so that {name} has little open")?;
         }
     }
 
-    writeln!(to, "stages")?;
+    writeln!(to, "stages on {}", many(limits.threads, "thread"))?;
     let folds = plan.outputs.iter().any(|output| matches!(output.held, HeldBy::Scan { .. }));
     let owners = |output: &PhysicalOutput| match &output.held {
         HeldBy::Scan { .. } => 1,
         HeldBy::Owners { closes } => closes.len(),
     };
     let work = if folds { "decode, filter, compute, fold small state" } else { "decode, filter, compute" };
-    writeln!(to, "  scan      {} instances: {work}", plan.instances)?;
-    writeln!(to, "  state     {} instances: fold or merge", plan.outputs.iter().map(owners).sum::<usize>())?;
-    writeln!(to, "  encode    {} instances: compress", plan.instances)?;
-    writeln!(to, "  sink      {} instances: make an output visible at the end", plan.outputs.len())?;
+    let instances = |count| many(count, "instance");
+    writeln!(to, "  scan      {}: {work}", instances(plan.instances))?;
+    let owned = plan.outputs.iter().map(owners).sum();
+    writeln!(to, "  state     {}: fold what the scan sends, or merge what it folded", instances(owned))?;
+    writeln!(to, "  encode    {}: compress", instances(plan.instances))?;
+    writeln!(to, "  sink      {}: write, and make an output visible at the end", instances(plan.outputs.len()))?;
 
     for output in &plan.outputs {
         describe(to, plan, output)?;
@@ -84,7 +87,7 @@ fn write(
 
 fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> std::fmt::Result {
     let spec = &output.reduction;
-    writeln!(to, "output {:?}", output.sink)?;
+    writeln!(to, "output {}", output.name)?;
     if let Some(filter) = &output.columns.filter {
         writeln!(to, "  filter    {}", expression(filter))?;
     }
@@ -92,7 +95,8 @@ fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> st
         writeln!(to, "  key       {name}: constant within an item, so each value has a state of its own")?;
     }
     if !spec.group_keys.is_empty() {
-        writeln!(to, "            {} groups of these keys, each of which closes with its last split", spec.groups)?;
+        let groups = many(spec.groups as usize, "group");
+        writeln!(to, "            {groups} of these keys, each closed after its last split")?;
     }
     for (name, layout) in &spec.keys {
         let how = match layout {
@@ -125,8 +129,8 @@ fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> st
         HeldBy::Owners { closes } => {
             writeln!(
                 to,
-                "  state     held by {} owners, one per block: at most {each} a group and block",
-                closes.len()
+                "  state     held by {}, one per block: at most {each} a group and block",
+                many(closes.len(), "owner")
             )?;
         }
     }
@@ -135,12 +139,17 @@ fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> st
     writeln!(to, "            at most {} open; {early} of {} close before the end", mb(open), closes.len())
 }
 
+/// `1 block`, `2 blocks`.
+fn many(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
 /// An expression as Python writes it.
 fn expression(expr: &Expr) -> String {
     match expr {
         Expr::Column(name) => name.clone(),
         Expr::Literal(literal) => number(literal),
-        Expr::Cast { value, to } => format!("{}.cast({})", operand(value), to.name()),
+        Expr::Cast { value, to } => format!("{}.cast('{}')", operand(value), to.name()),
         Expr::Not(value) => format!("~{}", operand(value)),
         Expr::IsIn { value, values } => {
             let values: Vec<_> = values.iter().map(number).collect();

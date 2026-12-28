@@ -14,7 +14,7 @@ use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray}
 use common::{Files, tiff_header, zarr};
 use nautilus_core::plan::Constant;
 use nautilus_core::{Error, ErrorKind};
-use nautilus_engine::{Options, explain, explain_with_cancel, run};
+use nautilus_engine::{Options, explain_with_cancel, run};
 use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
 
@@ -114,6 +114,10 @@ impl Inputs {
 const ONE: [usize; 4] = [0, 0, TILE, TILE];
 const TWO: [usize; 4] = [0, 0, TILE, 2 * TILE];
 
+fn explain(document: &str, constants: &[Constant], options: Options) -> nautilus_core::Result<String> {
+    explain_with_cancel(document, constants, options, &mut || false)
+}
+
 fn count(input: usize, keys: &[&str]) -> Value {
     json!({"group_by": {"input": input, "keys": keys, "aggregates": [{"name": "n", "function": "count"}]}})
 }
@@ -193,6 +197,14 @@ fn every_refusal_names_what_is_wrong() {
             vec![collect(1)],
             Invalid,
             &["group_by: ", "no column nir", "red"],
+        ),
+        (
+            "an unknown name over Zarr",
+            vec![inputs.arrays(), count(0, &["latitud"])],
+            vec![collect(1)],
+            Invalid,
+            // Also the names that the plan does not use.
+            &["group_by: ", "no column latitud", "a, b, y, x"],
         ),
         (
             "a raster in an expression",

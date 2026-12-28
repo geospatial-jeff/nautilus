@@ -46,8 +46,9 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
         return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
     }
     check_targets(plan)?;
-    let Opened { source, window } = open(node, &names::used(plan), constants, fetch)?;
-    let planner = Planner { names: Names::new(plan, constants, &*source), constants, source: &*source, window };
+    let Opened { source, window, unused } = open(node, &names::used(plan), constants, fetch)?;
+    let names = Names::new(plan, constants, &*source, unused);
+    let planner = Planner { names, constants, source: &*source, window };
     let grid = Arc::new(source.grid().clone());
 
     let mut drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -86,14 +87,18 @@ struct Opened {
     source: Arc<dyn Source>,
     /// The first cell of the window in the images, and the cells of a block that nothing cuts.
     window: Option<([u64; 2], [u64; 2])>,
+    /// The names that the source has and its schema leaves out, because the plan does not use them.
+    unused: Vec<String>,
 }
 
 fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Opened> {
-    let whole = |source: Arc<dyn Source>| Opened { source, window: None };
+    let whole = |source: Arc<dyn Source>| Opened { source, window: None, unused: vec![] };
     Ok(match node {
         Node::ReadParquet { path } => whole(Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?)),
         Node::ReadZarr { path, missing } => {
-            whole(Arc::new(Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?))
+            let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?;
+            let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
+            Opened { source: Arc::new(group), window: None, unused }
         }
         Node::ReadCog { items, bands, window, align_to } => {
             let Some(Constant::Table(items)) = constants.get(*items) else {
@@ -101,7 +106,7 @@ fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch)
             };
             let stack = Stack::open(fetch, items, bands, *window, align_to).map_err(|e| e.at("read_cog"))?;
             let window = Some(([window.row, window.column], stack.tile()));
-            Opened { source: Arc::new(stack), window }
+            Opened { source: Arc::new(stack), window, unused: vec![] }
         }
         Node::Filter { .. } | Node::Select { .. } | Node::GroupBy { .. } => {
             return Err(Error::internal("a verb with an input is no source"));
@@ -177,6 +182,7 @@ impl Planner<'_> {
                 Key::Within(layout) => within.push((name.to_string(), layout)),
             }
         }
+        self.join_axes(&mut within);
         let is_cell = |layout: &KeyLayout| matches!(layout, KeyLayout::Cell { .. });
         // The array that is written has the dimensions in the order of the input, whatever the order of the keys.
         within.sort_by_key(|(_, layout)| if let KeyLayout::Cell { dimension } = layout { *dimension } else { 0 });
@@ -222,6 +228,23 @@ impl Planner<'_> {
             types: results.iter().map(|column| column.value_type).collect(),
             grid: grid.clone(),
         })
+    }
+
+    /// Makes keys that are the coordinates of all dimensions the places in a block, for which there is a dense layout.
+    /// Coordinates with a value that occurs twice stay as they are, because their cells belong to one group.
+    fn join_axes(&self, within: &mut [(String, KeyLayout)]) {
+        let place = |(_, layout): &(String, KeyLayout)| match layout {
+            KeyLayout::Cell { dimension } => Some(*dimension),
+            KeyLayout::Axis { dimension, group, values } if values.len() == group.len() => Some(*dimension),
+            _ => None,
+        };
+        let Some(places) = within.iter().map(place).collect::<Option<Vec<_>>>() else { return };
+        let grid = self.source.grid();
+        let has_all = (0..grid.axes.len()).filter(|at| Some(*at) != grid.item_axis).all(|at| places.contains(&at));
+        // One dimension alone makes a table, which is of more use than an array of one dimension.
+        if places.len() > 1 && has_all {
+            within.iter_mut().zip(places).for_each(|((_, layout), dimension)| *layout = KeyLayout::Cell { dimension });
+        }
     }
 
     /// The layout of a key. Adds the column that it reads to `columns`, if it reads one.
@@ -329,7 +352,7 @@ impl Planner<'_> {
             SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
             SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(Path::new(path)))),
             SinkCall::WriteZarr { path } => {
-                let dimensions = &self.source.schema().dimensions;
+                let mut dimensions = self.source.schema().dimensions.clone();
                 if !has_cells {
                     return Err(Error::invalid(format!(
                         "write_zarr: the result is a table and no array, because it is not grouped by the dimensions \
@@ -338,13 +361,18 @@ impl Planner<'_> {
                     )));
                 }
                 self.check_corner().map_err(|e| e.at("write_zarr"))?;
+                for (name, layout) in &reduction.keys {
+                    if let KeyLayout::Cell { dimension } = layout {
+                        dimensions[*dimension].clone_from(name);
+                    }
+                }
                 let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
                 let writer = GroupWriter::new(
                     Path::new(path),
                     &reduction.group_keys,
                     reduction.groups,
                     &reduction.grid,
-                    dimensions,
+                    &dimensions,
                     &arrays,
                 );
                 (path.clone(), Box::new(writer.map_err(|e| e.at("write_zarr"))?))

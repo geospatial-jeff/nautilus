@@ -3,9 +3,10 @@
 //!
 //! The planner ([`planner`]) takes all decisions, and everything that can be wrong with a computation is an error
 //! there, before the first split is read and before an output is created. What comes after it only carries out the
-//! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain`] prints the same plan and stops there.
+//! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain_with_cancel`]
+//! prints the same plan and stops there.
 
-mod explain;
+pub mod explain;
 mod memory;
 mod names;
 pub mod order;
@@ -67,11 +68,8 @@ pub fn run(
 
 /// What [`run`] would do with the same arguments, as text. Reads headers and footers but no data, and creates no
 /// output. A limit that is too small is no error here, because the text says what the run needs.
-pub fn explain(document: &str, constants: &[Constant], options: Options) -> Result<String> {
-    explain_with_cancel(document, constants, options, &mut || false)
-}
-
-/// As [`explain`], with `cancel` as in [`run`].
+///
+/// `cancel` works as in [`run`].
 pub fn explain_with_cancel(
     document: &str,
     constants: &[Constant],

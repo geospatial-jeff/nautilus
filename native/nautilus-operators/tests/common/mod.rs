@@ -201,6 +201,7 @@ impl Account for Returned {
 struct Recorder<'a> {
     sent: RefCell<Vec<(To, usize, Payload)>>,
     ledger: &'a Ledger,
+    tables: &'a RefCell<Vec<RecordBatch>>,
 }
 impl Out for Recorder<'_> {
     fn send(&self, to: To, output: usize, payload: Payload) -> Result<()> {
@@ -211,8 +212,8 @@ impl Out for Recorder<'_> {
         self.ledger.taken.fetch_add(bytes, Relaxed);
         Lease::new(bytes, self.ledger.returned.clone())
     }
-    fn publish(&self, _: usize, _: RecordBatch) {
-        unreachable!("the sink returns no table");
+    fn publish(&self, _: usize, table: RecordBatch) {
+        self.tables.borrow_mut().push(table);
     }
 }
 
@@ -245,8 +246,16 @@ enum Step {
 /// [`nautilus_core::operator`] allows next is taken, whichever `random` says: a split is admitted, any payload that
 /// waits is handled by any instance it may go to, or a stage is told of a mark, not always the first it could be told.
 ///
-/// Checks that what is given back for state was paid before, and that in the end everything is.
-pub fn run(stages: &mut [Stage], splits: &[Split], closes: &BTreeSet<Rank>, state: &[StateCost], random: &mut Random) {
+/// Checks that what is given back for state was paid before, and that in the end everything is. Returns the tables
+/// that sinks published.
+pub fn run(
+    stages: &mut [Stage],
+    splits: &[Split],
+    closes: &BTreeSet<Rank>,
+    state: &[StateCost],
+    random: &mut Random,
+) -> Vec<RecordBatch> {
+    let tables = RefCell::default();
     let end = splits.len() as Rank;
     let marks: BTreeSet<Rank> = closes.iter().copied().chain([end]).collect();
     let (mut ledger, mut next) = (Ledger::default(), 0);
@@ -296,7 +305,7 @@ pub fn run(stages: &mut [Stage], splits: &[Split], closes: &BTreeSet<Rank>, stat
             Step::Handle => {
                 let Frame { stage, instance, work, cause } = frames.swap_remove(random.below(frames.len()));
                 let instance = instance.unwrap_or_else(|| random.below(stages[stage].instances.len()));
-                let out = Recorder { sent: RefCell::default(), ledger: &ledger };
+                let out = Recorder { sent: RefCell::default(), ledger: &ledger, tables: &tables };
                 let operator = &mut stages[stage].instances[instance];
                 match work {
                     Work::Data(output, payload) => operator.on_data(output, payload, &out).unwrap(),
@@ -326,6 +335,7 @@ pub fn run(stages: &mut [Stage], splits: &[Split], closes: &BTreeSet<Rank>, stat
     }
     assert!(frames.is_empty() && next == end && told.iter().all(|mark| *mark == Some(end)), "the run hangs");
     assert_eq!((ledger.paid, ledger.paid), (ledger.taken.into_inner(), ledger.returned.0.load(Relaxed)));
+    tables.into_inner()
 }
 
 /// The closing rank of each group, for the splits that `counts` accepts.
