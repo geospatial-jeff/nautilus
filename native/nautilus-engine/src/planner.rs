@@ -215,7 +215,7 @@ impl Planner<'_> {
             Ok(Aggregate { name: call.name.clone(), function: call.function, column, result })
         };
         let aggregates = planned.into_iter().map(aggregate).collect::<Result<_>>()?;
-        let groups = order::groups(&of_items, self.source.schema().items)?;
+        let groups = order::groups(&of_items, self.source.schema().items)?.rising()?;
         let sent: Vec<_> = results.iter().map(|column| (column.value_type, column.missing)).collect();
         Ok(Draft {
             sent_bytes: if has_cells { Chunk::bytes_per_cell(&sent, columns.filter.is_some()) } else { 0 },

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
-use arrow::compute::{cast, take};
+use arrow::compute::{SortColumn, cast, lexsort_to_indices, take};
 use arrow::datatypes::DataType;
 use nautilus_core::physical::{HeldBy, KeyLayout, NEVER, PhysicalOutput, StateCost};
 use nautilus_core::{BlockGrid, Rank, Result, Split};
@@ -27,6 +27,25 @@ pub struct Groups {
     pub keys: Vec<(String, ArrayRef)>,
     /// Number of groups.
     pub count: u32,
+}
+
+impl Groups {
+    /// The same groups, numbered in rising order of their keys, of which the first counts most. The number is a
+    /// group's place in the array that is written, and that must not depend on the order in which the items are listed.
+    pub fn rising(self) -> Result<Groups> {
+        if self.keys.is_empty() {
+            return Ok(self);
+        }
+        let columns: Vec<_> =
+            self.keys.iter().map(|(_, values)| SortColumn { values: values.clone(), options: None }).collect();
+        let order = lexsort_to_indices(&columns, None)?;
+        let mut number = vec![0; order.len()];
+        order.values().iter().zip(0..).for_each(|(&before, now)| number[before as usize] = now);
+        let renumber = |group: &u32| if *group == KeyLayout::MISSING { *group } else { number[*group as usize] };
+        let of_row = self.of_row.iter().map(renumber).collect();
+        let keys = self.keys.iter().map(|(name, values)| Ok((name.clone(), take(values, &order, None)?)));
+        Ok(Groups { of_row, keys: keys.collect::<Result<_>>()?, count: self.count })
+    }
 }
 
 /// Numbers the distinct rows of `keys`, which have `rows` values each, in the order in which they first appear.
