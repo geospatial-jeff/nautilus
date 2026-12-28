@@ -1308,8 +1308,10 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
+ "libc",
  "nautilus-core",
  "parquet",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1365,6 +1367,7 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
+ "libc",
  "nautilus-core",
  "serde_json",
  "tempfile",

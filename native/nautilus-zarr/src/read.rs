@@ -23,6 +23,7 @@ pub struct Group {
     grid: BlockGrid,
     /// Those whose cells are columns.
     arrays: Vec<(String, ArrayInfo)>,
+    names: Vec<String>,
 }
 
 impl std::fmt::Debug for Group {
@@ -79,8 +80,9 @@ impl Group {
     /// `missing_value` of each array declare. It does nothing in an array whose type cannot hold it, and nothing in a
     /// column along an axis: where 0 means that no temperature was measured, the latitude 0 is still a latitude.
     ///
-    /// A used name that the group does not have, or an array that the engine cannot decode or put beside the others,
-    /// is an error that names it. An array that is not used never is one.
+    /// A used array that the engine cannot decode or put beside the others is an error that names it; an array that is
+    /// not used never is one. A used name that the group does not have is left out of the schema, because only the
+    /// caller knows which verb to blame for it; [`Group::names`] has those it can offer instead.
     pub fn open_for(fetch: &dyn Fetch, path: &str, used: &[String], missing: Option<Literal>) -> Result<Group> {
         Group::from_members(fetch, path, &members(fetch, path)?, used, missing)
     }
@@ -124,18 +126,8 @@ impl Group {
         }
 
         let (mut arrays, mut columns): (Vec<(String, ArrayInfo)>, _) = (vec![], vec![]);
-        for (at, name) in used.iter().enumerate().filter(|(at, name)| !used[..*at].contains(name)) {
-            let Some(array) = known.iter().find(|array| array.name == name) else {
-                if rows.dimensions.contains(&used[at]) {
-                    continue;
-                }
-                let fits = |array: &&Known<'_>| array.dimensions == rows.dimensions || array.axis(rows).is_some();
-                let mut names: Vec<_> = known.iter().filter(fits).map(|array| array.name).collect();
-                let bare = rows.dimensions.iter().map(String::as_str).filter(|name| !names.contains(name));
-                names.extend(bare.collect::<Vec<_>>());
-                let names = names.join(", ");
-                return Err(Error::invalid(format!("there is no column {name}; the columns are {names}")));
-            };
+        for (_, name) in used.iter().enumerate().filter(|(at, name)| !used[..*at].contains(name)) {
+            let Some(array) = known.iter().find(|array| array.name == name) else { continue };
             let is_cells = !array.is_coordinate();
             let varies = if is_cells && (&array.shape, &array.dimensions) == (&rows.shape, &rows.dimensions) {
                 Varies::Cells((0..rows.shape.len()).collect())
@@ -172,6 +164,14 @@ impl Group {
             }
         }
 
+        let fits = |array: &&Known<'_>| array.dimensions == rows.dimensions || array.axis(rows).is_some();
+        let mut names: Vec<_> = known.iter().filter(fits).map(|array| array.name.to_string()).collect();
+        for dimension in &rows.dimensions {
+            if !names.contains(dimension) {
+                names.push(dimension.clone());
+            }
+        }
+
         let chunk = match arrays.first() {
             Some((_, info)) => info.chunk.clone(),
             None => metadata::chunks(rows.document).map_err(|e| e.at(format!("{path}/{}", rows.name)))?,
@@ -189,7 +189,13 @@ impl Group {
         let grid = BlockGrid { axes: rows.shape.iter().zip(&chunk).map(axis).collect(), item_axis: Some(0) };
         let items = grid.axes[0].starts.len() - 1;
         let schema = DatasetSchema { dimensions: rows.dimensions.clone(), items, columns };
-        Ok(Group { path: path.to_string(), schema, grid, arrays })
+        Ok(Group { path: path.to_string(), schema, grid, arrays, names })
+    }
+
+    /// All names that a plan can use, also those of which nobody has looked whether the engine can decode them: the
+    /// arrays that have the dimensions of the rows or one of them, and then the dimensions without an array.
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 
     fn wanted(&self, wanted: &Wanted) -> Result<Vec<&(String, ArrayInfo)>> {
