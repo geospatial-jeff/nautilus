@@ -618,7 +618,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "percent",
             (),
             Reduction.LAST,
-            "psutil.cpu_percent(): host-wide CPU utilization since the previous sample, of all processes.",
+            "Host-wide CPU utilization since the previous sample, from psutil.cpu_times(), of all processes. Omitted "
+            "while the operating system has not updated its figures.",
             stability=Stability.EXPERIMENTAL,
         ),
         MetricSpec(

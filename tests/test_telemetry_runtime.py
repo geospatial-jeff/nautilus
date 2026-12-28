@@ -143,7 +143,8 @@ def test_everything_in_the_catalog_is_recorded_by_some_run(
     with pytest.raises(ValueError) as caught:
         totals(source).run(telemetry=FULL)
     reports = [written.telemetry, fetched.telemetry, caught.value.telemetry]  # type: ignore[attr-defined]
-    assert set().union(*map(check_against_the_catalog, reports)) == set(METRIC_SPECS)
+    missing = set(METRIC_SPECS) - set().union(*map(check_against_the_catalog, reports))
+    assert missing <= {"host.cpu_percent"}, "macOS has a new figure only about once a second"
     events = {ev.name for report in reports for ev in report.events}
     # The first needs a run that is too large for a test, the second a signal.
     assert events == set(EVENT_SPECS) - {"memory.waited", "run.cancelled"}

@@ -10,7 +10,7 @@ Each entry gives what the metric measures, its unit and tier, and the metrics it
 | name | kind | unit | tier | reduction | labels | meaning | relates_to | derivation |
 |---|---|---|---|---|---|---|---|---|
 | `edge.queue_depth` | gauge | count | COUNTERS | max | edge_src, edge_dst | Payloads and advances waiting before the stage edge_dst. The queues have no limit of their own: the reader is what waits. In front of the scan edge_src is reader, and the payloads are splits read or, for local files, ready to be read. | memory.wait_micros, runtime.step_micros |  |
-| `host.cpu_percent` | gauge | percent | COUNTERS | last |  | psutil.cpu_percent(): host-wide CPU utilization since the previous sample, of all processes. |  |  |
+| `host.cpu_percent` | gauge | percent | COUNTERS | last |  | Host-wide CPU utilization since the previous sample, from psutil.cpu_times(), of all processes. Omitted while the operating system has not updated its figures. |  |  |
 | `host.mem_percent` | gauge | percent | COUNTERS | last |  | psutil.virtual_memory().percent: fraction of host physical memory in use at the sample. |  |  |
 | `host.net_bytes_recv` | gauge | bytes | COUNTERS | last |  | Bytes received across all host network interfaces since the previous sample (psutil.net_io_counters delta), by all processes; the OS-level counterpart to io.bytes_read. | io.bytes_read |  |
 | `host.net_bytes_sent` | gauge | bytes | COUNTERS | last |  | Bytes sent across all host network interfaces since the previous sample (psutil.net_io_counters delta), by all processes. |  |  |
