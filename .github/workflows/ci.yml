@@ -4,20 +4,21 @@ on:
   push:
   pull_request:
 
-# The base gates: lint, format, types, the import-linter contracts, and the hermetic unit suite. The
-# multi-node integration test (Docker) is a separate workflow (compose.yml); `pytest` here excludes it via
-# the `-m 'not docker'` default in pyproject. The benchmark regression gate is also its own workflow
-# (bench-check.yml) so its multi-minute sweep does not slow this fast feedback loop.
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv venv --python 3.14
-      - run: uv pip install -e ".[dev,fast,geo]"   # geo: the Sentinel-2 example + its hermetic tests
-      - run: uv run ruff check src tests
-      - run: uv run black --check src tests
-      - run: uv run mypy
-      - run: uv run lint-imports
+      # One version, so that a new release of clippy does not fail a change that is not at fault.
+      - run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt && rustup default 1.101.0
+      - run: uv venv --python '>=3.14' && uv sync --locked
+      - run: echo "PYO3_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+      - run: cargo fmt --manifest-path native/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path native/Cargo.toml --locked
+      - run: uv run maturin develop --release --locked
       - run: uv run pytest -q
+      - run: uv run mypy
+      - run: uv run ruff check .
+      - run: uv run black --check .
