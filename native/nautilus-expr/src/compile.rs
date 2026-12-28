@@ -4,7 +4,7 @@ use nautilus_core::physical::OutputColumns;
 use nautilus_core::plan::{BinaryOp, Expr, Literal};
 use nautilus_core::{Error, Result, ValueType, Values, each_type};
 
-use crate::missing::can_be_missing;
+use crate::present::where_true;
 
 /// One kernel. A `usize` is the place of the step whose result it reads, which is always an earlier one.
 #[derive(Debug, PartialEq)]
@@ -86,22 +86,24 @@ pub fn steps(columns: &[(String, ValueType)], outputs: &[OutputColumns]) -> Resu
     let types = columns.iter().map(|(_, value_type)| *value_type).collect();
     let mut list = Steps { columns: types, steps: vec![], masks: vec![], filters: vec![], outputs: vec![] };
     for output in outputs {
-        let filter = match &output.filter {
-            None => None,
-            Some(condition) => {
-                let cells = list.add(columns, condition)?;
-                if list.type_of(cells) != ValueType::Bool {
-                    let found = list.type_of(cells).name();
-                    return Err(Error::invalid(format!("the condition of a filter must be bool, not {found}")));
-                }
-                let found = Found { cells, mask: list.mask(cells) };
-                Some(place_of(&mut list.filters, found))
+        // What stands in a cell that the filter drops is not defined, so masks need not tell of those cells.
+        let mut present = vec![false; columns.len()];
+        let mut filter = None;
+        if let Some(condition) = &output.filter {
+            let cells = list.add(columns, condition)?;
+            if list.type_of(cells) != ValueType::Bool {
+                let found = list.type_of(cells).name();
+                return Err(Error::invalid(format!("the condition must be bool, not {found}")));
             }
-        };
+            let mask = list.mask(cells, &present);
+            filter = Some(place_of(&mut list.filters, Found { cells, mask }));
+            let certain = where_true(condition);
+            present = columns.iter().map(|(name, _)| certain.contains(name.as_str())).collect();
+        }
         let mut found = vec![];
-        for (column, missing) in output.columns.iter().zip(can_be_missing(output, |_| true)) {
+        for column in &output.columns {
             let cells = list.add(columns, column)?;
-            found.push(Found { cells, mask: if missing { list.mask(cells) } else { None } });
+            found.push(Found { cells, mask: list.mask(cells, &present) });
         }
         list.outputs.push(Output { filter, columns: found });
     }
@@ -117,7 +119,20 @@ fn place_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
 }
 
 impl Steps {
-    fn type_of(&self, step: usize) -> ValueType {
+    /// For each mask whether it can be there, when `missing` says it of the columns.
+    pub fn possible(&self, missing: &[bool]) -> Vec<bool> {
+        let mut possible: Vec<bool> = vec![];
+        for mask in &self.masks {
+            possible.push(match mask {
+                Mask::Load(column) => missing[*column],
+                Mask::Both(a, b) => possible[*a] || possible[*b],
+                Mask::Decided { left, right, .. } => [left.1, right.1].iter().flatten().any(|&mask| possible[mask]),
+            });
+        }
+        possible
+    }
+
+    pub fn type_of(&self, step: usize) -> ValueType {
         self.steps[step].1
     }
 
@@ -235,10 +250,7 @@ impl Steps {
             return Ok((op, cells, number));
         }
         match number {
-            Literal::Float(_) => {
-                check_64_bits(value_type, number)?;
-                Ok((op, self.cast(cells, ValueType::Float64), number))
-            }
+            Literal::Float(_) => Ok((op, self.cast(cells, ValueType::Float64), number)),
             Literal::Int(n) if convert(number, value_type).is_none() => {
                 // Beyond the range the result is the same for all cells. The smallest number of a type turns it into a
                 // comparison again, so that a missing cell stays missing.
@@ -255,31 +267,47 @@ impl Steps {
     }
 
     fn is_in(&mut self, value: usize, numbers: &[Literal]) -> Result<usize> {
-        let mut value = value;
         let of = self.type_of(value);
         let wrong = |number: &&Literal| matches!(number, Literal::Bool(_)) != (of == ValueType::Bool);
         if let Some(number) = numbers.iter().find(wrong) {
             return Err(Error::invalid(format!("is_in: {} is no {}", show(*number), of.name())));
         }
-        if is_integer(of) && numbers.iter().any(|number| matches!(number, Literal::Float(_))) {
-            numbers.iter().try_for_each(|number| check_64_bits(of, *number))?;
-            value = self.cast(value, ValueType::Float64);
+        if !is_integer(of) {
+            return Ok(self.is_one_of(value, numbers));
         }
-        let of = self.type_of(value);
-        let mut list = Values::with_capacity(of, numbers.len());
-        // A number that the type cannot hold is in no cell.
-        numbers.iter().filter_map(|number| convert(*number, of)).for_each(|cell| list.extend(&cell));
-        sort(&mut list);
-        Ok(place_of(&mut self.steps, (Step::IsIn(value, Cells(list)), ValueType::Bool)))
+        // As in a comparison, integers are looked for exactly and other numbers in float64.
+        let (whole, floats): (Vec<_>, Vec<_>) = numbers.iter().partition(|number| matches!(number, Literal::Int(_)));
+        if floats.is_empty() {
+            return Ok(self.is_one_of(value, &whole));
+        }
+        let as_float = self.cast(value, ValueType::Float64);
+        let in_floats = self.is_one_of(as_float, &floats);
+        if whole.is_empty() {
+            return Ok(in_floats);
+        }
+        let in_whole = self.is_one_of(value, &whole);
+        Ok(place_of(&mut self.steps, (Step::Binary(BinaryOp::Or, in_whole, in_floats), ValueType::Bool)))
     }
 
-    /// The mask of a step's result, added only when an output needs it.
-    fn mask(&mut self, step: usize) -> Option<usize> {
+    fn is_one_of(&mut self, value: usize, numbers: &[Literal]) -> usize {
+        let of = self.type_of(value);
+        let mut list = Values::with_capacity(of, numbers.len());
+        // No cell equals NaN, or a number that the type cannot hold.
+        let numbers = numbers.iter().filter(|number| !matches!(number, Literal::Float(n) if n.is_nan()));
+        numbers.filter_map(|number| convert(*number, of)).for_each(|cell| list.extend(&cell));
+        sort(&mut list);
+        place_of(&mut self.steps, (Step::IsIn(value, Cells(list)), ValueType::Bool))
+    }
+
+    /// The mask of a step's result, added only when an output needs it. `present` are the columns whose masks do not
+    /// matter to the output.
+    fn mask(&mut self, step: usize, present: &[bool]) -> Option<usize> {
         let mask = match self.steps[step].0 {
             Step::Constant(_) => return None,
+            Step::Load(column) if present[column] => return None,
             Step::Load(column) => Mask::Load(column),
-            Step::Cast(value) | Step::Not(value) | Step::IsIn(value, _) => return self.mask(value),
-            Step::Binary(op, left, right) => match (op, self.mask(left), self.mask(right)) {
+            Step::Cast(value) | Step::Not(value) | Step::IsIn(value, _) => return self.mask(value, present),
+            Step::Binary(op, left, right) => match (op, self.mask(left, present), self.mask(right, present)) {
                 (_, None, None) => return None,
                 (BinaryOp::And | BinaryOp::Or, a, b) => {
                     Mask::Decided { by: op == BinaryOp::Or, left: (left, a), right: (right, b) }
@@ -303,18 +331,6 @@ fn own_type(number: Literal) -> ValueType {
 
 fn is_integer(value_type: ValueType) -> bool {
     !matches!(value_type, ValueType::Bool | ValueType::Float32 | ValueType::Float64)
-}
-
-/// JSON has one kind of number, and an integer from 2^63 on arrives here as a rounded float. In a comparison with
-/// 64-bit integers the rounding could change the result, and the plan no longer tells whether it took place.
-fn check_64_bits(value_type: ValueType, number: Literal) -> Result<()> {
-    match number {
-        Literal::Float(n) if value_type.size() == 8 && n.abs() >= 2f64.powi(63) => Err(Error::unsupported(format!(
-            "{} cannot be compared with {n:e}, which a plan cannot hold exactly; cast it to float64",
-            value_type.name()
-        ))),
-        _ => Ok(()),
-    }
 }
 
 /// The number as one cell of a type; `None` if the type cannot hold it. A float type holds every number, rounded.
@@ -343,8 +359,8 @@ fn convert(number: Literal, to: ValueType) -> Option<Values<'static>> {
     })
 }
 
+/// Sorts numbers of which none is NaN, so that any two can be compared.
 fn sort(list: &mut Values<'static>) {
-    // No literal is NaN, so any two can be compared.
     each_type!(list, cells => cells.to_mut().sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)));
 }
 

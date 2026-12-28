@@ -177,9 +177,11 @@ pub fn repeat(column: &Column<'_>, shape: &Shape, first: usize, out: &mut Values
     let stored = Stored::new(shape, &column.repeat, first);
     match (&column.values, out) {
         (Values::Bool(from), Values::Bool(to)) => stored.repeat(from, &mut to.to_mut()[..cells]),
-        (from, to) => same_type!(from, to, [Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64], from, to => {
-            stored.repeat(from, &mut to.to_mut()[..cells])
-        }),
+        (from, to) => {
+            same_type!(from, to, [Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64], from, to => {
+                stored.repeat(from, &mut to.to_mut()[..cells])
+            })
+        }
     }
 }
 
@@ -201,9 +203,8 @@ struct Stored {
 impl Stored {
     fn new(shape: &Shape, repeat: &Shape, first: usize) -> Stored {
         let (place, last) = (shape.place(first), shape.len() - 1);
-        let row = (0..last).fold(0, |row, at| {
-            row * shape[at].div_ceil(repeat[at]) as usize + (place[at] / repeat[at]) as usize
-        });
+        let row = (0..last)
+            .fold(0, |row, at| row * shape[at].div_ceil(repeat[at]) as usize + (place[at] / repeat[at]) as usize);
         let each = repeat[last];
         Stored { row: row * shape[last].div_ceil(each) as usize, first: place[last] as usize, each: each as usize }
     }
