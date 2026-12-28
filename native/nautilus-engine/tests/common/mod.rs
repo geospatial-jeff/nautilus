@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use bytes::Bytes;
-use nautilus_core::physical::{Labels, PhysicalPlan};
+use nautilus_core::physical::{HeldBy, KeyLayout, Labels, PhysicalPlan};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{Error, Fetch, ReadRange, Result};
 use nautilus_engine::planner;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 
 /// Numbers that look random and are the same in every run.
@@ -139,8 +141,10 @@ pub fn plan(document: &Value, constants: &[Constant], files: &Files, instances: 
 }
 
 /// The season as `benchmarks/targets/season` has it, but of invented tile sizes: images of 10,980 x 10,980 pixels of
-/// which only the headers exist.
-pub fn season(scenes: usize, files: &mut Files) -> Vec<Constant> {
+/// which only the headers exist. `when` has the place of each scene in time: 13 follow each other in a month, 3 in a
+/// week, so that weeks reach over the ends of months.
+pub fn season(when: &[i64], files: &mut Files) -> Vec<Constant> {
+    let scenes = when.len();
     let mut random = Random(7);
     let mut columns: Vec<(&str, Vec<String>)> = vec![("red", vec![]), ("nir", vec![]), ("scl", vec![])];
     for scene in 0..scenes {
@@ -152,16 +156,24 @@ pub fn season(scenes: usize, files: &mut Files) -> Vec<Constant> {
             addresses.push(address);
         }
     }
-    // A scene about every other day, so that weeks reach over the ends of months.
-    let month = |scene: usize| format!("2023-{:02}", 5 + scene / 13);
-    let months: ArrayRef = Arc::new(StringArray::from_iter_values((0..scenes).map(month)));
+    let months = when.iter().map(|when| format!("2023-{:02}", 5 + when / 13));
+    let months: ArrayRef = Arc::new(StringArray::from_iter_values(months));
     let years: ArrayRef = Arc::new(Int64Array::from(vec![2023; scenes]));
-    let weeks: ArrayRef = Arc::new(Int64Array::from_iter_values((0..scenes as i64).map(|scene| 18 + scene / 3)));
+    let weeks: ArrayRef = Arc::new(Int64Array::from_iter_values(when.iter().map(|when| 18 + when / 3)));
     let mut table = vec![("month", months), ("iso_year", years), ("iso_week", weeks)];
     for (band, addresses) in columns {
         table.push((band, Arc::new(StringArray::from(addresses))));
     }
     vec![Constant::Table(RecordBatch::try_from_iter(table).unwrap()), raster(6144, 6144)]
+}
+
+/// The season's document with a window of 2 x 2 blocks, and five scenes of two months that are not in the order of time.
+pub fn small_season(files: &mut Files) -> (Value, Vec<Constant>) {
+    let mut constants = season(&[10, 14, 12, 13, 15], files);
+    constants[1] = raster(2048, 2048);
+    let mut document = document("season");
+    document["nodes"][0]["read_cog"]["window"] = json!({"row": 1024, "column": 1024, "height": 2048, "width": 2048});
+    (document, constants)
 }
 
 /// Fields of about 100 x 300 pixels, of which one in nine is none.
@@ -202,4 +214,79 @@ pub fn weather(files: &mut Files, [times, rows, columns]: [u64; 3], steps: u64) 
     }
     let group = json!({"zarr_format": 3, "node_type": "group", "attributes": {}});
     files.files.insert("input.zarr/zarr.json".into(), group.to_string().into_bytes());
+}
+
+/// Two files of two row groups each. `value` lies before `key`, and `unused` is not needed by the job.
+pub fn measurements(files: &mut Files) {
+    for file in 0..2i64 {
+        let keys: Vec<_> = (0..40).map(|row| (row * 7 + file) % 30 - 5).collect();
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("unused", Arc::new(Int64Array::from(vec![0; 40]))),
+            ("value", Arc::new(Float64Array::from(vec![0.25; 40]))),
+            ("key", Arc::new(Int64Array::from(keys))),
+        ];
+        let table = RecordBatch::try_from_iter(columns).unwrap();
+        let how = WriterProperties::builder().set_max_row_group_row_count(Some(20)).build();
+        let mut writer = ArrowWriter::try_new(vec![], table.schema(), Some(how)).unwrap();
+        writer.write(&table).unwrap();
+        files.files.insert(format!("input/{file}.parquet"), writer.into_inner().unwrap());
+    }
+}
+
+/// What the planner decides, a line per split and per property of an output. Leaves out the sizes of state and buffers,
+/// which other crates decide.
+pub fn decisions(plan: &PhysicalPlan) -> String {
+    let mut text = format!("read {}\n", plan.wanted.columns.join(", "));
+    for (rank, split) in plan.splits.iter().enumerate() {
+        let (item, blocks, reads) = (split.item, &split.blocks, split.reads.len());
+        text +=
+            &format!("{rank}: item {item}, blocks {blocks:?}, {reads} reads, {} bytes sent on\n", split.decoded_bytes);
+    }
+    for output in &plan.outputs {
+        let spec = &output.reduction;
+        text += &format!("{}\n", output.name);
+        for (what, expr) in output
+            .columns
+            .filter
+            .iter()
+            .map(|f| ("filter", f))
+            .chain(output.columns.columns.iter().map(|column| ("column", column)))
+        {
+            text += &format!("  {what} {}\n", serde_json::to_string(expr).unwrap());
+        }
+        text += &format!("  group of each item {:?}\n", spec.group_of_item);
+        for (name, values) in &spec.group_keys {
+            let values = arrow::compute::cast(values, &arrow::datatypes::DataType::Utf8).unwrap();
+            let values: Vec<_> = arrow::array::AsArray::as_string::<i32>(&values).iter().flatten().collect();
+            text += &format!("  key {name} = {}\n", values.join(", "));
+        }
+        for (name, key) in &spec.keys {
+            text += &format!("  key {name} = {}\n", layout(key));
+        }
+        for of in &spec.aggregates {
+            text += &format!("  {} = {:?} of {:?} as {}\n", of.name, of.function, of.column, of.result.name());
+        }
+        match &output.held {
+            HeldBy::Scan { closes } => text += &format!("  held by the scan, closes at {closes:?}\n"),
+            HeldBy::Owners { closes } => {
+                for (block, closes) in closes.iter().enumerate() {
+                    text += &format!("  held by the owner of block {block}, closes at {closes:?}\n");
+                }
+            }
+        }
+    }
+    text
+}
+
+fn layout(key: &KeyLayout) -> String {
+    match key {
+        KeyLayout::Cell { dimension } => format!("place along dimension {dimension}"),
+        KeyLayout::Axis { dimension, group, values } => {
+            format!("axis {dimension} with groups {group:?} of {} values", values.len())
+        }
+        KeyLayout::Raster(labels) => format!("{labels:?}"),
+        KeyLayout::Range { column, low, len, value_type } => {
+            format!("column {column} from {low} on, {len} values of {}", value_type.name())
+        }
+    }
 }

@@ -62,7 +62,7 @@ fn explain(
 ) -> PyResult<String> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let options = Options { threads, memory };
-    py.detach(|| nautilus_engine::explain(document, &constants, options)).map_err(exception)
+    py.detach(|| nautilus_engine::explain(document, &constants, options, &mut || false)).map_err(exception)
 }
 
 /// A raster of labels in the engine's form. It holds no reference to the array it was made from.
