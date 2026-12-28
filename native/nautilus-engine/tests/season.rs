@@ -136,3 +136,44 @@ fn equals_a_loop_over_all_pixels() {
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 2, "only the two outputs are left");
     }
 }
+
+/// The place of a group in an array follows from its keys, and not from the order in which the scenes are listed.
+#[test]
+fn groups_are_in_rising_order_although_the_newest_scene_is_listed_first() {
+    let folder = tempfile::tempdir().unwrap();
+    // As text, 10 would come before 9. The scene without a month belongs to no group.
+    let scenes = [(2024, Some(1)), (2023, Some(10)), (2023, None), (2024, Some(1)), (2023, Some(9))];
+    let mut addresses = vec![];
+    for scene in 0..scenes.len() {
+        let path = folder.path().join(format!("{scene}.tif"));
+        fs::write(&path, tiff(&vec![100 + scene as u16; TILE * TILE], [TILE; 2], TILE, 2)).unwrap();
+        addresses.push(path.to_str().unwrap().to_string());
+    }
+    let years: ArrayRef = Arc::new(Int64Array::from_iter_values(scenes.iter().map(|scene| scene.0)));
+    let months: ArrayRef = Arc::new(Int64Array::from_iter(scenes.iter().map(|scene| scene.1)));
+    let red: ArrayRef = Arc::new(StringArray::from(addresses));
+    let table = RecordBatch::try_from_iter([("year", years), ("month", months), ("red", red)]).unwrap();
+
+    let group = folder.path().join("out.zarr");
+    let plan = serde_json::json!({
+        "version": 1,
+        "nodes": [
+            {"read_cog": {"items": 0, "bands": ["red"], "align_to": "red",
+                "window": {"row": 0, "column": 0, "height": TILE, "width": TILE}}},
+            {"group_by": {"input": 0, "keys": ["year", "month", "y", "x"], "aggregates": [
+                {"name": "most", "function": "max", "value": {"column": "red"}},
+                {"name": "n", "function": "count"}]}}
+        ],
+        "outputs": [{"input": 1, "sink": {"write_zarr": {"path": group}}}]
+    });
+    let options = Options { threads: Some(4), memory: None };
+    run(&plan.to_string(), &[Constant::Table(table)], options, &mut || false).unwrap();
+
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(group.join("zarr.json")).unwrap()).unwrap();
+    assert_eq!(metadata["attributes"]["year"], serde_json::json!([2023, 2023, 2024]));
+    assert_eq!(metadata["attributes"]["month"], serde_json::json!([9, 10, 1]));
+    for (place, (most, n)) in [(104u16, 1i64), (101, 1), (103, 2)].into_iter().enumerate() {
+        assert_eq!(chunk(&group, "most", place, [0, 0], TILE * TILE * 2), most.to_le_bytes().repeat(TILE * TILE));
+        assert_eq!(chunk(&group, "n", place, [0, 0], TILE * TILE * 8), n.to_le_bytes().repeat(TILE * TILE));
+    }
+}
