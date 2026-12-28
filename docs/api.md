@@ -75,7 +75,17 @@ Every combinator returns a new `Dataset`, so a value is reusable and side-effect
       heading_level: 2
       show_root_heading: true
 
+::: nautilus.run_async
+    options:
+      heading_level: 2
+      show_root_heading: true
+
 ::: nautilus.explain
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.plan
     options:
       heading_level: 2
       show_root_heading: true
@@ -122,3 +132,10 @@ What `result.telemetry` is. The [telemetry reference](telemetry-reference.md) ha
     options:
       heading_level: 2
       show_root_heading: true
+
+## `nautilus.testing`
+
+::: nautilus.testing
+    options:
+      members_order: source
+      show_root_heading: false

@@ -1,6 +1,7 @@
 """What the engine records about a run: that a reader sees it while the run goes on, that it adds up, and that it is there
 after a run that failed. ``nautilus.telemetry`` makes a report of it, which has its own tests."""
 
+import asyncio
 import os
 import pathlib
 import signal
@@ -381,3 +382,38 @@ def test_a_registry_is_for_one_run(tmp_path: pathlib.Path, values: np.ndarray) -
     with pytest.raises(ValueError, match="make one for each run"):
         run([output], registry)
     assert registry.snapshot() == before
+
+
+def test_the_event_loop_is_free_during_a_run(gate: Gate) -> None:
+    async def watch() -> nt.RunResult:
+        running = asyncio.create_task(gate.largest().run_async(threads=1))
+        await asyncio.sleep(0.2)  # The run waits for pixels, and this returns all the same.
+        assert not running.done()
+        gate.permits.release(SCENES)
+        return await asyncio.wait_for(running, 30)
+
+    assert asyncio.run(watch()).to_table().num_rows == SCENES
+
+
+def test_cancelling_the_task_ends_the_run(gate: Gate, tmp_path: pathlib.Path) -> None:
+    registry = nt.RecorderRegistry()
+    outputs = [gate.largest().write_parquet(tmp_path / "out.parquet")]
+
+    async def give_up() -> None:
+        running = asyncio.create_task(nt.run_async(outputs, threads=1, registry=registry))
+        while registry.snapshot().status != "running":
+            await asyncio.sleep(0.001)
+        running.cancel()
+        await asyncio.wait_for(running, 30)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(give_up())
+    assert registry.report().status == "cancelled"
+    assert not (tmp_path / "out.parquet").exists()
+
+
+def test_run_async_raises_what_run_raises(tmp_path: pathlib.Path) -> None:
+    absent = nt.read_parquet(tmp_path / "absent.parquet").count_by("key")
+    with pytest.raises(OSError) as raised:
+        asyncio.run(absent.run_async())
+    assert raised.value.telemetry.status == "failed"  # type: ignore[attr-defined]

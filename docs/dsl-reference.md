@@ -37,9 +37,13 @@ Python code runs between the start of a run and its result.
 | Method | What it adds |
 |---|---|
 | `.filter(condition)` | Keep rows where `condition` is true. A row where it is missing is dropped. |
-| `.select(*names, **columns)` | Replace all columns: keep those in `names`, and add each `name=expression`. This is also how you drop a column (leave it out), rename one (`new=col("old")`) and add one. |
+| `.select(*names, **columns)` | Replace all columns: keep those in `names`, and add each `name=expression`. |
 | `.select(name=nt.raster(array, missing=None))` | Add a column with the label that a 2-D array of integers has at each cell's place, such as the number of a field. It can only be a key. `missing` is the label of cells that belong to no group, and so do the cells that a numpy masked array masks. |
+| `.drop(*names)` | Remove these columns and keep the others. |
+| `.rename({old: new})` | Rename columns and keep the others. |
+| `.with_column(name, value)` | Add a column, or replace the one of this name, and keep the others. `value` is an expression or an `nt.raster`. |
 | `.group_by(*keys).agg(name=…)` | Grouped `sum`/`count`/`mean`/`min`/`max` per key. Each keyword names an output column, e.g. `.group_by("lat").agg(mean=col("temp").mean(), hi=col("temp").max())`. `col("temp").count()` is `COUNT(col)` — the values of that column that are not missing; `nt.count()` is the separate `COUNT(*)`, rows per key. Rows with a missing key are left out. `.cast("uint16")` on an aggregate sets its type. |
+| `.count_by(key, count_col="count")` | Rows per key: short for `.group_by(key).agg(count=nt.count())`. |
 
 There is no `map`, `flat_map`, `apply`, `map_async`, `tokenize` or `explode`: the first four take a Python
 function, and the last two need text or lists in a cell, which holds a number or a bool. The Python engine on
@@ -48,6 +52,16 @@ the branch `main` has them.
 A name that is absent from the data raises at the verb if the verb before it says which columns there are, as
 `.select` and `read_cog` do. Otherwise it raises when the dataset runs, once the headers of the files have been
 read and before any data is.
+
+`.drop`, `.rename` and `.with_column` become the `.select` of the columns that later verbs use, so a message about a
+file that lacks one of these begins with `select`. If only the files say which columns there are, two mistakes are not
+noticed: `.drop` of a column that they do not have, and `.rename` to a name that they do have, whose column is replaced.
+
+```python
+warm = nt.read_parquet("readings.parquet").rename({"station": "site"}).with_column("f", col("temperature") * 1.8 + 32)
+warm.drop("temperature").group_by("site").agg(warmest=col("f").max()).collect()
+# [{'site': 1, 'warmest': 68.0}, {'site': 2, 'warmest': 86.0}, {'site': 3, 'warmest': 75.2}]
+```
 
 ### Expressions
 
@@ -135,15 +149,44 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 | `.collect()` | Run and return the rows as a `pyarrow.Table`; `.to_pylist()` on it gives `{column: value}` dicts. Takes the options of `nt.run`. |
 | `.run()` | The same, with the report beside the rows: returns a `RunResult`, whose `.to_table()` gives the rows and whose `.telemetry` is the [report](telemetry-reference.md). |
 | `nt.run([outputs], threads=None, memory=None, telemetry=None, sink=None, registry=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. |
+| `await .run_async()`, `await nt.run_async([outputs])` | The same in a program with an event loop, which stays free during the run. Cancelling the task ends the run. |
 | `.write_parquet(path)` | An output for `nt.run`: one Parquet file with a row per group. |
 | `.write_zarr(path)` | An output for `nt.run`: a Zarr group with an array per aggregate, for a result with one value per cell. |
 | `nt.explain([outputs])` | What a run would do, as text, without running it. |
+| `nt.plan([outputs])` | The plan document as a dict, for a program to inspect, store or compare. It says what you asked for and not how the engine would do it, and opens no file. |
 
 Only the result of `.group_by(…).agg(…)` can be collected or written, and no verb can follow it. All outputs
 of a run must read the same input. An output that exists already is refused and not replaced.
 
 There is no whole-dataset `count`, `sort`, or `limit` combinator. Get the rows with `.collect()`, then count,
 sort, or slice the `pyarrow.Table`.
+
+## Testing a pipeline
+
+`nautilus.testing` writes small inputs and compares results. It needs no numpy, `zarr` or `rasterio`.
+
+| Function | What it does |
+|---|---|
+| `batch(**columns)` | A `pyarrow.RecordBatch` from a list per column. |
+| `from_batches(path, *batches)` | Writes a Parquet file, a row group per batch, and returns its dataset. |
+| `from_arrays(path, arrays, dimensions=…, coordinates=None, chunks=None, missing=None)` | The same for a Zarr group, from numpy arrays or anything else with the buffer protocol. |
+| `from_images(folder, scenes, bands=…, missing=None)` | The same for images: `scenes` is the table for `read_cog` with arrays in place of addresses. |
+| `assert_same_values(actual, expected, rel_tol=1e-12)` | Fails, and says what differs, unless both hold the same rows in any order. `rel_tol` is for floats, whose last bits depend on the order in which threads add them. |
+| `value_digest(rows)` | A digest of the rows that ignores their order, to store and compare later. |
+| `multiset(result)` | The rows with how often each occurs, to see which ones differ. |
+| `op_counter(report, operator_id, name)` | A counter of the telemetry, summed over all instances of a stage. |
+
+```python
+from nautilus.testing import assert_same_values, batch, from_batches
+
+
+def mean_per_station(readings):
+    return readings.group_by("station").agg(mean=col("temperature").mean())
+
+
+made_up = from_batches("made_up.parquet", batch(station=[1, 1], temperature=[4.0, 6.0]), batch(station=[2], temperature=[9.0]))
+assert_same_values(mean_per_station(made_up).run(), [batch(station=[2, 1], mean=[9.0, 5.0])])
+```
 
 ## When to use what
 

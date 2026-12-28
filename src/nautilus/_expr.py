@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import numbers
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal, NoReturn
 
 type Number = bool | int | float
@@ -220,6 +220,20 @@ def type_of(document: Document, column: Callable[[str], str | None]) -> str | No
     if kind == "binary":
         return _type_of_binary(part, column)
     raise AssertionError(f"no expression has the form {kind}")
+
+
+def columns_of(document: Document) -> Iterator[str]:
+    """The names of the columns that an expression reads, as often as it does."""
+    [(kind, part)] = document.items()
+    if kind == "column":
+        yield part
+    elif kind in ("cast", "is_in"):
+        yield from columns_of(part["value"])
+    elif kind == "not":
+        yield from columns_of(part)
+    elif kind == "binary":
+        yield from columns_of(part["left"])
+        yield from columns_of(part["right"])
 
 
 def _type_of_binary(part: Document, column: Callable[[str], str | None]) -> str | None:

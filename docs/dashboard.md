@@ -78,7 +78,8 @@ With `--telemetry off` nothing is recorded that the page could show, so the comm
 ## A saved report
 
 `nautilus serve --report PATH` shows the report of a finished run in the same page, without running
-anything. `nautilus run --save PATH` writes one. A run that failed has its report on the exception:
+anything. `nautilus run --save PATH` writes one, also of a run that fails. In Python a run that failed has its report on the
+exception:
 
 ```
 except Exception as error:

@@ -61,7 +61,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   produces a **plan document** and nothing more. Start one with `read_parquet`, `read_zarr` or
   `read_cog`.
 - **Verb / terminal** — A verb is a method that adds a node and returns a new Dataset: `filter`, `select`,
-  and `group_by(...).agg(...)`, which count as one. A terminal is what plans and runs the Dataset:
+  and `group_by(...).agg(...)`, which count as one. `drop`, `rename` and `with_column` add a `select`, and
+  `count_by` a `group_by`. A terminal is what plans and runs the Dataset:
   `collect`, or `nt.run` for one or more outputs.
 - **Output** — A Dataset and where its rows go, as `write_parquet` and `write_zarr` return it
   (`nautilus.Output`). The outputs of one run read the same input and share its scan.

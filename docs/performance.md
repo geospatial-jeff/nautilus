@@ -52,5 +52,9 @@ runs with their range; the jobs are in the table above. The same two commands wi
 of the season is 5.4 GB of real images and is not in the repository; `benchmarks/targets/README.md` says
 what it must hold.
 
+For a benchmark that makes its own input, use the command: `nautilus bench bench-keyed`. It reports the median of
+repeated runs with their spread, and [`nautilus bench-check`](cli-reference.md#bench-check) compares all built-in
+benchmarks with a recorded baseline.
+
 The [performance changelog](https://github.com/geospatial-jeff/nautilus/blob/main/PERFORMANCE_CHANGELOG.md)
 records each optimization and its measured effect.

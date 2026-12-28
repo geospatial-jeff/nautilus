@@ -60,6 +60,18 @@ def test_sum_and_count_equal_pyarrow(rows: tuple[str, pa.Table], threads: int | 
     assert found.cast(expected.schema).equals(expected)
 
 
+def test_short_verbs_give_what_select_gives(rows: tuple[str, pa.Table]) -> None:
+    source, table = rows
+    short = nt.read_parquet(source).drop("unused").rename({"key": "k", "value": "key"})
+    short = short.with_column("double", col("key") * 2.0)
+    found = short.group_by("k").agg(total=col("double").sum(), n=nt.count()).collect().sort_by("k")
+    expected = table.group_by("key").aggregate([("value", "sum"), ([], "count_all")]).sort_by("key")
+    assert found["total"].to_pylist() == pc.multiply(expected["value_sum"], 2).to_pylist()
+    assert found["n"].to_pylist() == expected["count_all"].to_pylist()
+    counted = nt.read_parquet(source).count_by("key").collect().sort_by("key")
+    assert counted["count"].to_pylist() == expected["count_all"].to_pylist()
+
+
 def test_missing_cells_and_dropped_rows_are_counted_as_in_pyarrow(tmp_path: pathlib.Path) -> None:
     random = np.random.default_rng(5)
     size = 30_000

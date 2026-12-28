@@ -17,11 +17,13 @@ from nautilus._dataset import (
     Output,
     Window,
     explain,
+    plan,
     raster,
     read_cog,
     read_parquet,
     read_zarr,
     run,
+    run_async,
 )
 from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster
@@ -45,9 +47,11 @@ __all__ = [
     "col",
     "count",
     "explain",
+    "plan",
     "raster",
     "read_cog",
     "read_parquet",
     "read_zarr",
     "run",
+    "run_async",
 ]

@@ -1,6 +1,7 @@
 """The CLI: humans run pipelines and read telemetry; `task` prints an agent-ready prompt.
 
-The commands run on ``jobs.py``, a module that the fixture ``pipelines`` writes into the working folder, as a user would.
+The commands run on ``jobs.py``, a module that the fixture ``pipelines`` writes into the working folder, as a user would,
+or on built-in pipelines, whose inputs go to the temporary folder of the test. No test opens a browser.
 The exact exit codes and the ``BadParameter`` messages are part of what is tested.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -21,8 +23,10 @@ from typer.core import TyperArgument, TyperGroup
 from typer.testing import CliRunner
 
 import nautilus
+from nautilus.bench import load_baseline
 from nautilus.cli import _memory, _tier, app
-from nautilus.telemetry import METRIC_SPECS, Tier
+from nautilus.pipelines import EXAMPLES
+from nautilus.telemetry import METRIC_SPECS, Tier, live
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -100,8 +104,22 @@ def pipelines(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("NAUTILUS_BENCH_DIR", str(tmp_path / "bench"))
     yield tmp_path
     sys.modules.pop("jobs", None)
+
+
+def test_examples_lists_pipelines() -> None:
+    result = runner.invoke(app, ["examples"])
+    assert result.exit_code == 0
+    assert all(name in result.stdout for name in EXAMPLES)
+
+
+@pytest.mark.usefixtures("pipelines")
+def test_run_takes_the_name_of_a_built_in_pipeline() -> None:
+    result = runner.invoke(app, ["run", "readings"])
+    assert result.exit_code == 0, result.output
+    assert "output (first 3 of 3 rows)" in _norm(result.stdout)
 
 
 @pytest.mark.usefixtures("pipelines")
@@ -187,7 +205,7 @@ def test_run_with_every_tier_threads_and_memory(tier: str) -> None:
 @pytest.mark.parametrize(
     ("spec", "message"),
     [
-        ("does-not-exist", "use 'module:function'"),
+        ("does-not-exist", "or 'module:function'"),
         ("absent_module:job", "No module named 'absent_module'"),
         ("jobs:absent", "has no attribute 'absent'"),
         ("jobs:number", "number must return a Dataset"),
@@ -227,12 +245,16 @@ def test_a_run_that_fails_exits_1_with_the_message_of_the_engine(pipelines: path
         56
     )  # the first column's data; the footer stays whole, so the plan is accepted
     (pipelines / "input.parquet").write_bytes(damaged)
-    result = runner.invoke(app, ["run", "jobs:write"])
+    result = runner.invoke(app, ["run", "jobs:write", "--save", "failed.json"])
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
     assert "could not run pipeline 'jobs:write'" in result.stderr
     assert "input.parquet" in result.stderr
     assert not (pipelines / "totals.parquet").exists()
+    # The report is saved all the same, with what the errors panel of `nautilus serve` shows.
+    assert "wrote failed.json" in _norm(result.stderr)
+    report = json.loads((pipelines / "failed.json").read_text())
+    assert report["status"] == "failed" and len(report["errors"]) == 1
 
 
 @pytest.mark.parametrize(
@@ -315,6 +337,140 @@ def test_task_can_write_prompt_to_file(pipelines: pathlib.Path) -> None:
     assert "optimize" in out.read_text()
 
 
+SMALL = ["--rows", "2000", "--batch", "500", "--keys", "10", "--trials", "2", "--warmup", "0"]
+
+
+def test_bench_measures_records_and_compares(pipelines: pathlib.Path) -> None:
+    baseline = ["--baseline", "baselines/b.json"]
+    first = runner.invoke(app, ["bench", "bench-keyed", *SMALL, *baseline, "--json", "--update"])
+    assert first.exit_code == 0, first.output
+    result = json.loads(first.stdout)  # what was updated went to stderr
+    assert (result["rows_in"], result["rows_out"], result["deterministic"]) == (2000, 10, True)
+    assert "updated baseline" in first.stderr
+    assert list(load_baseline(pipelines / "baselines/b.json")) == ["bench-keyed"]
+
+    second = runner.invoke(app, ["bench", "bench-keyed", *SMALL, *baseline])
+    assert second.exit_code == 0, second.output
+    assert "rows/s (median)" in second.stdout and "vs baseline:" in second.stdout
+    changed = runner.invoke(app, ["bench", "bench-keyed", *SMALL[2:], "--rows", "1000", *baseline])
+    assert "OUTPUT-CHANGED" in changed.stdout
+
+
+def test_bench_runs_a_pipeline_that_writes_files(pipelines: pathlib.Path) -> None:
+    result = runner.invoke(app, ["bench", "jobs:write", "--trials", "2", "--warmup", "0"])
+    assert result.exit_code == 0, result.output
+    assert not (pipelines / "totals.parquet").exists()
+
+
+@pytest.mark.usefixtures("pipelines")
+def test_bench_says_what_went_wrong() -> None:
+    absent = runner.invoke(app, ["bench", "does-not-exist"])
+    assert absent.exit_code == 2 and "could not load pipeline" in absent.stderr
+    refused = runner.invoke(app, ["bench", "jobs:wrong_name"])
+    assert refused.exit_code == 1 and "could not run pipeline" in refused.stderr
+    off = runner.invoke(app, ["bench", "jobs:totals", "--telemetry", "off"])
+    assert off.exit_code == 2 and "bench needs telemetry >= counters" in _norm(off.output)
+
+
+def test_bench_check_passes_an_unchanged_output_and_fails_a_changed_one(
+    pipelines: pathlib.Path,
+) -> None:
+    # The threshold is one that no noise reaches, because this is not a test of speed.
+    check = ["bench-check", "--threshold", "1000"]
+    recorded = runner.invoke(app, ["bench", "jobs:totals", *SMALL, "--update"])
+    assert recorded.exit_code == 0, recorded.output
+    passed = runner.invoke(app, check)
+    assert passed.exit_code == 0, passed.output
+    assert "no regressions" in passed.stdout
+
+    table = pq.read_table(pipelines / "input.parquet")
+    more = table.set_column(1, "value", pa.array([7.0] * table.num_rows))
+    pq.write_table(more, pipelines / "input.parquet")
+    failed = runner.invoke(app, check)
+    assert failed.exit_code == 1
+    assert "OUTPUT-CHANGED" in failed.stdout and "1 failure(s): jobs:totals" in _norm(failed.stdout)
+    assert runner.invoke(app, [*check, "--update"]).exit_code == 0
+    assert runner.invoke(app, check).exit_code == 0
+
+
+def test_bench_check_needs_a_baseline_and_can_record_the_first(
+    pipelines: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = runner.invoke(app, ["bench-check"])
+    assert missing.exit_code == 2 and "no baseline at" in missing.stdout
+
+    for name in [name for name in EXAMPLES if name.startswith("bench-") and name != "bench-keyed"]:
+        monkeypatch.delitem(EXAMPLES, name)
+    for name, small in (("ROWS", 2000), ("BATCH", 500), ("KEYS", 10)):
+        monkeypatch.setattr(f"nautilus.cli.DEFAULT_{name}", small)
+    first = runner.invoke(app, ["bench-check", "--update"])
+    assert first.exit_code == 0, first.output
+    assert list(load_baseline(pipelines / "benchmarks/baseline.json")) == ["bench-keyed"]
+
+    (pipelines / "old.json").write_text('{"version": 1, "results": {}}')
+    old = runner.invoke(app, ["bench-check", "--baseline", "old.json"])
+    assert old.exit_code == 2 and "delete it and record a new one" in _norm(old.stderr)
+
+
+@pytest.fixture
+def no_browser(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The addresses that would have been opened."""
+    opened: list[str] = []
+    monkeypatch.setattr(live, "open_in_browser", opened.append)
+    monkeypatch.delenv("NAUTILUS_DASHBOARD_TOKEN", raising=False)
+    return opened
+
+
+@pytest.mark.usefixtures("pipelines")
+def test_dashboard_serves_and_exits(no_browser: list[str]) -> None:
+    command = ["dashboard", "jobs:totals", "--no-linger", "--port", "0"]
+    result = runner.invoke(app, command)
+    assert result.exit_code == 0, result.output
+    assert "live dashboard at http://127.0.0.1:" in _norm(result.stdout)
+    assert no_browser == []
+    limits = ["--threads", "2", "--memory", "2GB", "--telemetry", "full"]
+    assert runner.invoke(app, [*command, *limits, "--open"]).exit_code == 0
+    assert len(no_browser) == 1
+
+
+@pytest.mark.usefixtures("pipelines", "no_browser")
+@pytest.mark.parametrize("stays", [["--no-linger"], ["--max-seconds", "1"]])
+def test_dashboard_tells_a_failed_run_once(stays: list[str]) -> None:
+    # OSError: the run cannot read a file, which is not the port that cannot be bound.
+    result = runner.invoke(app, ["dashboard", "jobs:no_file", "--port", "0", *stays])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.stderr.count("could not run pipeline 'jobs:no_file'") == 1
+    assert "could not bind" not in result.output
+    assert ("the dashboard stays up at" in result.stderr) == ("--max-seconds" in stays)
+
+
+@pytest.mark.usefixtures("no_browser")
+@pytest.mark.parametrize(
+    "command", [["dashboard", "jobs:totals"], ["serve", "--report", "report.json"]]
+)
+def test_a_port_that_is_taken_and_a_host_without_a_token(
+    pipelines: pathlib.Path, command: list[str]
+) -> None:
+    (pipelines / "report.json").write_text("{}")
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = str(taken.getsockname()[1])
+        busy = runner.invoke(app, [*command, "--port", port])
+    assert busy.exit_code == 1 and f"could not bind 127.0.0.1:{port}" in busy.stderr
+    exposed = runner.invoke(app, [*command, "--port", "0", "--host", "0.0.0.0"])
+    assert exposed.exit_code == 2 and "NAUTILUS_DASHBOARD_TOKEN" in exposed.stderr
+
+
+@pytest.mark.usefixtures("no_browser")
+def test_dashboard_and_serve_say_what_they_cannot_read(pipelines: pathlib.Path) -> None:
+    unknown = runner.invoke(app, ["dashboard", "does-not-exist"])
+    assert unknown.exit_code == 2 and "could not load pipeline" in unknown.stderr
+    (pipelines / "text.json").write_text("no report")
+    for name in ("absent.json", "text.json"):
+        result = runner.invoke(app, ["serve", "--report", name])
+        assert result.exit_code == 1 and "could not read a report from" in result.stderr
+
+
 def test_catalog_lists_every_metric() -> None:
     result = runner.invoke(app, ["catalog"])
     assert result.exit_code == 0
@@ -375,8 +531,15 @@ def test_the_reference_page_lists_the_commands_and_options_of_the_program() -> N
             default = {None: "none", False: "false"}.get(parameter.default, str(parameter.default))
             if isinstance(parameter, TyperArgument):
                 options[parameter.name.upper()] = "required"
+            elif parameter.required:
+                options[parameter.opts[0]] = "required"
+            elif parameter.secondary_opts:
+                # The page names the one of the two that holds if neither is given.
+                named = parameter.opts if parameter.default else parameter.secondary_opts
+                options[parameter.opts[0]] = named[0]
             else:
                 options[parameter.opts[0]] = default
+    assert (listed["bench"].pop("--label"), found["bench"].pop("--label")) == ("the pipeline", "")
     # A default that depends on the machine is said in words.
     for options in listed.values():
         for option in {"--threads", "--memory"} & set(options):

@@ -45,8 +45,8 @@ nt.read_zarr("weather.zarr").group_by("latitude").agg(mean=col("temperature").me
 
 ## CLI
 
-`nautilus run` takes a function of yours, as `module:function`, that returns a dataset or a list of outputs. With this
-as `jobs.py`:
+`nautilus run` takes a built-in example, which `nautilus examples` lists, or a function of yours, as
+`module:function`, that returns a dataset or a list of outputs. With this as `jobs.py`:
 
 ```python
 def totals():
@@ -59,6 +59,8 @@ nautilus run jobs:totals --threads 4 --memory 2GB
 nautilus run jobs:totals --show markdown    # the telemetry digest formatted for an AI agent
 nautilus run jobs:totals --save report.json
 nautilus explain jobs:totals                # what a run would do, without running it
+nautilus dashboard jobs:totals --open       # watch the run in a browser
+nautilus bench jobs:totals                  # its throughput: the median of repeated runs, with their spread
 nautilus catalog                            # every metric nautilus records, with its meaning
 
 # Print a ready-to-paste prompt for an AI coding agent: your task plus the run's

@@ -93,6 +93,76 @@ def test_outputs_share_nodes_and_constants() -> None:
     assert len(constants) == 2
 
 
+def nodes(dataset: nt.Dataset) -> Any:
+    return nt.plan([dataset.write_parquet("out")])["nodes"]
+
+
+def test_short_verbs_become_a_select_of_what_is_used_later() -> None:
+    n = {"n": nt.count(), "most": col("d").max()}
+    built = nodes(
+        nt.read_parquet("input")
+        .drop("a")
+        .rename({"b": "c"})
+        .with_column("d", col("x") + 1)
+        .filter(col("y") > 0)
+        .group_by("c")
+        .agg(**n)
+    )
+    assert [verb for node in built for verb in node] == [
+        "read_parquet",
+        *["select"] * 3,
+        "filter",
+        "group_by",
+    ]
+    taken = [{c["name"]: c["value"] for c in node["select"]["columns"]} for node in built[1:4]]
+    plain = {name: {"column": name} for name in "bcxy"}
+    assert taken[0] == {name: plain[name] for name in "bxy"}
+    assert taken[1] == {"c": {"column": "b"}, "x": plain["x"], "y": plain["y"]}
+    more = {"binary": {"op": "add", "left": {"column": "x"}, "right": {"literal": 1}}}
+    assert taken[2] == {"c": plain["c"], "y": plain["y"], "d": more}
+
+
+def test_a_shared_short_verb_has_what_all_outputs_use() -> None:
+    tagged = images(8).with_column("f", nt.raster(np.zeros((8, 8), np.uint8)))
+    outputs = [tagged.group_by(k).agg(n=nt.count()).write_parquet(k) for k in ("f", "month")]
+    built = nt.plan(outputs)["nodes"]
+    assert [verb for node in built for verb in node] == ["read_cog", "select", "group_by", "group_by"]
+    assert built[1]["select"] == {
+        "input": 0,
+        "columns": [{"name": "month", "value": {"column": "month"}}],
+        "rasters": [{"name": "f", "constant": 1}],
+    }
+
+
+def test_a_short_verb_that_leaves_nothing_to_select_is_left_out() -> None:
+    field = nt.raster(np.zeros((8, 8), np.uint8))
+    built = nodes(nt.read_zarr("z").drop("a").with_column("f", field).count_by("f"))
+    assert [verb for node in built for verb in node] == ["read_zarr", "select", "group_by"]
+
+
+def test_what_short_verbs_do_to_known_columns() -> None:
+    known = images(8).select("month", "y", "x", r=col("red").cast("float32"))
+    renamed = known.rename({"y": "x", "x": "y"}).drop("month")
+    assert repr(renamed) == "<Dataset read_cog -> select -> rename -> drop: y, x, r>"
+    assert renamed._columns is not None and renamed._columns["r"].type == "float32"
+    # A dimension stays one under its new name.
+    assert [renamed._columns[name].dimension for name in "xy"] == [0, 1]
+    replaced = known.with_column("r", col("r") > 1)
+    assert replaced._columns is not None and replaced._columns["r"].type == "bool"
+
+
+def test_count_by_counts_rows() -> None:
+    rows = nt.read_parquet("input")
+    assert nodes(rows.count_by("k")) == nodes(rows.group_by("k").agg(count=nt.count()))
+    assert nodes(rows.count_by("k", "n")) == nodes(rows.group_by("k").agg(n=nt.count()))
+
+
+def test_the_plan_as_data_is_the_document() -> None:
+    value = col("value")
+    totals = nt.read_parquet("input").group_by("key").agg(total=value.sum(), n=value.count())
+    assert nt.plan([_dataset.Output(totals, "collect")]) == stored("parquet")
+
+
 def test_operators_build_their_document() -> None:
     red = {"column": "red"}
 
@@ -170,7 +240,17 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: rows.group_by("a").agg(a=nt.count()), ValueError, "agg: there are two columns a"),
     (lambda: cog(bands=["red", "red"]), ValueError, "read_cog: there are two columns red"),
     (lambda: cog(scenes=SCENES.append_column("y", [[1, 2]])), ValueError, "read_cog: there are two columns y"),
+    (lambda: pixels.drop("sck"), ValueError, "drop: there is no column sck"),
+    (lambda: pixels.drop("red").filter(value > 1), ValueError, "filter: there is no column red; the columns are"),
+    (lambda: rows.drop("a").group_by("a"), ValueError, "group_by: there is no column a any more"),
+    (lambda: rows.rename({"a": "b"}).filter(col("a") > 1), ValueError, "filter: there is no column a any more"),
+    (lambda: pixels.rename({"sck": "scl"}), ValueError, "rename: there is no column sck"),
+    (lambda: pixels.rename({"red": "nir"}), ValueError, "rename: there are two columns nir"),
+    (lambda: rows.rename({"a": "c", "b": "c"}), ValueError, "rename: there are two columns c"),
+    (lambda: pixels.with_column("a", col("rde") + 1), ValueError, "with_column: a: there is no column rde"),
+    (lambda: rows.count_by("a", "a"), ValueError, "count_by: agg: there are two columns a"),
     # Types.
+    (lambda: rows.with_column("a", value.cast("int8")).filter(col("a") + 1), ValueError, "filter: the condition is int8"),
     (lambda: labelled.filter(col("r") + 1), ValueError, "filter: the condition is float32"),
     (lambda: labelled.select(a=col("r") + value.cast("float64")), ValueError, "select: a: add of float32 and float64; cast one"),
     (lambda: labelled.select(a=value.cast("uint8") * 0.5), ValueError, "select: a: multiply of uint8 and 0.5"),
@@ -195,6 +275,11 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: cog(window=nt.Window(0, 0, 0, 8)), ValueError, "read_cog: Window"),
     (lambda: cog(window=nt.Window(-1, 0, 8, 8)), ValueError, "read_cog: Window"),
     # Arguments that are something else.
+    (lambda: rows.drop(), ValueError, "drop: expected at least one column"),
+    (lambda: rows.drop(value), TypeError, "drop: expected the name of a column"),
+    (lambda: rows.rename({}), ValueError, "rename: expected at least one column"),
+    (lambda: rows.with_column("a", 1), TypeError, "with_column: a: expected an expression"),
+    (lambda: nt.plan([]), ValueError, "a run needs at least one output"),
     (lambda: rows.group_by(), ValueError, "group_by: expected at least one key"),
     (lambda: rows.group_by(value), TypeError, "group_by: a key is the name"),
     (lambda: rows.group_by("a").agg(), ValueError, "agg: expected at least one aggregate"),

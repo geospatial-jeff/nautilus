@@ -6,6 +6,9 @@ task, a run's telemetry, what each metric means, and which files to read.
 
 from __future__ import annotations
 
+import asyncio
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -21,7 +24,26 @@ from rich.table import Table
 import nautilus
 from nautilus import Dataset, Output, RunResult
 from nautilus._dataset import _bytes
-from nautilus.pipelines import Pipeline, load_pipeline
+from nautilus.bench import (
+    DEFAULT_BASELINE,
+    DEFAULT_THRESHOLD,
+    DEFAULT_TRIALS,
+    DEFAULT_WARMUP,
+    BenchResult,
+    Comparison,
+    compare,
+    is_failure,
+    load_baseline,
+    measure,
+    measure_like,
+    run_once,
+    save_baseline,
+    scaled_env,
+    threshold_for,
+)
+from nautilus.benchmarks import DEFAULT_BATCH, DEFAULT_KEYS, DEFAULT_ROWS
+from nautilus.pipelines import EXAMPLES, Pipeline, load_pipeline
+from nautilus.security.secret import SecretError
 from nautilus.telemetry import METRIC_SPECS, TelemetryConfig, Tier
 from nautilus.telemetry.report.reference import render_reference, write_reference
 from nautilus.telemetry.report.report import RunReport
@@ -32,7 +54,7 @@ app = typer.Typer(
     help="Nautilus — a streaming engine for computations over arrays and tables, with built-in telemetry.",
 )
 console = Console()
-# status/diagnostics go here so --show json stdout stays pure JSON
+# status/diagnostics go here so that the JSON of --show json and bench --json is alone on stdout
 err_console = Console(stderr=True)
 
 _TIERS = {
@@ -78,16 +100,27 @@ def _complain(what: str, pipeline: str, error: Exception) -> None:
     err_console.print(f"[red]{what}[/red] {pipeline!r}: {escape(str(error))}", soft_wrap=True)
 
 
+def _save_report(report: RunReport, path: Path, status: Console) -> None:
+    path.write_text(report.to_json(indent=2))
+    status.print(f"[green]wrote[/green] {path}")
+
+
 def _run(
-    pipeline: str, loaded: Pipeline, tier: Tier, threads: int | None, memory: int | None
+    pipeline: str,
+    loaded: Pipeline,
+    tier: Tier,
+    threads: int | None,
+    memory: int | None,
+    save: Path | None = None,
 ) -> RunResult:
-    config = TelemetryConfig(tier=tier)
+    """``save`` is where the report of a run that fails goes; that of another one is in the result."""
     try:
-        if isinstance(loaded, Dataset):
-            return loaded.run(threads=threads, memory=memory, telemetry=config)
-        return nautilus.run(loaded, threads=threads, memory=memory, telemetry=config)
+        return run_once(loaded, threads=threads, memory=memory, tier=tier)
     except _ENGINE_ERRORS as e:
         _complain("could not run pipeline", pipeline, e)
+        # An argument that is refused before the run begins has no report.
+        if save is not None and (report := getattr(e, "telemetry", None)) is not None:
+            _save_report(report, save, err_console)
         raise typer.Exit(code=1) from None
 
 
@@ -195,10 +228,12 @@ def _preview(loaded: Pipeline, result: RunResult, head: int) -> list[Table | str
 
 @app.command()
 def run(
-    pipeline: str = typer.Argument(..., help="Your pipeline, as 'module:function'."),
+    pipeline: str = typer.Argument(..., help="A built-in example name, or 'module:function'."),
     telemetry: str = typer.Option("counters", help="off | counters | events | full"),
     show: str = typer.Option("summary", help="summary | markdown | json | none"),
-    save: Path | None = typer.Option(None, help="Write the full JSON report to this path."),
+    save: Path | None = typer.Option(
+        None, help="Write the full JSON report to this path, also if the run fails."
+    ),
     head: int = typer.Option(5, help="Rows of pipeline output to preview."),
     threads: int | None = typer.Option(
         None, min=1, help="Threads that compute; defaults to one per core."
@@ -216,7 +251,7 @@ def run(
         raise typer.BadParameter(f"there is no directory {save.parent}", param_hint="--save")
     tier, limit = _tier(telemetry), _memory(memory)
     loaded = _load(pipeline)
-    result = _run(pipeline, loaded, tier, threads, limit)
+    result = _run(pipeline, loaded, tier, threads, limit, save)
     report = result.telemetry
     status = err_console if show == "json" else console
 
@@ -254,13 +289,12 @@ def run(
         console.print_json(report.to_json())
 
     if save is not None:
-        save.write_text(report.to_json(indent=2))
-        status.print(f"[green]wrote[/green] {save}")
+        _save_report(report, save, status)
 
 
 @app.command()
 def explain(
-    pipeline: str = typer.Argument(..., help="Your pipeline, as 'module:function'."),
+    pipeline: str = typer.Argument(..., help="A built-in example name, or 'module:function'."),
     threads: int | None = typer.Option(
         None, min=1, help="Threads that compute; defaults to one per core."
     ),
@@ -279,6 +313,19 @@ def explain(
     except _ENGINE_ERRORS as e:
         _complain("could not run pipeline", pipeline, e)
         raise typer.Exit(code=1) from None
+
+
+@app.command()
+def examples() -> None:
+    """List the built-in example pipelines."""
+    table = Table(title="built-in pipelines", header_style="bold")
+    table.add_column("name")
+    table.add_column("description")
+    for name, builder in EXAMPLES.items():
+        # Fall back to the registered name if a builder has no/blank docstring (don't IndexError).
+        table.add_row(name, next(iter((builder.__doc__ or "").strip().splitlines()), name))
+    console.print(table)
+    console.print("\nrun one with:  [bold]nautilus run <name>[/bold]")
 
 
 @app.command()
@@ -384,6 +431,250 @@ def task(
         print(prompt)
 
 
+_STATUS_STYLE = {
+    "IMPROVED": "green",
+    "REGRESSED": "red",
+    "OUTPUT-CHANGED": "red bold",
+    "unchanged": "dim",
+    "machine-differs": "yellow",
+    "nondeterministic": "yellow",
+}
+
+
+def _status_cell(status: str) -> str:
+    """A status styled for a table cell. Guards the empty-style case: an unmapped status would otherwise
+    render ``[]status[/]``, whose stray closing tag makes rich raise and take the whole report down.
+    """
+    style = _STATUS_STYLE.get(status, "")
+    return f"[{style}]{status}[/{style}]" if style else status
+
+
+def _fmt(n: float) -> str:
+    return f"{n:,.0f}"
+
+
+def _bench_panel(r: BenchResult) -> Panel:
+    t, e, scale = r.throughput_rows_per_sec, r.environment, r.scale
+    determinism = "deterministic" if r.deterministic else "[red]NONDETERMINISTIC[/red]"
+    digests = ", ".join(str(digest)[:12] for digest in r.value_digests) or "none"
+    memory = "half the machine" if scale["memory"] is None else decimal(scale["memory"])
+    lines = [
+        f"pipeline [bold]{r.pipeline}[/bold] · {r.trials} trials · tier {Tier(scale['tier'] or 0).name.lower()}",
+        f"scale rows={_fmt(scale['rows'] or 0)} batch={scale['batch']} keys={scale['keys']} "
+        f"threads={scale['threads'] or 'one per core'} memory={memory}",
+        "",
+        f"throughput [bold]{_fmt(t.median)}[/bold] rows/s (median)  ·  IQR {_fmt(t.iqr)}  ·  "
+        f"noise {t.rel_spread:.1%}  ·  range {_fmt(t.min)}–{_fmt(t.max)}",
+        f"{_fmt(r.rows_in)} rows in → {_fmt(r.rows_out)} rows out · digest {digests} ({determinism})",
+        f"on {e.platform} · py {e.python_version} · nautilus {e.nautilus_version} · commit {e.commit or '—'}",
+    ]
+    return Panel.fit("\n".join(lines), title="nautilus bench")
+
+
+def _comparison_line(c: Comparison) -> str:
+    return (
+        f"vs baseline: {_status_cell(c.status)} {c.delta:+.1%} "
+        f"(median {_fmt(c.base_median)} → {_fmt(c.new_median)} rows/s; needs ±{c.threshold:.1%} to count)"
+    )
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _load_at_scale(pipeline: str, rows: int, batch: int, keys: int) -> Pipeline:
+    with scaled_env(rows, batch, keys):
+        return _load(pipeline)
+
+
+def _load_baseline(path: Path) -> dict[str, BenchResult]:
+    try:
+        return load_baseline(path)
+    except (ValueError, KeyError, OSError) as e:
+        err_console.print(f"[red]could not read baseline[/red]: {escape(str(e))}", soft_wrap=True)
+        raise typer.Exit(code=2) from None
+
+
+@app.command()
+def bench(
+    pipeline: str = typer.Argument(..., help="A built-in example name, or 'module:function'."),
+    trials: int = typer.Option(
+        DEFAULT_TRIALS, min=1, help="Measured runs reduced to a median + IQR."
+    ),
+    warmup: int = typer.Option(DEFAULT_WARMUP, help="Warmup runs, discarded (cold-cache)."),
+    rows: int = typer.Option(
+        DEFAULT_ROWS, help="Rows of bench-keyed and bench-skew (ignored by other pipelines)."
+    ),
+    batch: int = typer.Option(DEFAULT_BATCH, help="Rows per row group of their input."),
+    keys: int = typer.Option(DEFAULT_KEYS, help="Their distinct keys."),
+    threads: int | None = typer.Option(
+        None, min=1, help="Threads that compute; defaults to one per core."
+    ),
+    memory: str | None = typer.Option(
+        None,
+        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
+    ),
+    telemetry: str = typer.Option(
+        "counters", help="Tier to measure at (>= counters; the row counts need it)."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit the result as JSON."),
+    baseline: Path = typer.Option(
+        DEFAULT_BASELINE, help="Baseline file to compare against / update."
+    ),
+    update: bool = typer.Option(
+        False, "--update", help="Write this result into the baseline file."
+    ),
+    label: str = typer.Option(
+        "",
+        help="Baseline entry name (default: the pipeline). Use to keep a --threads variant alongside the default one.",
+    ),
+) -> None:
+    """Measure a pipeline's throughput over repeated trials (median + IQR, not best-of-a-few), compare
+    to the baseline if one exists, and optionally update it."""
+    key = label or pipeline
+    tier, limit = _tier(telemetry), _memory(memory)
+    if tier <= Tier.OFF:
+        raise typer.BadParameter("bench needs telemetry >= counters (the row counts need it)")
+    base = _load_baseline(baseline) if baseline.exists() else {}
+    loaded = _load_at_scale(pipeline, rows, batch, keys)
+    try:
+        with err_console.status(f"measuring {pipeline} · {warmup}+{trials} runs…"):
+            result = measure(
+                pipeline,
+                rows=rows,
+                batch=batch,
+                keys=keys,
+                threads=threads,
+                memory=limit,
+                tier=tier,
+                trials=trials,
+                warmup=warmup,
+                recorded_at=_now(),
+                loaded=loaded,
+            )
+    except _ENGINE_ERRORS as e:
+        _complain("could not run pipeline", pipeline, e)
+        raise typer.Exit(code=1) from None
+
+    if json_out:
+        console.print_json(json.dumps(result.to_dict()))
+    else:
+        console.print(_bench_panel(result))
+        if key in base:
+            console.print(_comparison_line(compare(base[key], result)))
+
+    if update:
+        # Status goes to stderr so `--json` keeps stdout pure JSON (the result printed above).
+        if not result.deterministic:
+            # A wobbling output must never become a committed correctness anchor — refuse the write.
+            err_console.print(
+                f"[red]not updating baseline[/red]: {key!r} is nondeterministic "
+                "(its output differed across trials)"
+            )
+            raise typer.Exit(code=1)
+        base[key] = result
+        save_baseline(baseline, base)
+        err_console.print(f"[green]updated baseline[/green] {baseline} · [bold]{key}[/bold]")
+
+
+def _record_first_baseline(baseline: Path) -> None:
+    recorded: dict[str, BenchResult] = {}
+    rows, batch, keys = DEFAULT_ROWS, DEFAULT_BATCH, DEFAULT_KEYS
+    for name in (name for name in EXAMPLES if name.startswith("bench-")):
+        loaded = _load_at_scale(name, rows, batch, keys)
+        try:
+            with console.status(f"running {name} · {DEFAULT_TRIALS} trials…"):
+                recorded[name] = measure(
+                    name, rows=rows, batch=batch, keys=keys, recorded_at=_now(), loaded=loaded
+                )
+        except _ENGINE_ERRORS as e:
+            _complain("could not run pipeline", name, e)
+            raise typer.Exit(code=1) from None
+        console.print(_bench_panel(recorded[name]))
+    save_baseline(baseline, recorded)
+    console.print(f"[green]recorded[/green] baseline → {baseline}")
+
+
+@app.command(name="bench-check")
+def bench_check(
+    baseline: Path = typer.Option(
+        DEFAULT_BASELINE,
+        help="Throughput + output baseline to gate against (and, with --update, re-record).",
+    ),
+    threshold: float = typer.Option(
+        DEFAULT_THRESHOLD, help="Floor (fraction) a change must clear to count."
+    ),
+    update: bool = typer.Option(
+        False,
+        "--update",
+        help="Re-record the baseline from this run (move the reference after an intended change).",
+    ),
+) -> None:
+    """Re-run every pipeline and gate it against ``baseline``, failing (exit 1) on a regression or an
+    output change.
+
+    The baseline is recorded once, on the pinned benchmark runner. Throughput is only comparable on that
+    hardware, so a run anywhere else (a dev laptop, a shared CI runner) reports ``machine-differs``: the
+    output, which does not depend on the machine, is still checked, but throughput is not gated, so an
+    off-box run never fails on a speed delta it cannot trust. ``--update`` re-records the baseline from this
+    run — do it on the pinned runner, to move the reference after an intended perf change. If there is no
+    baseline yet, it records one of all built-in benchmarks.
+    """
+    if not baseline.exists():
+        if update:
+            _record_first_baseline(baseline)
+            return
+        console.print(
+            f"[red]no baseline at[/red] {baseline}  "
+            "(create one with `nautilus bench-check --update` on the benchmark runner)"
+        )
+        raise typer.Exit(code=2)
+    base = _load_baseline(baseline)
+    if not base:
+        console.print(f"[yellow]baseline is empty[/yellow] {baseline}")
+        return
+
+    table = Table(title=f"bench-check vs {baseline}", header_style="bold")
+    table.add_column("pipeline")
+    for col in ("baseline rows/s", "now rows/s", "Δ", "noise"):
+        table.add_column(col, justify="right")
+    table.add_column("status")
+
+    failures: list[str] = []
+    updated: dict[str, BenchResult] = {}
+    for name, b in base.items():
+        rows, batch, keys = (b.scale[what] or 0 for what in ("rows", "batch", "keys"))
+        loaded = _load_at_scale(b.pipeline, rows, batch, keys)
+        try:
+            with console.status(f"re-running {name} · {b.trials} trials…"):
+                cur = measure_like(b, recorded_at=_now(), loaded=loaded)
+        except _ENGINE_ERRORS as e:
+            _complain("could not run pipeline", name, e)
+            raise typer.Exit(code=1) from None
+        cmp = compare(b, cur, min_threshold=threshold_for(name, threshold))
+        updated[name] = cur
+        table.add_row(
+            name,
+            _fmt(cmp.base_median),
+            _fmt(cmp.new_median),
+            f"{cmp.delta:+.1%}",
+            f"{cur.throughput_rows_per_sec.rel_spread:.1%}",
+            _status_cell(cmp.status),
+        )
+        if is_failure(cmp.status):
+            failures.append(name)
+    console.print(table)
+
+    if update:  # move the reference — deliberate, so record regardless of the comparison
+        save_baseline(baseline, updated)
+        console.print(f"[green]re-recorded[/green] baseline → {baseline}")
+        return
+    if failures:  # a real regression, or an output change on any machine — never record over it
+        console.print(f"[red bold]{len(failures)} failure(s):[/red bold] {', '.join(failures)}")
+        raise typer.Exit(code=1)
+    console.print("[green]no regressions[/green]")
+
+
 @app.command()
 def reference(
     write: bool = typer.Option(False, "--write", help="(Re)generate docs/telemetry-reference.md."),
@@ -394,6 +685,129 @@ def reference(
         console.print(f"[green]wrote[/green] {path}")
     else:
         print(render_reference())
+
+
+def _could_not_bind(host: str, port: int, error: OSError) -> None:
+    err_console.print(
+        f"[red]could not bind {host}:{port}[/red]: {escape(str(error))}  (try --port 0 or another --port)"
+    )
+
+
+@app.command()
+def dashboard(
+    pipeline: str = typer.Argument(..., help="A built-in example name, or 'module:function'."),
+    port: int = typer.Option(8787, help="Port to serve on (0 = OS-assigned)."),
+    host: str = typer.Option("127.0.0.1", help="Bind host (use 0.0.0.0 to expose; needs auth)."),
+    telemetry: str = typer.Option("counters", help="off | counters | events | full"),
+    threads: int | None = typer.Option(
+        None, min=1, help="Threads that compute; defaults to one per core."
+    ),
+    memory: str | None = typer.Option(
+        None,
+        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
+    ),
+    linger: bool = typer.Option(
+        True, "--linger/--no-linger", help="Keep serving after the run, also if it failed."
+    ),
+    max_seconds: float | None = typer.Option(
+        None, help="Stop after the given number of seconds, also in the middle of the run."
+    ),
+    open_browser: bool = typer.Option(
+        False,
+        "--open/--no-open",
+        help="Open the dashboard in a browser (best-effort; a no-op on a headless host).",
+    ),
+) -> None:
+    """Run a PIPELINE and serve a live telemetry dashboard for the browser."""
+    # Here and in `serve`, because no other command needs an HTTP server.
+    from nautilus.telemetry.live import serve_graph
+
+    config, limit = TelemetryConfig(tier=_tier(telemetry)), _memory(memory)
+    graph = _load(pipeline)
+    shown = False
+
+    def on_ready(url: str) -> None:
+        console.print(
+            Panel.fit(
+                f"live dashboard at [bold]{url}[/bold]\nrunning '{pipeline}' · press Ctrl-C to stop",
+                title="nautilus dashboard",
+            )
+        )
+
+    def on_failed(error: Exception, url: str) -> None:
+        nonlocal shown
+        shown = True
+        _complain("could not run pipeline", pipeline, error)
+        err_console.print(
+            f"the dashboard stays up at {url} to show the error; press Ctrl-C to stop",
+            soft_wrap=True,
+        )
+
+    try:
+        asyncio.run(
+            serve_graph(
+                graph,
+                threads=threads,
+                memory=limit,
+                telemetry=config,
+                host=host,
+                port=port,
+                linger=linger,
+                max_seconds=max_seconds,
+                open_browser=open_browser,
+                on_ready=on_ready,
+                on_failed=on_failed,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[dim]stopped[/dim]")
+    except SecretError as e:  # fail-closed: non-loopback dashboard bind without a token
+        err_console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=2) from None
+    except _ENGINE_ERRORS as e:
+        # An error of the run carries its report; one of the server's socket does not.
+        if isinstance(e, OSError) and not hasattr(e, "telemetry"):
+            _could_not_bind(host, port, e)
+        elif not shown:
+            _complain("could not run pipeline", pipeline, e)
+        raise typer.Exit(code=1) from None
+
+
+@app.command()
+def serve(
+    report: Path = typer.Option(..., "--report", help="A saved JSON report (from `run --save`)."),
+    port: int = typer.Option(8787, help="Port to serve on (0 = OS-assigned)."),
+    host: str = typer.Option("127.0.0.1", help="Bind host."),
+) -> None:
+    """View a saved JSON report statically in the dashboard."""
+    from nautilus.telemetry.live import serve_report
+
+    def on_ready(url: str) -> None:
+        console.print(
+            Panel.fit(
+                f"viewing {report} at [bold]{url}[/bold]\npress Ctrl-C to stop",
+                title="nautilus serve",
+            )
+        )
+
+    try:
+        text = report.read_text()
+        json.loads(text)
+    except (OSError, ValueError) as e:
+        err_console.print(
+            f"[red]could not read a report from[/red] {report}: {escape(str(e))}", soft_wrap=True
+        )
+        raise typer.Exit(code=1) from None
+    try:
+        asyncio.run(serve_report(text, host=host, port=port, on_ready=on_ready))
+    except KeyboardInterrupt:
+        console.print("\n[dim]stopped[/dim]")
+    except SecretError as e:  # fail-closed: non-loopback dashboard bind without a token
+        err_console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=2) from None
+    except OSError as e:
+        _could_not_bind(host, port, e)
+        raise typer.Exit(code=1) from None
 
 
 @app.command()

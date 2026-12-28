@@ -8,6 +8,10 @@ documents of the three target jobs.
 No verb opens a file. Each checks what can be known without one and begins its message with its own name; the planner
 does the same for what only the headers of the files say. So a ``Dataset`` remembers its columns as far as they
 are known, and what it does not know it must not refuse.
+
+``drop``, ``rename`` and ``with_column`` leave the columns alone that they do not name, and the document has no verb that
+can say so. ``_plan`` writes them as a ``select`` of the columns that later verbs use, which are known once the whole
+plan is there.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ from nautilus._expr import (
     Aggregate,
     Expr,
     Number,
+    columns_of,
+    count,
     is_float,
     literal,
     type_of,
@@ -84,6 +90,8 @@ class Dataset:
     _columns: Mapping[str, _Column] | None = None
     #: The cells of the source along its dimensions, if they are known.
     _shape: tuple[int, ...] | None = None
+    #: While ``_columns`` is ``None``: those that a verb changed, or took away, which are ``None`` here.
+    _changed: Mapping[str, _Column | None] = dataclasses.field(default_factory=dict)
 
     def __repr__(self) -> str:
         verbs, node = [self._verb], self._input
@@ -138,6 +146,50 @@ class Dataset:
                     computed.append({"name": name, "value": value.document})
         arguments = {"columns": computed} | ({"rasters": rasters} if rasters else {})
         return self._then("select", arguments, known)
+
+    def drop(self, *names: str) -> Dataset:
+        """Remove these columns and keep the others.
+
+        A name that only the files could tell to be wrong is not noticed.
+        """
+        with _naming("drop"):
+            if not names:
+                raise ValueError("expected at least one column")
+            _must_be_names(names)
+            for name in names:
+                self._column(name)
+            return self._change("drop", dict.fromkeys(names))
+
+    def rename(self, mapping: Mapping[str, str]) -> Dataset:
+        """Give columns new names, by an ``{old: new}`` mapping, and keep the others.
+
+        Two columns can swap their names. A new name that another column has raises ``ValueError`` if that is known
+        here; a column that only the files know is replaced.
+        """
+        with _naming("rename"):
+            if not mapping:
+                raise ValueError("expected at least one column, as {old: new}")
+            _must_be_names([*mapping, *mapping.values()])
+            for old in mapping:
+                self._column(old)
+            known = {} if self._columns is None else self._columns
+            _refuse_twice([name for name in known if name not in mapping] + [*mapping.values()])
+            renamed = {new: Expr({"column": old}) for old, new in mapping.items()}
+            return self._change("rename", dict.fromkeys(mapping) | renamed)
+
+    def with_column(self, name: str, value: Expr | _native.Raster) -> Dataset:
+        """Add a column, or replace the one of this name, and keep the others.
+
+        ``value`` is what ``select`` takes for a new column, a raster included.
+        """
+        with _naming("with_column"):
+            _must_be_names([name])
+            return self._change("with_column", {name: value})
+
+    def count_by(self, key_col: str, count_col: str = "count") -> Dataset:
+        """The number of rows per value of ``key_col``, for which ``group_by`` has the limits."""
+        with _naming("count_by"):
+            return self.group_by(key_col).agg(**{count_col: count()})
 
     def group_by(self, *keys: str) -> Grouped:
         """One row per distinct value of these columns or dimensions, once ``agg`` has said what to compute.
@@ -243,14 +295,48 @@ class Dataset:
         )
         return result.to_table()
 
+    async def run_async(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        sink: Sink | None = None,
+        registry: RecorderRegistry | None = None,
+    ) -> RunResult:
+        """:meth:`run` for a program with an event loop. See :func:`run_async`."""
+        return await run_async(
+            [Output(self, "collect")],
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            sink=sink,
+            registry=registry,
+        )
+
     def _then(
         self, verb: str, arguments: dict[str, Any], columns: Mapping[str, _Column] | None
     ) -> Dataset:
-        return Dataset(verb, arguments, self, columns, self._shape)
+        return Dataset(verb, arguments, self, columns, self._shape, self._changed)
+
+    def _change(self, verb: str, changes: Mapping[str, Expr | _native.Raster | None]) -> Dataset:
+        """The same columns but for ``changes``, where ``None`` takes one away."""
+        found: dict[str, _Column | None] = {}
+        for name, value in changes.items():
+            with _naming(name if verb == "with_column" else None):
+                found[name] = None if value is None else self._computed(value)
+        columns, changed = None, {**self._changed, **found}
+        if self._columns is not None:
+            merged = {**self._columns, **found}
+            columns = {name: column for name, column in merged.items() if column is not None}
+        return Dataset(verb, {"changes": changes}, self, columns, self._shape, changed)
 
     def _column(self, name: str) -> _Column:
         if self._columns is None:
-            return _Column()
+            column = self._changed.get(name, _Column())
+            if column is None:
+                raise ValueError(f"there is no column {name} any more; it was dropped or renamed")
+            return column
         if name not in self._columns:
             known = ", ".join(self._columns)
             raise ValueError(f"there is no column {name}; the columns are {known}")
@@ -519,6 +605,47 @@ def run(
     return RunResult([pa.table(table) for table in tables if table is not None], report)
 
 
+async def run_async(
+    outputs: Sequence[Output],
+    *,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    telemetry: TelemetryConfig | None = None,
+    sink: Sink | None = None,
+    registry: RecorderRegistry | None = None,
+) -> RunResult:
+    """:func:`run` on a thread of its own, so that the event loop stays free. Takes and raises the same.
+
+    Cancelling the task that waits for it ends the run, as Ctrl-C does with ``run``, and waits until it has ended. The
+    ``registry`` cannot be used for another run after that.
+    """
+    # Here, because a program without an event loop need not load it.
+    import asyncio
+
+    registry = registry or RecorderRegistry()
+    running = asyncio.create_task(
+        asyncio.to_thread(
+            run,
+            outputs,
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            sink=sink,
+            registry=registry,
+        )
+    )
+    try:
+        # Not `await running`: a cancellation would pass on to it, and it would seem to be over while its thread
+        # computes on.
+        await asyncio.wait({running})
+    except asyncio.CancelledError:
+        registry.cancel()
+        await asyncio.wait({running})
+        running.exception()  # Or asyncio would log that nobody looked at it.
+        raise
+    return running.result()
+
+
 def explain(
     outputs: Sequence[Output], *, threads: int | None = None, memory: int | str | None = None
 ) -> str:
@@ -532,16 +659,36 @@ def explain(
     return _native.explain(*_plan(outputs), threads, _bytes(memory))
 
 
+def plan(outputs: Sequence[Output]) -> dict[str, Any]:
+    """The plan that ``run`` hands to the engine, as data for a program to inspect, store or compare. Opens no file.
+
+    ``nodes`` holds the verbs in order, each with its arguments and the place of its input in the list, and ``outputs``
+    what is written or collected. ``drop``, ``rename`` and ``with_column`` appear as the ``select`` that they are for the
+    engine. A table of scenes and a raster appear as a number, so plans that differ only in their contents are equal.
+    """
+    document: dict[str, Any] = json.loads(_plan(outputs)[0])
+    return document
+
+
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:
     """The document, and the constants that it names by their place in the list."""
     nodes: list[dict[str, Any]] = []
     numbers: dict[int, int] = {}
     constants: list[pa.Table | _native.Raster] = []
+    #: The columns that the verbs after a node of `_change` use, in the order in which they were found.
+    used: dict[int, dict[str, None]] = {}
 
     def number(dataset: Dataset) -> int:
         if id(dataset) not in numbers:
             before = {} if dataset._input is None else {"input": number(dataset._input)}
-            nodes.append({dataset._verb: before | dict(dataset._arguments)})
+            verb, arguments = dataset._verb, dataset._arguments
+            if "changes" in arguments:
+                verb, arguments = "select", _as_select(arguments["changes"], used[id(dataset)])
+                if not any(arguments.values()):
+                    # Such as a `drop` before nothing but a raster is used. The document has no empty `select`.
+                    numbers[id(dataset)] = before["input"]
+                    return before["input"]
+            nodes.append({verb: before | dict(arguments)})
             numbers[id(dataset)] = len(nodes) - 1
         return numbers[id(dataset)]
 
@@ -559,10 +706,49 @@ def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raste
             raise TypeError(
                 f"an output is what write_parquet and write_zarr return, not {output!r}"
             )
+        _find_used(output.dataset, used)
     written = [{"input": number(output.dataset), "sink": output.sink} for output in outputs]
     document = {"version": _VERSION, "nodes": nodes, "outputs": written}
     # `json` calls `place` for whatever it does not know, and only constants are left.
     return json.dumps(document, default=place), constants
+
+
+def _find_used(dataset: Dataset, used: dict[int, dict[str, None]]) -> None:
+    """Adds to ``used`` which columns of each node of ``_change`` up to ``dataset`` the verbs after it take."""
+    names: dict[str, None] = dict.fromkeys(dataset._columns or ())
+    node: Dataset | None = dataset
+    # From the last verb to the first, as `nautilus_engine::names::used` does.
+    while node is not None:
+        arguments = node._arguments
+        if "changes" in arguments:
+            used.setdefault(id(node), {}).update(names)
+            changes = arguments["changes"]
+            names = {name: None for name in names if name not in changes}
+            taken = [value.document for value in changes.values() if isinstance(value, Expr)]
+        elif node._verb == "group_by":
+            names = dict.fromkeys(arguments["keys"])
+            taken = [call["value"] for call in arguments["aggregates"] if "value" in call]
+        elif node._verb == "select":
+            names, taken = {}, [column["value"] for column in arguments["columns"]]
+        else:
+            taken = [arguments["condition"]] if node._verb == "filter" else []
+        for document in taken:
+            names.update(dict.fromkeys(columns_of(document)))
+        node = node._input
+
+
+def _as_select(
+    changes: Mapping[str, Expr | _native.Raster | None], used: Mapping[str, None]
+) -> dict[str, Any]:
+    """The arguments of the ``select`` that does what ``changes`` say, for verbs that take the columns ``used``.
+
+    It has every computed column, also one that no verb uses, because the planner is to find what is wrong with it.
+    """
+    kept = [{"name": name, "value": {"column": name}} for name in used if name not in changes]
+    items = changes.items()
+    computed = [{"name": n, "value": v.document} for n, v in items if isinstance(v, Expr)]
+    rasters = [{"name": n, "constant": v} for n, v in items if isinstance(v, _native.Raster)]
+    return {"columns": kept + computed} | ({"rasters": rasters} if rasters else {})
 
 
 @contextmanager
@@ -574,6 +760,12 @@ def _naming(verb: str | None) -> Iterator[None]:
         if verb is not None:
             error.args = (f"{verb}: {error}",)
         raise
+
+
+def _must_be_names(names: Sequence[object]) -> None:
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"expected the name of a column, not {name!r}")
 
 
 def _refuse_twice(names: Sequence[str]) -> None:
