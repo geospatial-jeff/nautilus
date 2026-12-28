@@ -18,7 +18,7 @@ import operator
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
@@ -32,7 +32,11 @@ from nautilus._expr import (
     type_of,
     type_of_aggregate,
 )
-from nautilus._report import Report
+from nautilus._result import RunResult
+from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
+
+if TYPE_CHECKING:
+    from nautilus.telemetry.report import Sink
 
 _VERSION = 1
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
@@ -170,10 +174,42 @@ class Dataset:
                     )
         return Output(self, {"write_zarr": {"path": os.fspath(path)}})
 
-    def collect(self, *, threads: int | None = None, memory: int | str | None = None) -> pa.Table:
-        """Run the plan and return its rows. For the arguments see :func:`run`."""
-        tables, _ = _run([Output(self, "collect")], threads=threads, memory=memory)
-        return tables[0]
+    def run(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        sink: Sink | None = None,
+        registry: RecorderRegistry | None = None,
+    ) -> RunResult:
+        """Run the plan and return its rows and the report about the run. For the arguments see :func:`run`."""
+        return run(
+            [Output(self, "collect")],
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            sink=sink,
+            registry=registry,
+        )
+
+    def collect(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        sink: Sink | None = None,
+        registry: RecorderRegistry | None = None,
+    ) -> pa.Table:
+        """Run the plan and return its rows. For the arguments see :func:`run`.
+
+        The report goes to ``sink``. :meth:`run` returns it beside the rows.
+        """
+        result = self.run(
+            threads=threads, memory=memory, telemetry=telemetry, sink=sink, registry=registry
+        )
+        return result.to_table()
 
     def _then(
         self, verb: str, arguments: dict[str, Any], columns: Mapping[str, _Column] | None
@@ -316,8 +352,14 @@ def read_cog(scenes: Any, *, bands: Sequence[str], window: Window, align_to: str
 
 
 def run(
-    outputs: Sequence[Output], *, threads: int | None = None, memory: int | str | None = None
-) -> Report:
+    outputs: Sequence[Output],
+    *,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    telemetry: TelemetryConfig | None = None,
+    sink: Sink | None = None,
+    registry: RecorderRegistry | None = None,
+) -> RunResult:
     """Compute all outputs in one run and return when they are complete.
 
     Outputs that begin with the same :class:`Dataset` object share its scan; two calls of ``read_cog`` make two.
@@ -328,8 +370,38 @@ def run(
 
     An error or Ctrl-C ends the run. Then there is no output, except that Ctrl-C while the outputs are being made
     visible raises after all of them are there.
+
+    The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
+    ``telemetry`` says how much is recorded; see :class:`~nautilus.TelemetryConfig`. ``sink`` is handed the report of
+    every run, also of one that failed. With ``registry`` another thread can ask for the report while the run is under
+    way.
     """
-    return _run(outputs, threads=threads, memory=memory)[1]
+    document, constants = _plan(outputs)
+    limit = _bytes(memory)
+    config = telemetry or DEFAULT_CONFIG
+    registry = registry or RecorderRegistry()
+    recorder, sampler = registry._begin(config, document, threads=threads, memory=limit)
+    if sampler is not None:
+        sampler.start()
+    try:
+        tables = _native.run(document, constants, threads, limit, recorder)
+    except BaseException as error:
+        if sampler is not None:
+            sampler.stop()
+        report = registry.report()
+        error.telemetry = report  # type: ignore[attr-defined]
+        if sink is not None:
+            try:
+                sink.emit_report(report)
+            except Exception as second:
+                error.add_note(f"The sink failed as well: {second!r}")
+        raise
+    if sampler is not None:
+        sampler.stop()
+    report = registry.report()
+    if sink is not None:
+        sink.emit_report(report)
+    return RunResult([pa.table(table) for table in tables if table is not None], report)
 
 
 def explain(
@@ -337,13 +409,6 @@ def explain(
 ) -> str:
     """What the engine would do for :func:`run` with the same arguments. Reads headers but no data."""
     return _native.explain(*_plan(outputs), threads, _bytes(memory))
-
-
-def _run(
-    outputs: Sequence[Output], *, threads: int | None, memory: int | str | None
-) -> tuple[list[pa.Table], Report]:
-    tables, report = _native.run(*_plan(outputs), threads, _bytes(memory))
-    return [pa.table(table) for table in tables if table is not None], report
 
 
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:

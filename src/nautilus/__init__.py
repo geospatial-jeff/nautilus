@@ -24,7 +24,9 @@ from nautilus._dataset import (
 )
 from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster, raster
-from nautilus._report import Report
+from nautilus._result import RunResult
+from nautilus._version import __version__
+from nautilus.telemetry import RecorderRegistry, TelemetryConfig, Tier
 
 __all__ = [
     "Aggregate",
@@ -33,8 +35,12 @@ __all__ = [
     "Grouped",
     "Output",
     "Raster",
-    "Report",
+    "RecorderRegistry",
+    "RunResult",
+    "TelemetryConfig",
+    "Tier",
     "Window",
+    "__version__",
     "col",
     "count",
     "explain",

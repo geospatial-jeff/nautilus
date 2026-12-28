@@ -1,0 +1,255 @@
+"""Deterministic serialization of a :class:`RunReport` to dict, JSON, and a token-budgeted markdown
+digest.
+
+The JSON is the complete machine-readable surface (sorted keys, stable shapes). A report embeds the
+catalog slice for the metrics and events it actually used, plus a ``catalog_version``, so an agent can
+read one report on its own — without the rest of the catalog — while the payload stays lean.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from typing import TYPE_CHECKING
+
+from nautilus.telemetry.catalog import (
+    EVENT_SPECS,
+    METRIC_SPECS,
+    EventSpec,
+    MetricSpec,
+)
+from nautilus.telemetry.model import Labels
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+    from nautilus.telemetry.report.report import RunReport
+
+CATALOG_VERSION = 2
+
+
+def _plain(record: DataclassInstance) -> object:
+    """A dataclass as JSON will have it: dicts, and lists in place of tuples."""
+
+    def lists(value: object) -> object:
+        if isinstance(value, dict):
+            return {k: lists(v) for k, v in value.items()}
+        return [lists(v) for v in value] if isinstance(value, list | tuple) else value
+
+    return lists(asdict(record))
+
+
+def _labels(labels: Labels) -> dict[str, str]:
+    return {k: v for k, v in labels}
+
+
+def _metric_spec_dict(spec: MetricSpec) -> dict[str, object]:
+    return {
+        "name": spec.name,
+        "kind": str(spec.kind),
+        "unit": spec.unit,
+        "labels": list(spec.labels),
+        "reduction": str(spec.reduction),
+        "meaning": spec.meaning,
+        "relates_to": list(spec.relates_to),
+        "derivation": spec.derivation,
+        "stability": str(spec.stability),
+        "deterministic": spec.deterministic,
+        "min_tier": int(spec.min_tier),
+        "boundaries": list(spec.boundaries),
+    }
+
+
+def _event_spec_dict(spec: EventSpec) -> dict[str, object]:
+    return {
+        "name": spec.name,
+        "fields": list(spec.fields),
+        "meaning": spec.meaning,
+        "stability": str(spec.stability),
+        "min_tier": int(spec.min_tier),
+    }
+
+
+def report_to_dict(report: RunReport) -> dict[str, object]:
+    present_metrics: set[str] = set()
+
+    operators = []
+    for o in report.operators:
+        for p in o.counters:
+            present_metrics.add(p.name)
+        for g in o.gauges:
+            present_metrics.add(g.name)
+        for h in o.histograms:
+            present_metrics.add(h.name)
+        operators.append(
+            {
+                "operator_id": o.operator_id,
+                "op_class": o.op_class,
+                "kind": o.kind,
+                "subtask_index": o.subtask_index,
+                "node": o.node,
+                "error_count": o.error_count,
+                "counters": [
+                    {"name": p.name, "labels": _labels(p.labels), "value": p.value}
+                    for p in o.counters
+                ],
+                "gauges": [
+                    {
+                        "name": p.name,
+                        "labels": _labels(p.labels),
+                        "last": p.last,
+                        "min": p.min,
+                        "max": p.max,
+                    }
+                    for p in o.gauges
+                ],
+                "histograms": [
+                    {
+                        "name": p.name,
+                        "labels": _labels(p.labels),
+                        "boundaries": list(p.boundaries),
+                        "buckets": list(p.buckets),
+                        "count": p.count,
+                        "sum": p.sum,
+                        "min": p.min,
+                        "max": p.max,
+                    }
+                    for p in o.histograms
+                ],
+            }
+        )
+
+    events = [
+        {
+            "seq": ev.seq,
+            "at_micros": ev.at_micros,
+            "operator_id": ev.operator_id,
+            "name": ev.name,
+            "fields": ev.as_dict(),
+        }
+        for ev in report.events
+    ]
+    present_events = {ev.name for ev in report.events}
+
+    out: dict[str, object] = {
+        "schema_version": report.schema_version,
+        "nautilus_version": report.nautilus_version,
+        "run_id": report.run_id,
+        "status": report.status,
+        "catalog_version": CATALOG_VERSION,
+        "meta": _plain(report.meta),
+        "outputs": list(report.outputs),
+        "plan": report.plan,
+        "topology": _plain(report.topology) if report.topology is not None else None,
+        "operators": operators,
+        "edges": [_plain(e) for e in report.edges],
+        "events": events,
+        "events_dropped": report.events_dropped,
+        "errors": [_plain(e) for e in report.errors],
+        "summary": _plain(report.summary),
+        "catalog": {
+            "metrics": [
+                _metric_spec_dict(METRIC_SPECS[n])
+                for n in sorted(present_metrics)
+                if n in METRIC_SPECS
+            ],
+            "events": [
+                _event_spec_dict(EVENT_SPECS[n]) for n in sorted(present_events) if n in EVENT_SPECS
+            ],
+        },
+    }
+    return out
+
+
+def report_to_json(report: RunReport, *, indent: int | None = None) -> str:
+    return json.dumps(report_to_dict(report), sort_keys=True, indent=indent)
+
+
+#: Cap on the ranking line so it stays bounded on a wide parallel run (per-subtask entries).
+_MARKDOWN_RANK_TOP = 16
+
+
+def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
+    """A compact, token-bounded digest for an agent to read. It surfaces raw facts (every number here
+    also appears in ``to_json()``) under axis-explicit rankings; it draws no conclusions. RunSummary,
+    stages and errors are always shown in full; the per-instance table truncates to fit the budget.
+    """
+    max_chars = token_budget * 4
+    m, s = report.meta, report.summary
+
+    head = [
+        f"# nautilus run {report.run_id}",
+        f"schema {report.schema_version} · nautilus {report.nautilus_version} · {report.status} · "
+        f"wall {m.wall_micros}us · threads {m.threads} · memory limit {m.memory_limit_bytes} bytes",
+        "",
+        "## summary",
+        f"rows_in={s.total_rows_in} rows_out={s.total_rows_out} errors={s.total_errors}",
+        f"splits_done={s.splits_done} splits_total={s.splits_total} "
+        f"memory_wait_us={s.memory_wait_micros}",
+        f"requests={report.total('io.requests')} bytes_read={report.total('io.bytes_read')}",
+        # Derivation hints (no numbers — the digest stays a pure projection of raw facts): the reader
+        # computes these ratios from the facts above and the tables below.
+        "derive: throughput = rows_in / wall · busy% = busy_us / wall · "
+        "threads without work = threads * wall - busy_us of all stages - io_wait_us",
+    ]
+    if s.deepest_queue:
+        edge, depth = s.deepest_queue
+        head.append(f"deepest_queue {edge} depth={depth}")
+    if report.events_dropped:
+        head.append(f"events_dropped={report.events_dropped} (event log truncated)")
+    if s.per_stage:
+        head += [
+            "",
+            "## stages — in the order of the data",
+            "| stage | instances | rows_in | rows_out | busy_us | busiest instance us | errors |",
+            "|---|--:|--:|--:|--:|--:|--:|",
+        ]
+        head += [
+            f"| {of.operator_id} | {of.num_subtasks} | {of.rows_in_total} | {of.rows_out_total} | "
+            f"{of.busy_micros_total} | {of.busiest_micros} | {of.error_count} |"
+            for of in s.per_stage
+        ]
+
+    errors: list[str] = []
+    if report.errors:
+        errors.append("")
+        errors.append("## errors")
+        for e in report.errors:  # errors are never dropped
+            errors.append(f"- {e.operator_id} {e.phase} {e.exc_type}: {e.message}")
+
+    # The ranking is bounded to a fixed number of entries so it cannot grow without limit on
+    # a wide parallel run (per_operator has one entry per subtask), and is then charged against the
+    # budget like the rest of the always-shown sections — so the final digest actually honors token_budget.
+    ranked = report.by_io_wait()
+    top = ranked[:_MARKDOWN_RANK_TOP]
+    order = ", ".join(f"{r.operator_id}#{r.subtask_index}" for r in top)
+    if len(ranked) > _MARKDOWN_RANK_TOP:
+        order += ", …"
+    tail = ["", f"rankings · by io-wait: {order}", "", "full data: result.telemetry.to_json()"]
+
+    table_header = [
+        "",
+        "## operators — by self-time (runtime.step_micros)",
+        "| operator | subtask | rows_in | rows_out | busy_us | cpu_us | io_wait_us | errors |",
+        "|---|--:|--:|--:|--:|--:|--:|--:|",
+    ]
+    # head/errors/table-header/tail are always shown; budget only the per-operator rows against what
+    # remains. Track a running char count instead of re-joining the table each iteration (was O(n^2)).
+    rows: list[str] = []
+    used = len("\n".join(head + errors + table_header + tail)) + 40  # +margin for joins
+    truncated = False
+    for stat in report.by_self_time():
+        row = (
+            f"| {stat.operator_id} | {stat.subtask_index} | {stat.rows_in_total} | "
+            f"{stat.rows_out_total} | {stat.busy_micros_total} | {stat.cpu_micros_total} | "
+            f"{stat.io_wait_micros_total} | {stat.error_count} |"
+        )
+        if used + len(row) + 1 > max_chars:
+            truncated = True
+            break
+        rows.append(row)
+        used += len(row) + 1
+    if truncated:
+        rows.append("… more operators omitted; see to_json()")
+
+    return "\n".join(head + errors + table_header + rows + tail)
