@@ -224,7 +224,6 @@ def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
     assert list(season.iterdir()) == []
 
 
-@pytest.mark.xfail(reason="waits for nautilus-reduce")
 def test_the_mean_of_every_cell_over_time_is_an_array(tmp_path: pathlib.Path) -> None:
     source = cube(tmp_path)
     cells = nt.read_zarr(source).filter(col("temperature") > 275)
@@ -263,7 +262,7 @@ def test_a_mistake_in_a_season_costs_no_more_than_the_headers(season: pathlib.Pa
 
     with pytest.raises(ValueError, match="^select: value: .*uint16 and float32"):
         largest(nt.Window(0, 0, 256, 256), col("red") + col("red").cast("float32"))
-    with pytest.raises(ValueError, match="^read_cog: .*window"):
+    with pytest.raises(ValueError, match="^read_cog: .*beyond the image"):
         largest(nt.Window(1024, 0, 1280, 256), col("red"))
     with urllib.request.urlopen(f"{address.removesuffix('/sentinel-cogs')}/_report") as response:
         assert json.load(response)["requests"] == 2 * len(scenes)

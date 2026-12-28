@@ -116,7 +116,7 @@ MISTAKES: list[tuple[Callable[[str], nt.Dataset | nt.Grouped], type[Exception], 
     (lambda source: table(source).filter(key | (value > 0)), ValueError, "filter: "),
     (lambda source: table(source).select("key", "ky"), ValueError, "select: there is no column ky"),
     (lambda source: table(source).select("key", a=key + col("unused")), ValueError, "select: a: .*int64 and int32"),
-    # TODO key * 0.5, once the planner uses the types of nautilus-expr.
+    (lambda source: table(source).select("key", a=key * 0.5), ValueError, "select: a: .*int64"),
     (lambda source: table(source).group_by("ky"), ValueError, "group_by: there is no column ky"),
     (lambda source: table(source).group_by("value"), NotImplementedError, "group_by: the key value of type float64"),
 ]  # fmt: skip
@@ -145,5 +145,7 @@ def test_a_mistake_that_the_files_show_names_its_verb_before_data_is_read(
 def test_explain_names_columns_and_keys(rows: tuple[str, pa.Table], tmp_path: pathlib.Path) -> None:
     source, _ = rows
     text = nt.explain([totals(source).write_parquet(tmp_path / "out.parquet")], threads=2)
-    assert all(name in text for name in ("key", "total", "9 splits", "2 threads", "out.parquet"))
+    assert all(
+        name in text for name in ("key, value", "sum of value", "from -5 to 299", "out.parquet")
+    )
     assert not (tmp_path / "out.parquet").exists()
