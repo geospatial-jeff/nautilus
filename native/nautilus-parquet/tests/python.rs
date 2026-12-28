@@ -100,12 +100,12 @@ fn refuses(folder: &Path) {
     refused(open(&disk, folder, "differ").unwrap_err(), ErrorKind::Unsupported, &["a.parquet", "b.parquet"]);
     refused(open(&disk, folder, "none").unwrap_err(), ErrorKind::Invalid, &["no *.parquet files"]);
 
-    // A file that does not state a range has none, and an empty one neither.
+    // A file that does not state a range has none. Any range is true of an empty one, and 0 to 0 the smallest.
     let silent = open(&disk, folder, "silent.parquet").unwrap();
     assert_eq!(silent.schema().column("key").unwrap().range, None);
     assert!(silent.schema().column("key").unwrap().missing, "nothing says that it has no nulls");
     let empty = open(&disk, folder, "empty.parquet").unwrap();
-    assert_eq!(empty.grid().window(), [0]);
+    assert_eq!((empty.grid().window(), empty.schema().column("key").unwrap().range), (vec![0], Some((0, 0))));
     read_all(&empty, &disk, &["key".into()]).unwrap();
 
     // A file that was cut while it was copied.

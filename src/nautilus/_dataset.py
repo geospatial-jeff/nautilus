@@ -1,12 +1,12 @@
 # Owner: package 2 (Python API and binding).
 """The verbs, and the plan document they build.
 
-A :class:`Dataset` is a node and the nodes before it. :func:`_plan` numbers the nodes of all outputs, and a node that
+A ``Dataset`` is a node and the nodes before it. ``_plan`` numbers the nodes of all outputs, and a node that
 two outputs use gets one number, which is what makes them share one scan. ``native/nautilus-core/tests/plans/`` has the
 documents of the three target jobs.
 
 No verb opens a file. Each checks what can be known without one and begins its message with its own name; the planner
-does the same for what only the headers of the files say. So a :class:`Dataset` remembers its columns as far as they
+does the same for what only the headers of the files say. So a ``Dataset`` remembers its columns as far as they
 are known, and what it does not know it must not refuse.
 """
 
@@ -16,6 +16,7 @@ import dataclasses
 import json
 import operator
 import os
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -44,7 +45,7 @@ _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "Gi
 
 @dataclasses.dataclass(frozen=True)
 class Window:
-    """A rectangle of an image, in pixels: its first row and column, and its size."""
+    """A rectangle of an image, in pixels: its first row and column, counted from 0 at the top left, and its size."""
 
     row: int
     column: int
@@ -56,7 +57,7 @@ class Window:
 class _Column:
     """What is known of a column before any file is opened."""
 
-    #: As :func:`nautilus._expr.type_of` gives it.
+    #: As ``nautilus._expr.type_of`` gives it.
     type: str | None = None
     #: The place of a dimension among the dimensions of the source.
     dimension: int | None = None
@@ -69,9 +70,9 @@ class _Column:
 class Dataset:
     """A table with one row per cell, described and not computed.
 
-    ``read_parquet``, ``read_zarr`` and ``read_cog`` make one, and every verb returns a new one. A mistake raises
-    ``ValueError`` at the verb if it can be seen without opening a file, and otherwise when the plan is run or
-    explained, before any data is read.
+    ``read_parquet``, ``read_zarr`` and ``read_cog`` make one; do not construct it directly. Every verb returns a new
+    one and opens no file. A mistake raises ``ValueError`` or ``TypeError`` at the verb if it can be seen without a file,
+    and otherwise, as ``run`` says, when the plan is run or explained, before any data is read.
     """
 
     #: The name and the arguments of a node of the plan document, except that a table or a raster stands where the
@@ -93,7 +94,11 @@ class Dataset:
         return f"<Dataset {' -> '.join(reversed(verbs))}{columns}>"
 
     def filter(self, condition: Expr) -> Dataset:
-        """Keep the rows for which ``condition`` is true, and drop those for which it is false or missing."""
+        """Keep the rows for which ``condition`` is true, and drop those for which it is false or missing.
+
+        ``condition`` is an expression of type bool, such as ``col("a") > 0``, and not a function. ``col`` says which
+        columns it can use.
+        """
         with _naming("filter"):
             if not isinstance(condition, Expr):
                 raise TypeError(f"expected an expression such as col('a') > 0, not {condition!r}")
@@ -105,8 +110,10 @@ class Dataset:
     def select(self, *names: str, **columns: Expr | _native.Raster) -> Dataset:
         """Replace the columns: keep those in ``names`` and add ``columns``, each computed from the old ones.
 
-        A raster from :func:`nautilus.raster` gives every cell the label at its place, so it must have the shape of
-        the window. Its column can only be a key of :meth:`group_by`.
+        A column that is not named is gone. ``new=col("old")`` renames one.
+
+        A raster from ``raster`` gives every cell the label at its place, so it must have the shape of the window, or of
+        the last two dimensions of a Zarr array. Its column can only be a key of ``group_by``.
         """
         with _naming("select"):
             for name in names:
@@ -133,7 +140,22 @@ class Dataset:
         return self._then("select", arguments, known)
 
     def group_by(self, *keys: str) -> Grouped:
-        """One row per distinct value of these columns or dimensions. Rows with a missing key are left out."""
+        """One row per distinct value of these columns or dimensions, once ``agg`` has said what to compute.
+
+        Rows with a missing key are left out. These can be keys, together:
+
+        - any number of columns of the table that ``read_cog`` was given, of any type, and the coordinate along which
+          a Zarr array is read, usually time, if it has one value per chunk;
+        - beside them, either one key that changes from cell to cell, or all other dimensions together, such as
+          ``"y", "x"``, which gives one value per pixel for ``write_zarr``.
+
+        A key that changes from cell to cell is an integer column, a raster, or a coordinate such as ``latitude``. An
+        integer column can span at most 4,194,304 values from its smallest to its largest, which the headers must state.
+        No header states the range of a computed key, so cast it to an integer type of 8 or 16 bits.
+
+        A float column raises ``ValueError`` here if its type is known. Any other key that cannot be used raises
+        ``NotImplementedError`` when the plan is run.
+        """
         with _naming("group_by"):
             if not keys:
                 raise ValueError("expected at least one key")
@@ -147,17 +169,25 @@ class Dataset:
         return Grouped(self, keys)
 
     def write_parquet(self, path: str | os.PathLike[str]) -> Output:
-        """Write the rows to one Parquet file, which must not exist yet. Nothing happens before :func:`run`."""
+        """Write the rows to one local Parquet file, which must not exist yet.
+
+        Nothing happens before ``run``. The rows are those of ``collect``, with the same limits.
+        """
         return Output(self, {"write_parquet": {"path": os.fspath(path)}})
 
     def write_zarr(self, path: str | os.PathLike[str]) -> Output:
-        """Write a Zarr group, which must not exist yet, with one array per aggregate. Nothing happens before
-        :func:`run`.
+        """Write a local Zarr group, which must not exist yet, with one array per aggregate.
+
+        Nothing happens before ``run``.
 
         The keys must hold every dimension of the source except the one along which it is read, such as the time of a
         Zarr array. Further keys, as month in ``group_by("month", "y", "x")``, make one more dimension in front, with a
         place per group in rising order. Their values are attributes of the Zarr group: ``{"month": ["2023-05"]}``.
-        A missing value is written as NaN, and is an error in an array of integers.
+        The coordinates of the other dimensions are not written.
+
+        A missing value is written as NaN, and is an error in an array of integers: cast the column to a float before
+        its ``max``, for example. A window of images must begin at the corner of a tile; if it does not, ``run`` raises
+        ``NotImplementedError`` and names the nearest one.
         """
         with _naming("write_zarr"):
             if self._verb != "group_by":
@@ -202,9 +232,11 @@ class Dataset:
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
     ) -> pa.Table:
-        """Run the plan and return its rows. For the arguments see :func:`run`.
+        """Run the plan and return its rows as a ``pyarrow.Table``, in no promised order.
 
-        The report goes to ``sink``. :meth:`run` returns it beside the rows.
+        Only the result of ``group_by`` can be collected, and not one with a value per cell, which needs
+        ``write_zarr``. Both raise ``NotImplementedError``. For the arguments and the other exceptions see
+        ``nautilus.run``. The report goes only to ``sink``; :meth:`run` returns it beside the rows.
         """
         result = self.run(
             threads=threads, memory=memory, telemetry=telemetry, sink=sink, registry=registry
@@ -231,7 +263,7 @@ class Dataset:
         return column.type
 
     def _computed(self, value: object) -> _Column:
-        """What is known of a column of :meth:`select`."""
+        """What is known of a column of ``select``."""
         if isinstance(value, _native.Raster):
             if self._shape is not None and value.shape != self._shape:
                 raise ValueError(
@@ -247,13 +279,17 @@ class Dataset:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Grouped:
-    """A dataset with the keys to group it by."""
+    """What ``group_by`` returns. Its only verb is ``agg``."""
 
     input: Dataset
     keys: tuple[str, ...]
 
     def agg(self, **aggregates: Aggregate) -> Dataset:
-        """One column per aggregate, beside the keys: ``agg(total=col("value").sum())``."""
+        """One column per aggregate, beside the keys: ``agg(total=col("value").sum())``.
+
+        A table has no row for a group without rows; an array has a missing value there, and 0 for a count. The
+        result can only be written or collected: a run of a further verb raises ``NotImplementedError``.
+        """
         calls, columns = [], {}
         for key in self.keys:
             # In the result a key is a plain column, also one that was a raster.
@@ -277,19 +313,25 @@ class Grouped:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Output:
-    """A dataset and where its rows go, for :func:`run`."""
+    """What ``write_parquet`` and ``write_zarr`` return: a dataset and where its rows go, for ``run`` and ``explain``."""
 
     dataset: Dataset
     sink: str | dict[str, Any]
 
 
 def read_parquet(path: str | os.PathLike[str]) -> Dataset:
-    """The rows of a Parquet file, or of all ``*.parquet`` files of a directory."""
+    """The rows of a local Parquet file, or of all ``*.parquet`` files of a directory, as one table.
+
+    The files of a directory must have the same columns, in the same order and of the same types. Folders inside it
+    are not read. A null is a missing cell. Only columns of numbers and bools can be used, stored without compression or
+    with Snappy or Zstandard. The run raises ``NotImplementedError`` for others, but not if they are only in the file.
+    """
     return Dataset("read_parquet", {"path": os.fspath(path)})
 
 
 def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) -> Dataset:
-    """The cells of a Zarr group: a row per cell of its largest arrays, which must have the same dimensions.
+    """The cells of a Zarr group of format 3: a row per cell of its largest arrays, which must have the same dimensions
+    and, if they are used together, the same chunks.
 
     The columns are those arrays, and the arrays along one of their dimensions, such as the coordinates. A cell is
     missing if it holds the ``_FillValue`` or ``missing_value`` of its array's attributes, or ``missing``, which does
@@ -297,6 +339,9 @@ def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) ->
 
     Numbers are used as they are stored. An array of cells that is packed with ``scale_factor`` or ``add_offset`` is
     refused, but times that xarray stores as "days since" some day arrive as those numbers.
+
+    ``path`` is a local folder, or an ``http://`` or ``https://`` address of a group with consolidated metadata. Chunks
+    can be compressed with Zstandard or not at all; any other codec raises ``NotImplementedError`` when the plan is run.
     """
     arguments: dict[str, Any] = {"path": os.fspath(path)}
     if missing is not None:
@@ -309,12 +354,23 @@ def read_cog(scenes: Any, *, bands: Sequence[str], window: Window, align_to: str
     """The pixels of a stack of Cloud-Optimized GeoTIFFs: a row per scene and pixel of ``window``.
 
     ``scenes`` is a ``pyarrow.Table``, or anything that ``pyarrow.table`` takes, with a row per scene. Its columns
-    named in ``bands`` hold the addresses of one image each, a URL or a path, and become columns of pixels. The other
-    columns, such as the month of a scene, have one value for all its pixels.
+    named in ``bands`` hold the addresses of one image each, a path or an ``http://`` or ``https://`` URL, and become
+    columns of pixels. The other columns, such as the month of a scene, have one value for all its pixels and can only
+    be keys.
 
     ``window`` counts pixels of the band ``align_to``. A band of lower resolution is repeated onto that grid; its
-    pixels must be a whole number of times as large. The dimensions are ``y`` and ``x``. A pixel is missing where the
-    file holds its nodata value.
+    pixels must be a whole number of times as large. The dimensions are ``y`` and ``x``.
+
+    All images must show the same ground, because the window is counted from the corner of each. Those that say in their
+    headers that they lie elsewhere, or in another coordinate system, are refused: give the scenes of each place a
+    ``read_cog`` and a run of their own. An image that does not say where it lies is taken to lie where the others do.
+
+    A pixel is missing where the file holds its nodata value. A mask that is stored instead is refused, in the image or in
+    a file beside it (``x.tif.msk``); such a file beside an image on a server is not noticed, and its pixels count as
+    values. The numbers are those that are stored: a scale or an offset that the file declares is not applied.
+
+    An image must have square tiles, one band of uint8 or uint16 and Deflate compression. What is refused raises
+    ``NotImplementedError`` when the plan is run. A mistake in the arguments raises ``ValueError`` or ``TypeError`` here.
     """
     with _naming("read_cog"):
         table = scenes if isinstance(scenes, pa.Table) else pa.table(scenes)
@@ -351,6 +407,58 @@ def read_cog(scenes: Any, *, bands: Sequence[str], window: Window, align_to: str
     return Dataset("read_cog", arguments, None, columns, (place["height"], place["width"]))
 
 
+def raster(array: Any, *, missing: int | None = None) -> _native.Raster:
+    """Labels for ``Dataset.select``, from an array of integers with two dimensions.
+
+    ``array`` is a numpy array or anything else with the buffer protocol, of any integer type but uint64; another type
+    raises ``TypeError``. It must be stored row by row, or ``ValueError`` is raised; ``numpy.ascontiguousarray`` makes such
+    an array from a slice. ``missing`` is the label of the cells that belong to no group. Those that a numpy masked array
+    masks, such as what rasterio returns for ``read(1, masked=True)``, belong to none either.
+
+    The labels are turned into runs of equal ones at once and the array is not kept, so pass it without a name of your
+    own if its memory is to be free during the run.
+    """
+    # numpy is no dependency, but whoever passes one of its arrays has imported it.
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(array, numpy.ndarray) and array.dtype.kind in "iu":
+        if isinstance(array, numpy.ma.MaskedArray):
+            array, missing = _without_mask(numpy, array, missing)
+        if not array.dtype.isnative:
+            # The engine compares the size of the integers and not the order of their bytes.
+            array = array.astype(array.dtype.newbyteorder("="), order="C")
+    elif _is_big_endian(array):
+        raise ValueError(
+            "raster: the integers are stored with the highest byte first; pass numpy.asarray(array)"
+        )
+    return _native.raster(array, missing=missing)
+
+
+def _without_mask(numpy: Any, array: Any, missing: int | None) -> tuple[Any, int | None]:
+    """The labels as a plain array, and the label that now stands in the cells that were masked."""
+    if not numpy.ma.is_masked(array):
+        return array.data, missing
+    limits = numpy.iinfo(array.dtype)
+    if missing is not None and limits.min <= missing <= limits.max:
+        return array.filled(missing), missing
+    # What is stored under the mask can also be a label of a cell that is not masked, so another one is needed.
+    seen = array.compressed()
+    low, high = (int(seen.min()), int(seen.max())) if seen.size else (0, 0)
+    if high < limits.max:
+        return array.filled(high + 1), high + 1
+    if low > limits.min:
+        return array.filled(low - 1), low - 1
+    return array.astype("int64").filled(low - 1), low - 1
+
+
+def _is_big_endian(array: Any) -> bool:
+    """Whether these are integers whose bytes the engine would take in the wrong order."""
+    try:
+        order, kind = memoryview(array).format[:1], memoryview(array).format[1:]
+    except (TypeError, ValueError):
+        return False  # It is no array, which the engine says better.
+    return order in (">", "!") and kind in tuple("hilqHILQ")
+
+
 def run(
     outputs: Sequence[Output],
     *,
@@ -360,21 +468,28 @@ def run(
     sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
 ) -> RunResult:
-    """Compute all outputs in one run and return when they are complete.
+    """Compute all outputs in one run and return its result when they are complete.
 
-    Outputs that begin with the same :class:`Dataset` object share its scan; two calls of ``read_cog`` make two.
+    The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of a
+    ``read_`` function with equal arguments, which for ``read_cog`` means the same ``pyarrow.Table`` object.
 
     ``threads`` is the number of threads that compute; one per core if left out. ``memory`` is a limit on the whole
-    process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out. A plan that cannot stay
-    inside it raises ``MemoryError`` before any data is read.
+    process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
 
-    An error or Ctrl-C ends the run. Then there is no output, except that Ctrl-C while the outputs are being made
-    visible raises after all of them are there.
+    An error or Ctrl-C ends the run, and then there is no output. The end of a run is the exception, when the outputs
+    are made visible one after the other: Ctrl-C raises after all of them are there, and an error leaves those that are.
 
     The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
-    ``telemetry`` says how much is recorded; see :class:`~nautilus.TelemetryConfig`. ``sink`` is handed the report of
-    every run, also of one that failed. With ``registry`` another thread can ask for the report while the run is under
-    way.
+    ``telemetry`` says how much is recorded; see ``TelemetryConfig``. ``sink`` is handed the report of every run, also
+    of one that failed. With ``registry`` another thread can ask for the report while the run is under way.
+
+    Raises:
+        TypeError: An argument is of the wrong kind.
+        ValueError: The plan is wrong, such as a column that the files do not have; an output exists already; a file
+            is damaged; or a sum or a count does not fit its type.
+        NotImplementedError: The engine cannot do this yet, outputs from different inputs included.
+        MemoryError: The plan cannot stay inside ``memory``. Raised before any data is read, with a list of what it needs.
+        OSError: A file or an address cannot be read or written.
     """
     document, constants = _plan(outputs)
     limit = _bytes(memory)
@@ -407,7 +522,13 @@ def run(
 def explain(
     outputs: Sequence[Output], *, threads: int | None = None, memory: int | str | None = None
 ) -> str:
-    """What the engine would do for :func:`run` with the same arguments. Reads headers but no data."""
+    """What the engine would do for ``run`` with the same arguments, as text for a person to read.
+
+    It names what is read, the stages, how each key is found and its state held, and the memory that this needs. It
+    reads headers but no data and writes nothing, so for a plan that you ``collect`` any path will do:
+    ``explain([totals.write_parquet("any")])``. A ``memory`` that is too small is no error here. Otherwise a plan that
+    cannot run raises what ``run`` raises.
+    """
     return _native.explain(*_plan(outputs), threads, _bytes(memory))
 
 
@@ -462,7 +583,7 @@ def _refuse_twice(names: Sequence[str]) -> None:
 
 
 def _type_name(type: pa.DataType) -> str:
-    """An Arrow type as :data:`nautilus._expr.VALUE_TYPES` names it, or by its own name if no cell can have it."""
+    """An Arrow type as ``nautilus._expr.VALUE_TYPES`` names it, or by its own name if no cell can have it."""
     return {"float": "float32", "double": "float64"}.get(str(type), str(type))
 
 
