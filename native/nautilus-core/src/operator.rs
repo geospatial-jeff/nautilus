@@ -37,8 +37,8 @@ use crate::{Chunk, Encoded, Error, Lease, Rank, Result, ResultPart, Split, State
 pub trait Program: Send {
     /// Works through all cells of `chunk` and calls `each` with the number of an output and a strip of its columns.
     ///
-    /// - Every output gets every cell once, in the order of [`Chunk::strips`], also those that its filter drops: an
-    ///   owner receives whole chunks.
+    /// - Every output gets every cell once, in the order of [`Chunk::strips`], also those that its filter drops:
+    ///   the scan puts strips together again and tells from the last cell that a part is complete.
     /// - The columns of a strip are those that the plan lists for the output, one value per cell.
     /// - `Strip::selected` is the output's filter. Where it is 0 the values are not defined.
     /// - A column has a mask ([`Column::valid`](crate::Column::valid)) in all strips of a chunk or in none of them, and
