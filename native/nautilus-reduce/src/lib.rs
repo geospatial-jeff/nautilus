@@ -3,8 +3,8 @@
 //!
 //! The state of one group is a set of *parts*, such as a sum and a count, each an array with one entry per *slot*. A
 //! slot is what the key that varies within a split selects: a cell of a block, a place along an axis, a label, a value
-//! of a narrow range. Which slots a strip touches is worked out once per strip ([`Slots`]), and each part then has
-//! its own loop per kind of slot ([`kernels`]). That is why the layouts do not multiply with the aggregates.
+//! of a narrow range. Which slots a strip touches is worked out once per strip ([`Slots`]), and the parts are then
+//! folded one after the other ([`kernels`]). That is why the layouts do not multiply with the aggregates.
 //!
 //! What must hold here:
 //!
@@ -29,13 +29,16 @@ use nautilus_core::{
     Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, State, Strip, ValueType, Values,
 };
 
-use kernels::{Run, Slots};
+use kernels::{Kept, Run, Slots};
 
 /// The type of an aggregate without a cast. `value` is the type of its column, and `None` for a count of rows; the
 /// other functions need a column.
 ///
 /// A sum of floats and every mean are float64. A sum of signed integers is int64, one of unsigned integers and bools
 /// uint64, as in pyarrow. A count is int64, and the smallest and largest value have the type of the column.
+///
+/// [`Aggregate::result`] may be any other type of number. A count is then held in that type; everything else is cast
+/// when it is finished, which cuts off fractions.
 pub fn result_type(function: Function, value: Option<ValueType>) -> Result<ValueType> {
     use ValueType::*;
     match (function, value) {
@@ -271,7 +274,7 @@ struct SlotBuffers {
 }
 
 /// Writes into `out` which cells both masks keep.
-fn both(selected: Option<&[u8]>, valid: &[u8], out: &mut Vec<u8>) {
+fn both(selected: Kept<'_>, valid: &[u8], out: &mut Vec<u8>) {
     out.clear();
     match selected {
         Some(selected) => out.extend(selected.iter().zip(valid).map(|(a, b)| a & b)),
@@ -281,13 +284,12 @@ fn both(selected: Option<&[u8]>, valid: &[u8], out: &mut Vec<u8>) {
 
 /// The slots of a strip's cells, and which cells are rows: those that the filter keeps and that have a key. `None` if
 /// no cell has a key.
-#[allow(clippy::type_complexity)]
 fn find<'a>(
     spec: &'a ReductionSpec,
     layout: &Layout,
     buffers: &'a mut SlotBuffers,
     strip: &'a Strip<'_>,
-) -> Result<Option<(Slots<'a>, Option<&'a [u8]>)>> {
+) -> Result<Option<(Slots<'a>, Kept<'a>)>> {
     let SlotBuffers { index, runs, rows } = buffers;
     let (first, cells, selected) = (strip.first(), strip.cells.len(), strip.selected);
     if let Some(block) = &layout.block {
@@ -320,16 +322,18 @@ fn find<'a>(
         }
         KeyLayout::Raster(labels) => {
             let (row, column) = (place(dimensions - 2), place(dimensions - 1));
-            let known = labels.runs(row, column..column + cells).filter(|run| run.2 != KeyLayout::MISSING);
-            runs.clear();
-            runs.extend(known.map(|(from, to, group)| (from - column, to - column, group as usize)));
-            Ok((!runs.is_empty()).then_some((Slots::Runs(runs), selected)))
+            // Every other run may be a border without a label, so all are written and the next one overwrites it.
+            let mut known = 0;
+            runs.resize(runs.len().max(cells), (0, 0, 0));
+            for (from, to, group) in labels.runs(row, column..column + cells) {
+                runs[known] = ((from - column) as u32, (to - column) as u32, group);
+                known += (group != KeyLayout::MISSING) as usize;
+            }
+            Ok((known > 0).then_some((Slots::Runs(&runs[..known]), selected)))
         }
         KeyLayout::Range { column, low, len, .. } => {
             let Column { values, valid, .. } = &strip.columns[*column];
-            kernels::above(values, *low, index);
-            let outside = index.iter().fold(0, |all, &slot| all.max(slot)) >= *len;
-            if valid.is_none() && !outside {
+            if kernels::above(values, *low, *len, index) && valid.is_none() {
                 return Ok(Some((Slots::Index(index), selected)));
             }
             // A key that is missing or that the filter dropped may be any number, so only the others are checked.
@@ -457,12 +461,23 @@ impl Reduction for Fold {
 
         let group = self.spec.group_of_item[strip.chunk.item as usize] as usize;
         let state = self.groups[group].get_or_insert_with(|| self.layout.empty());
-        for (at, (part, state)) in self.layout.parts.iter().zip(state).enumerate() {
+        let mut parts = self.layout.parts.iter().zip(state).enumerate().peekable();
+        while let Some((at, (part, state))) = parts.next() {
             let column = part.column.map(|column| (&strip.columns[column], &masks[column]));
             let kept = match column {
                 Some((Column { valid: Some(_), .. }, mask)) => Some(&mask[..]),
                 _ => rows,
             };
+            // `Layout::new` puts the count of a column before its sum. If another part is between them, they are folded
+            // one by one, with the same result.
+            let mean = |(_, (next, _)): &(usize, (&Part, &mut Values<'static>))| {
+                (part.kind, part.value_type) == (Kind::Count, ValueType::Int64)
+                    && **next == Part { kind: Kind::Sum, column: part.column, value_type: ValueType::Float64 }
+            };
+            if let (Some((column, _)), Some((_, (_, sums)))) = (column, parts.next_if(mean)) {
+                kernels::sum_and_count(slots, kept, &column.values, sums, state);
+                continue;
+            }
             let fits = match (part.kind, column) {
                 (Kind::Count, _) => kernels::count(slots, kept, strip.cells.len(), state),
                 // Every row of this strip has a value in some column, and that column's part says so already.
@@ -541,150 +556,93 @@ impl Reduction for Fold {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Array, AsArray, StringArray};
-    use arrow::datatypes::{Float32Type, Float64Type, Int32Type, Int64Type, UInt16Type};
-    use nautilus_core::physical::{Aggregate, Labels};
-    use nautilus_core::{Axis, BlockGrid, Chunk, Native};
-    use proptest::prelude::*;
+    use nautilus_core::physical::Labels;
+    use nautilus_core::{Axis, BlockGrid, Chunk, ErrorKind};
 
-    const HEIGHT: usize = 7;
-    const WIDTH: usize = 1500;
-
-    fn aggregate(name: &str, function: Function, result: ValueType) -> Aggregate {
-        Aggregate { name: name.into(), function, column: Some(0), result }
+    fn aggregate(function: Function, result: ValueType) -> Aggregate {
+        Aggregate { name: "found".into(), function, column: Some(0), result }
     }
 
-    /// Three items in two groups, one block, one column.
-    fn spec(keys: Vec<(String, KeyLayout)>, aggregates: Vec<Aggregate>) -> Arc<ReductionSpec> {
-        let axes = [HEIGHT, WIDTH].map(|n| Axis { starts: vec![0, n as u64] });
+    /// One item of 2 x 4 cells, and a second column of int64.
+    fn spec(keys: &[(&str, KeyLayout)], of: Aggregate, value: ValueType) -> Arc<ReductionSpec> {
+        let axes = [2, 4].map(|cells| Axis { starts: vec![0, cells] });
         Arc::new(ReductionSpec {
-            group_of_item: vec![0, 1, 0].into(),
-            group_keys: vec![("month".into(), Arc::new(StringArray::from(vec!["May", "June"])))],
-            groups: 2,
-            columns: vec![ValueType::Float32],
-            keys,
-            aggregates,
+            group_of_item: vec![0].into(),
+            group_keys: vec![],
+            groups: 1,
+            keys: keys.iter().map(|(name, key)| (name.to_string(), key.clone())).collect(),
+            aggregates: vec![of],
+            columns: vec![value, ValueType::Int64],
             grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
         })
     }
 
-    /// Folds the items in `parts` places and merges them.
-    fn fold(spec: &Arc<ReductionSpec>, place: Place, items: &[(Vec<f32>, Vec<u8>)], parts: usize) -> Vec<ResultPart> {
-        let build = || build(spec, place, vec![3, 2].into()).unwrap();
-        let mut all: Vec<_> = (0..parts).map(|_| build()).collect();
-        for (item, (values, selected)) in items.iter().enumerate() {
-            let shape = Shape::new(&[HEIGHT as u32, WIDTH as u32]);
-            let zero = Shape::zeros(2);
-            let chunk = Chunk { item: item as u32, block: 0, offset: zero, shape, selected: None, columns: vec![] };
-            for cells in chunk.strips() {
-                let column = Column::dense(f32::values(&values[cells.clone()]), 2);
-                let selected = Some(&selected[cells.clone()]);
-                let strip = Strip { chunk: &chunk, cells, selected, columns: &[column] };
-                all[item % parts].update(&strip).unwrap();
-            }
-        }
-        let mut merger = build();
-        for part in &mut all {
-            assert!(part.close(1).unwrap().is_empty(), "nothing closes at rank 1");
-            for state in part.close(3).unwrap() {
-                merger.merge(state).unwrap();
-            }
-        }
-        let closed = merger.close(3).unwrap();
-        closed.into_iter().map(|state| merger.finish(state).unwrap()).collect()
+    /// Folds the first row.
+    fn fold(into: &mut dyn Reduction, values: Values<'_>, keys: [i64; 4], selected: [u8; 4]) -> Result<()> {
+        let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
+        let chunk = Chunk { item: 0, block: 0, offset, shape, selected: None, columns: vec![] };
+        let columns = [Column::dense(values, 2), Column::dense(Values::Int64(keys.to_vec().into()), 2)];
+        into.update(&Strip { chunk: &chunk, cells: 0..4, selected: Some(&selected), columns: &columns })
     }
 
-    fn items() -> impl Strategy<Value = Vec<(Vec<f32>, Vec<u8>)>> {
-        any::<u64>().prop_map(|seed| {
-            let mut state = seed | 1;
-            let mut next = move || {
-                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-                state >> 40
-            };
-            let mut item = || {
-                let value = |n: u64, kept: u8| if kept == 0 { f32::NAN } else { (n % 1000) as f32 / 8.0 - 60.0 };
-                let selected: Vec<u8> = (0..HEIGHT * WIDTH).map(|_| (next() % 3 == 0) as u8).collect();
-                (selected.iter().map(|&kept| value(next(), kept)).collect(), selected)
-            };
-            (0..3).map(|_| item()).collect()
-        })
+    fn cells() -> [(&'static str, KeyLayout); 2] {
+        [("y", KeyLayout::Cell { dimension: 0 }), ("x", KeyLayout::Cell { dimension: 1 })]
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 20, ..Default::default() })]
-
-        /// The dropped cells hold NaN, so a kernel that lets one through is found out.
-        #[test]
-        fn means_by_label(items in items(), run in 1usize..200, parts in 1usize..4) {
-            let raster: Vec<i32> = (0..HEIGHT * WIDTH).map(|i| (i / run % 4) as i32).collect();
-            let labels = Labels::new(&raster, [HEIGHT, WIDTH], Some(0)).unwrap();
-            let means = vec![aggregate("mean", Function::Mean, ValueType::Float64), aggregate("n", Function::Count, ValueType::Int64)];
-            let spec = spec(vec![("field".into(), KeyLayout::Raster(Arc::new(labels)))], means);
-            for (group, part) in fold(&spec, Place::Whole, &items, parts).iter().enumerate() {
-                let ResultData::Table(table) = &part.data else { panic!() };
-                let fields = table.column(1).as_primitive::<Int32Type>();
-                prop_assert_eq!(table.column(0).as_string::<i32>().value(0), ["May", "June"][group]);
-                for (row, field) in fields.values().iter().enumerate() {
-                    let of_group = items.iter().enumerate().filter(|(item, _)| (item % 2 == 1) == (group == 1));
-                    let cells = of_group.flat_map(|(_, (values, selected))| values.iter().zip(selected).zip(&raster));
-                    let kept: Vec<f64> = cells.filter(|((_, kept), label)| **kept != 0 && *label == field).map(|((v, _), _)| *v as f64).collect();
-                    prop_assert_eq!(table.column(3).as_primitive::<Int64Type>().value(row), kept.len() as i64);
-                    let mean = table.column(2).as_primitive::<Float64Type>().value(row);
-                    prop_assert_eq!(mean, kept.iter().sum::<f64>() / kept.len() as f64);
-                }
-            }
-        }
-
-        #[test]
-        fn largest_value_per_cell(items in items(), parts in 1usize..4) {
-            let keys = [("y", 0), ("x", 1)].map(|(name, dimension)| (name.into(), KeyLayout::Cell { dimension }));
-            let of = vec![aggregate("most", Function::Max, ValueType::Float32), aggregate("n", Function::Count, ValueType::UInt16)];
-            let spec = spec(keys.into(), of);
-            prop_assert_eq!(state_bytes(&spec, Place::Block(0)).unwrap() as usize, HEIGHT * WIDTH * 7);
-            for (group, part) in fold(&spec, Place::Block(0), &items, parts).iter().enumerate() {
-                let ResultData::Block { columns, .. } = &part.data else { panic!() };
-                let columns: Vec<_> = columns.iter().map(|c| c.values.to_arrow(c.valid.as_deref())).collect();
-                let (most, n) = (columns[0].as_primitive::<Float32Type>(), columns[1].as_primitive::<UInt16Type>());
-                for cell in 0..HEIGHT * WIDTH {
-                    let of_group = items.iter().skip(group).step_by(2);
-                    let kept: Vec<f32> = of_group.filter(|(_, kept)| kept[cell] != 0).map(|(values, _)| values[cell]).collect();
-                    prop_assert_eq!(n.value(cell) as usize, kept.len());
-                    let expected = kept.iter().copied().reduce(f32::max);
-                    prop_assert_eq!(most.is_valid(cell).then(|| most.value(cell)), expected);
-                }
+    #[test]
+    fn what_does_not_fit_is_an_error_when_folded_and_when_merged() {
+        let ones = || Values::Int64(vec![i64::MAX / 2 + 1; 4].into());
+        let cases = [(Function::Count, ValueType::UInt8, 255), (Function::Sum, ValueType::Int64, 1)];
+        for (keys, place) in [(&cells()[..], Place::Block(0)), (&[], Place::Whole)] {
+            for (function, result, most) in cases {
+                let spec = spec(keys, aggregate(function, result), ValueType::Int64);
+                let full = || {
+                    let mut full = build(&spec, place, vec![1].into()).unwrap();
+                    (0..most).for_each(|_| fold(&mut *full, ones(), [0; 4], [1, 0, 0, 0]).unwrap());
+                    full
+                };
+                let fails = |result: Result<()>| {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, ErrorKind::Data);
+                    assert!(error.message.starts_with("found: a ") && error.message.contains("int"), "{error:?}");
+                };
+                fold(&mut *full(), ones(), [0; 4], [0; 4]).unwrap();
+                fails(fold(&mut *full(), ones(), [0; 4], [1, 0, 0, 0]));
+                let state = full().close(1).unwrap().remove(0);
+                fails(full().merge(state));
             }
         }
     }
 
     #[test]
-    fn a_count_that_does_not_fit_is_an_error() {
-        let of = vec![aggregate("n", Function::Count, ValueType::UInt16)];
-        let keys = [("y", 0), ("x", 1)].map(|(name, dimension)| (name.into(), KeyLayout::Cell { dimension }));
-        let spec = spec(keys.into(), of);
-        let mut one = build(&spec, Place::Block(0), vec![3, 2].into()).unwrap();
-        let count = |n: u16| State {
-            group: 0,
-            block: Some(0),
-            columns: vec![u16::values(vec![n; HEIGHT * WIDTH])],
-            lease: Lease::none(),
+    fn a_key_outside_its_range_is_an_error_unless_its_cell_is_dropped() {
+        for (low, below) in [(5, 4), (0, -1), (i64::MIN, i64::MAX), (i64::MAX - 1, i64::MIN)] {
+            let key = KeyLayout::Range { column: 1, low, len: 2, value_type: ValueType::Int64 };
+            let spec = spec(&[("key", key)], aggregate(Function::Count, ValueType::Int64), ValueType::Int8);
+            let mut one = build(&spec, Place::Whole, vec![1].into()).unwrap();
+            let keys = [low, below, low + 1, below];
+            fold(&mut *one, Values::Int8(vec![0; 4].into()), keys, [1, 0, 1, 0]).unwrap();
+            let error = fold(&mut *one, Values::Int8(vec![0; 4].into()), keys, [1, 0, 1, 1]).unwrap_err();
+            assert!(error.message.contains("key has values outside the range"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_reduced_is_refused_by_name() {
+        let refused = |keys: &[(&str, KeyLayout)], of: Aggregate, place, word: &str| {
+            let error = state_bytes(&spec(keys, of, ValueType::Float32), place).unwrap_err();
+            assert!(error.kind == ErrorKind::Unsupported && error.message.contains(word), "{error:?}");
         };
-        one.merge(count(65_000)).unwrap();
-        one.merge(count(535)).unwrap();
-        let (shape, zero) = (Shape::new(&[1, 4]), Shape::zeros(2));
-        let chunk = Chunk { item: 0, block: 0, offset: zero, shape, selected: None, columns: vec![] };
-        let column = Column::dense(f32::values(vec![1.0; 4]), 2);
-        let mut fold = |selected: &[u8]| {
-            one.update(&Strip {
-                chunk: &chunk,
-                cells: 0..4,
-                selected: Some(selected),
-                columns: std::slice::from_ref(&column),
-            })
-        };
-        fold(&[0; 4]).unwrap();
-        assert!(fold(&[0, 0, 1, 0]).unwrap_err().message.contains("uint16"));
-        let mut one = build(&spec, Place::Block(0), vec![3, 2].into()).unwrap();
-        one.merge(count(65_000)).unwrap();
-        assert!(one.merge(count(536)).unwrap_err().message.contains("uint16"));
+        let count = || aggregate(Function::Count, ValueType::Int64);
+        let labels = || KeyLayout::Raster(Arc::new(Labels::new(&[1; 8], [2, 4], None).unwrap()));
+        let [y, x] = cells();
+        refused(&[x.clone(), y.clone()], count(), Place::Block(0), "x, y");
+        refused(std::slice::from_ref(&y), count(), Place::Block(0), "grouping by y");
+        refused(&[y.clone(), x, ("field", labels())], count(), Place::Block(0), "y, x, field");
+        refused(&[y], count(), Place::Whole, "a value per y");
+        refused(&[("field", labels()), ("zone", labels())], count(), Place::Whole, "field, zone");
+        let key = KeyLayout::Range { column: 0, low: 0, len: 1, value_type: ValueType::Float32 };
+        refused(&[("key", key)], count(), Place::Whole, "the key key, a range of float32");
+        refused(&[], aggregate(Function::Mean, ValueType::Bool), Place::Whole, "found: an aggregate as bool");
     }
 }

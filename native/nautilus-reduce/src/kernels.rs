@@ -1,21 +1,36 @@
-//! The loops. Each folds the cells of one strip into one part of a state.
+//! The loops. Each folds the cells of one strip into one part of a state; only [`sum_and_count`] fills two at once.
 //!
 //! [`fold`] has the loops over the kinds of slots, once for all; what is computed comes in as two closures. The types
 //! of cells and states have been compared before a kernel is called, so a pair that does not fit is a panic.
 
 use nautilus_core::{Native, STRIP_CELLS, ValueType, Values, each_type};
 
-/// Writes into `out` how far each key is above `low`; `u32::MAX` if it is further than that, or below.
+/// Writes into `out` how far each key is above `low`, and says whether all of them are below `len`. The entry of a key
+/// that is not is not below `len` either.
 #[allow(clippy::unnecessary_cast)]
-pub(crate) fn above(keys: &Values<'_>, low: i64, out: &mut Vec<u32>) {
+pub(crate) fn above(keys: &Values<'_>, low: i64, len: u32, out: &mut Vec<u32>) -> bool {
     // As an unsigned number, what lies below is far above.
-    let slot = |key: i64| (key.wrapping_sub(low) as u64).min(u32::MAX as u64) as u32;
-    out.clear();
-    each_type!(keys, keys => out.extend(keys.iter().map(|&key| slot(key as i64))));
+    let above = |key: i64| key.wrapping_sub(low) as u64;
+    out.resize(keys.len(), 0);
+    each_type!(keys, keys => {
+        // The upper halves are only looked at all together, which is what makes this fast.
+        let mut all = 0;
+        for (out, &key) in out.iter_mut().zip(keys.iter()) {
+            let above = above(key as i64);
+            *out = above as u32;
+            all |= above;
+        }
+        let upper = all >> 32;
+        if upper != 0 {
+            let whole = |key: i64| above(key).min(u32::MAX as u64) as u32;
+            out.iter_mut().zip(keys.iter()).for_each(|(out, &key)| *out = whole(key as i64));
+        }
+        upper == 0 && (all < len as u64 || out.iter().fold(0, |most, &slot| most.max(slot)) < len)
+    })
 }
 
 /// Neighbouring cells of a strip with one slot: the first, the one after the last, the slot.
-pub(crate) type Run = (usize, usize, usize);
+pub(crate) type Run = (u32, u32, u32);
 
 /// Which slot each cell of a strip belongs to.
 #[derive(Clone, Copy)]
@@ -31,7 +46,7 @@ pub(crate) enum Slots<'a> {
 }
 
 /// One byte per cell, 1 for those to fold. The others may hold anything, NaN too, so no kernel may compute with them.
-type Kept<'a> = Option<&'a [u8]>;
+pub(crate) type Kept<'a> = Option<&'a [u8]>;
 
 /// Folds cell by cell with `one`, or with `many` where neighbours share a slot.
 fn fold<T: Copy, S>(
@@ -45,7 +60,7 @@ fn fold<T: Copy, S>(
     match (slots, kept) {
         (Slots::One(slot), _) => many(&mut state[slot], cells, kept),
         (Slots::Runs(runs), _) => {
-            for &(from, to, slot) in runs {
+            for (from, to, slot) in runs.iter().map(|run| (run.0 as usize, run.1 as usize, run.2 as usize)) {
                 many(&mut state[slot], &cells[from..to], kept.map(|kept| &kept[from..to]));
             }
         }
@@ -103,6 +118,27 @@ float_totals!(f32, f64);
 /// by itself, because the order of the additions changes.
 const LANES: usize = 8;
 
+/// Calls `one` for every cell with the number of its lane.
+fn in_lanes<T: Copy>(cells: &[T], kept: Kept<'_>, mut one: impl FnMut(usize, T, bool)) {
+    // The parts have a size that the compiler knows. With `chunks` it makes no vector instructions.
+    let (parts, rest) = cells.as_chunks::<LANES>();
+    match kept {
+        None => {
+            for part in parts {
+                (0..LANES).for_each(|lane| one(lane, part[lane], true));
+            }
+            rest.iter().enumerate().for_each(|(lane, &v)| one(lane, v, true));
+        }
+        Some(kept) => {
+            let (kept_parts, kept_rest) = kept.as_chunks::<LANES>();
+            for (part, kept) in parts.iter().zip(kept_parts) {
+                (0..LANES).for_each(|lane| one(lane, part[lane], kept[lane] != 0));
+            }
+            rest.iter().zip(kept_rest).enumerate().for_each(|(lane, (&v, &kept))| one(lane, v, kept != 0));
+        }
+    }
+}
+
 /// Adds the kept cells to float64, int64 or uint64. False if a sum does not fit. An intermediate one counts too, so
 /// whether int64 values of both signs near its ends are refused depends on their order.
 #[allow(clippy::unnecessary_cast)]
@@ -139,19 +175,7 @@ fn sum_cells<T: Copy, S: Total>(
     let many = |s: &mut S, cells: &[T], kept: Kept<'_>| {
         let mut lanes = [S::ZERO; LANES];
         let mut over = false;
-        match kept {
-            None => {
-                for part in cells.chunks(LANES) {
-                    lanes.iter_mut().zip(part).for_each(|(s, &v)| add(s, v, true, &mut over));
-                }
-            }
-            Some(kept) => {
-                for (part, kept) in cells.chunks(LANES).zip(kept.chunks(LANES)) {
-                    let cells = lanes.iter_mut().zip(part).zip(kept);
-                    cells.for_each(|((s, &v), &kept)| add(s, v, kept != 0, &mut over));
-                }
-            }
-        }
+        in_lanes(cells, kept, |lane, v, kept| add(&mut lanes[lane], v, kept, &mut over));
         for lane in lanes {
             let (sum, wrapped) = s.plus(lane);
             *s = sum;
@@ -194,26 +218,14 @@ fn extreme_cells<const MAX: bool, T: Copy + PartialOrd>(
     let one = |s: &mut T, v: T, kept: bool| *s = if kept & better::<MAX, _>(v, *s) { v } else { *s };
     let many = |s: &mut T, cells: &[T], kept: Kept<'_>| {
         let mut lanes = [*s; LANES];
-        match kept {
-            None => {
-                for part in cells.chunks(LANES) {
-                    lanes.iter_mut().zip(part).for_each(|(s, &v)| one(s, v, true));
-                }
-            }
-            Some(kept) => {
-                for (part, kept) in cells.chunks(LANES).zip(kept.chunks(LANES)) {
-                    lanes.iter_mut().zip(part).zip(kept).for_each(|((s, &v), &kept)| one(s, v, kept != 0));
-                }
-            }
-        }
+        in_lanes(cells, kept, |lane, v, kept| one(&mut lanes[lane], v, kept));
         lanes.into_iter().for_each(|lane| one(s, lane, true));
     };
     fold(slots, kept, cells, state, one, many);
 }
 
 /// `values` as cells of the type of `like`.
-fn of_type<'a, T: Native>(like: &[T], values: &'a Values<'_>) -> &'a [T] {
-    let _ = like;
+fn of_type<'a, T: Native>(_like: &[T], values: &'a Values<'_>) -> &'a [T] {
     T::slice(values).unwrap_or_else(|| unreachable!("{} is not {}", values.value_type().name(), T::TYPE.name()))
 }
 
@@ -228,7 +240,8 @@ fn count_cells<S: Total>(slots: Slots<'_>, kept: Kept<'_>, cells: usize, state: 
     let one = |s: &mut S, _: (), kept: bool| {
         let (sum, wrapped) = s.plus(S::one_if(kept));
         *s = sum;
-        over |= wrapped;
+        // Nobody counts 2^63 cells one by one, so a count of 64 bits is spared the check.
+        over |= wrapped & (size_of::<S>() < 8);
     };
     let many = |s: &mut S, cells: &[()], kept: Kept<'_>| {
         let n = kept.map_or(cells.len() as u32, |kept| kept.iter().map(|&kept| kept as u32).sum());
@@ -238,6 +251,68 @@ fn count_cells<S: Total>(slots: Slots<'_>, kept: Kept<'_>, cells: usize, state: 
     };
     fold(slots, kept, &[(); STRIP_CELLS][..cells], state, one, many);
     !(over | over_many)
+}
+
+/// [`sum`] in float64 and [`count`] in int64 of the same cells, which is what a mean is made of. Always fits. Where
+/// cells share slots this is one loop, so that a slot is looked up once. Where each cell has its own there is nothing
+/// to look up, and it is the two loops.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn sum_and_count(
+    slots: Slots<'_>,
+    kept: Kept<'_>,
+    values: &Values<'_>,
+    sums: &mut Values<'static>,
+    counts: &mut Values<'static>,
+) {
+    if let Slots::Cells(_) = slots {
+        let _ = (sum(slots, kept, values, sums), count(slots, kept, values.len(), counts));
+        return;
+    }
+    let (Values::Float64(sums), Values::Int64(counts)) = (sums, counts) else { unreachable!("float64 and int64") };
+    let (sums, counts) = (sums.to_mut(), counts.to_mut());
+    each_type!(values, cells => sum_and_count_cells(slots, kept, cells, sums, counts, |v| v as f64));
+}
+
+fn sum_and_count_cells<T: Copy>(
+    slots: Slots<'_>,
+    kept: Kept<'_>,
+    cells: &[T],
+    sums: &mut [f64],
+    counts: &mut [i64],
+    to: impl Fn(T) -> f64 + Copy,
+) {
+    // One length for both, so that a slot is checked once.
+    let counts = &mut counts[..sums.len()];
+    let mut many = |slot: usize, cells: &[T], kept: Kept<'_>| {
+        let (mut sum, mut n) = ([0.0; LANES], [0u32; LANES]);
+        in_lanes(cells, kept, |lane, v, kept| {
+            sum[lane] += if kept { to(v) } else { 0.0 };
+            n[lane] += kept as u32;
+        });
+        sums[slot] += sum.iter().sum::<f64>();
+        counts[slot] += n.iter().sum::<u32>() as i64;
+    };
+    match (slots, kept) {
+        (Slots::One(slot), _) => many(slot, cells, kept),
+        (Slots::Runs(runs), _) => {
+            for (from, to, slot) in runs.iter().map(|run| (run.0 as usize, run.1 as usize, run.2 as usize)) {
+                many(slot, &cells[from..to], kept.map(|kept| &kept[from..to]));
+            }
+        }
+        (Slots::Index(index), None) => {
+            for (&slot, &v) in index.iter().zip(cells) {
+                sums[slot as usize] += to(v);
+                counts[slot as usize] += 1;
+            }
+        }
+        (Slots::Index(index), Some(kept)) => {
+            for ((&slot, &v), &kept) in index.iter().zip(cells).zip(kept) {
+                sums[slot as usize] += if kept != 0 { to(v) } else { 0.0 };
+                counts[slot as usize] += kept as i64;
+            }
+        }
+        (Slots::Cells(_), _) => unreachable!("sum_and_count has two loops for it"),
+    }
 }
 
 /// Sets the slots that any kept cell of a strip belongs to.
