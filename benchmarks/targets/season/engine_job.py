@@ -29,7 +29,7 @@ def main() -> None:
         "monthly": str(job.out / "monthly.zarr"),
         "weekly": str(job.out / "field_week.parquet"),
     }
-    fields = _native.raster(field_raster(job.height, job.width), 0)
+    fields = _native.raster(field_raster(job.height, job.width), missing=0)
     memory = int(os.environ.get("SEASON_MEMORY_LIMIT", 2_000_000_000))
     _, report = _native.hand_built("season", json.dumps(arguments), [scenes, fields], None, memory)
     if "SEASON_REPORT" in os.environ:
