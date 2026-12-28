@@ -5,9 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use common::{Files, document, plan, season, tiff_header, tile_ranges};
+use common::{Files, document, plan, season, tiff_header, tile_ranges, weather};
 use nautilus_core::physical::PhysicalPlan;
-use nautilus_core::plan::Constant;
+use nautilus_core::plan::{Constant, Literal};
 use nautilus_store::requests;
 use serde_json::json;
 
@@ -66,6 +66,25 @@ fn both_outputs_of_the_season_share_one_scan() {
     assert_eq!((both.outputs.len(), one.outputs.len()), (2, 1));
     assert_eq!(both.splits, one.splits, "the second output reads nothing more");
     assert_eq!(both.outputs[0].columns, both.outputs[1].columns, "and computes nothing more");
+}
+
+/// The user may write the same input twice, also with a `missing` that does not equal itself.
+#[test]
+fn an_input_that_is_written_twice_is_read_once() {
+    let mut files = Files::default();
+    weather(&mut files, [3, 4, 8], 1);
+    // Python writes NaN as a text, because JSON has no such number.
+    let missing = serde_json::to_value(Literal::Float(f64::NAN)).unwrap();
+    let mut document = document("zarr");
+    document["nodes"][0]["read_zarr"]["missing"] = missing;
+    let (nodes, outputs) = (document["nodes"].as_array().unwrap().clone(), document["outputs"][0].clone());
+    let one = plan(&document, &[], &files, 4).unwrap();
+    let mut second = nodes[1].clone();
+    second["group_by"]["input"] = json!(2);
+    document["nodes"] = json!([nodes[0], nodes[1], nodes[0], second]);
+    document["outputs"] = json!([outputs, {"input": 3, "sink": "collect"}]);
+    let both = plan(&document, &[], &files, 4).unwrap();
+    assert_eq!((both.outputs.len(), &both.splits), (2, &one.splits));
 }
 
 #[test]
