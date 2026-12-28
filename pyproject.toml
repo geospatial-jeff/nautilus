@@ -10,7 +10,15 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 authors = [{ name = "Jeff Albrecht", email = "geospatialjeff@gmail.com" }]
-dependencies = ["pyarrow>=22"]
+dependencies = ["pyarrow>=22", "typer>=0.12", "rich>=13"]
+
+[project.scripts]
+nautilus = "nautilus.cli:main"
+
+[project.optional-dependencies]
+# What the machine and the process use, in the telemetry: CPU, memory, open files and network. Without it those
+# gauges are left out.
+system = ["psutil>=5.9"]
 
 [dependency-groups]
 dev = [
@@ -20,6 +28,7 @@ dev = [
     "black>=24",
     "mypy>=1.10",
     "numpy>=2",
+    "psutil>=5.9",
     "rasterio>=1.5",
     "zarr>=3.2",
 ]
@@ -49,6 +58,10 @@ target-version = "py314"
 select = ["E", "F", "I", "UP", "B"]
 # E501: black owns the line length, and leaves long docstrings alone.
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Typer's API intentionally puts typer.Option/Argument(...) calls in argument defaults (B008).
+"src/nautilus/cli.py" = ["B008"]
 
 [tool.black]
 line-length = 100

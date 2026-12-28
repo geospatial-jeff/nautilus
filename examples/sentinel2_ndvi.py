@@ -61,8 +61,9 @@ def main() -> None:
         args.scenes, window=nt.Window(*args.window) if args.window else WHOLE_TILE
     )
     if args.write:
-        report = nt.run([means.write_parquet(args.write)], threads=args.threads)
-        print(f"wrote {args.write}: {report['bytes_read']} bytes read in {report['seconds']:.2f} s")
+        report = nt.run([means.write_parquet(args.write)], threads=args.threads).telemetry
+        seconds = report.meta.wall_micros / 1e6
+        print(f"wrote {args.write}: {report.total('io.bytes_read')} bytes read in {seconds:.2f} s")
     else:
         for row in means.collect(threads=args.threads).sort_by("item_id").to_pylist():
             print(

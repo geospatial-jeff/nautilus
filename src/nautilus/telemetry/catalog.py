@@ -1,0 +1,726 @@
+"""The declarative catalog of nautilus metrics and events.
+
+Every metric and event nautilus emits is declared here exactly once. The engine records them by these names in
+``native/``, and a test runs jobs and fails if one of them is not declared here or has another kind or other labels
+than declared, so the report schema can never drift from the data. For each number it states what it measures (a
+fact) and which other metrics relate to it — never what a value indicates, never a cause, never a remedy. A unit test
+checks every metric/event name, meaning, and derivation string against :data:`BANNED_ANALYSIS_WORDS`, so analysis
+language cannot creep into the catalog: nautilus records the data; the analysis is done separately.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
+
+
+class MetricKind(StrEnum):
+    COUNTER = "counter"
+    GAUGE = "gauge"
+    HISTOGRAM = "histogram"
+
+
+class Reduction(StrEnum):
+    """How a series *should* roll up across instances/subtasks. Advisory metadata exported in the JSON
+    catalog and the reference table for report consumers — ``build_report`` does NOT read it: the report
+    keeps every instance apart.
+    """
+
+    SUM = "sum"
+    MAX = "max"
+    MIN = "min"
+    LAST = "last"
+
+
+class Stability(StrEnum):
+    STABLE = "stable"
+    EXPERIMENTAL = "experimental"
+
+
+class Tier(IntEnum):
+    """Verbosity tiers. A metric/event activates once the configured tier reaches its ``min_tier``."""
+
+    OFF = 0
+    COUNTERS = (
+        1  # default: counters, gauges, histograms + the events that occur once per run or output
+    )
+    COUNTERS_PLUS_EVENTS = 2  # + an event per closed group, repeated request and wait for memory
+    FULL = 3  # + byte accounting of payloads, and an event per split
+
+
+# Fixed histogram boundaries (upper-inclusive edges). ``native/`` has the same ones. Power-of-two range covers µs..~1s
+# and 1..16M rows.
+DURATION_US_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+    1048576,
+)
+ROWS_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    4096,
+    16384,
+    65536,
+    262144,
+    1048576,
+    4194304,
+    16777216,
+)
+
+#: Words that would turn a fact into a verdict. The catalog must contain none of these (CI-enforced).
+BANNED_ANALYSIS_WORDS: frozenset[str] = frozenset(
+    {
+        "bottleneck",
+        "slow",
+        "slower",
+        "slowest",
+        "bug",
+        "leak",
+        "leaks",
+        "oom",
+        "hang",
+        "hangs",
+        "cause",
+        "causes",
+        "caused",
+        "fix",
+        "fixes",
+        "should",
+        "problem",
+        "issue",
+        "optimize",
+        "optimization",
+        "regression",
+        "culprit",
+        "blame",
+        "wrong",
+        "bad",
+        "unhealthy",
+        "indicates",
+        "implies",
+        "suspect",
+        "anomaly",
+        "degraded",
+        "starved",
+        "overloaded",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MetricSpec:
+    name: str
+    kind: MetricKind
+    unit: str
+    labels: tuple[str, ...]
+    reduction: Reduction
+    meaning: str
+    relates_to: tuple[str, ...] = ()
+    derivation: str | None = None
+    stability: Stability = Stability.STABLE
+    #: Whether the same plan over the same input gives the same total over all instances in every run.
+    deterministic: bool = False
+    min_tier: Tier = Tier.COUNTERS
+    boundaries: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EventSpec:
+    name: str
+    fields: tuple[str, ...]
+    meaning: str
+    stability: Stability = Stability.STABLE
+    min_tier: Tier = Tier.COUNTERS
+
+
+_OUTPUT = ("output",)
+_EDGE = ("edge_src", "edge_dst")
+
+METRIC_SPECS: dict[str, MetricSpec] = {
+    s.name: s
+    for s in [
+        # --- operator throughput -------------------------------------------------------------
+        MetricSpec(
+            "operator.batches_in",
+            MetricKind.COUNTER,
+            "batches",
+            (),
+            Reduction.SUM,
+            "Number of data payloads received. For the scan a payload is a split.",
+        ),
+        MetricSpec(
+            "operator.rows_in",
+            MetricKind.COUNTER,
+            "rows",
+            (),
+            Reduction.SUM,
+            "Rows of the payloads received. For the scan a row is a cell of the input. For the state stage it is a "
+            "cell that a filter kept, or an entry of the partial results that the scan folded itself. After that it "
+            "is a row of a result table or a cell of a result array.",
+            relates_to=("operator.rows_out", "output.rows_kept"),
+        ),
+        MetricSpec(
+            "operator.batches_out",
+            MetricKind.COUNTER,
+            "batches",
+            (),
+            Reduction.SUM,
+            "Number of data payloads sent to the next stage.",
+        ),
+        MetricSpec(
+            "operator.rows_out",
+            MetricKind.COUNTER,
+            "rows",
+            (),
+            Reduction.SUM,
+            "Rows of the payloads sent to the next stage. The sink sends none; output.rows_written counts its rows.",
+            relates_to=("operator.rows_in", "output.rows_written"),
+        ),
+        MetricSpec(
+            "operator.bytes_in",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "Bytes in memory of the payloads received.",
+            relates_to=("operator.rows_in",),
+            stability=Stability.EXPERIMENTAL,
+            min_tier=Tier.FULL,
+        ),
+        MetricSpec(
+            "operator.bytes_out",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "Bytes in memory of the payloads sent to the next stage.",
+            relates_to=("operator.rows_out",),
+            stability=Stability.EXPERIMENTAL,
+            min_tier=Tier.FULL,
+        ),
+        # --- operator timing -----------------------------------------------------------------
+        MetricSpec(
+            "operator.process_micros",
+            MetricKind.HISTOGRAM,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Wall time of handling one data payload. Reading a local file is not in it.",
+            relates_to=("operator.batch_rows", "io.wait_micros"),
+            boundaries=DURATION_US_BUCKETS,
+        ),
+        MetricSpec(
+            "operator.on_advance_micros",
+            MetricKind.HISTOGRAM,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Wall time of one advance: closing the groups whose last split is done, and for a sink making its "
+            "output visible at the end.",
+            relates_to=("operator.on_advance_calls",),
+            boundaries=DURATION_US_BUCKETS,
+        ),
+        MetricSpec(
+            "operator.batch_rows",
+            MetricKind.HISTOGRAM,
+            "rows",
+            (),
+            Reduction.SUM,
+            "Rows of each payload received.",
+            relates_to=("operator.process_micros",),
+            boundaries=ROWS_BUCKETS,
+        ),
+        MetricSpec(
+            "operator.on_advance_calls",
+            MetricKind.COUNTER,
+            "calls",
+            (),
+            Reduction.SUM,
+            "Number of advances the instance was told. Every instance of a stage is told each advance.",
+            relates_to=("run.advances",),
+        ),
+        # --- runtime occupancy ---------------------------------------------------------------
+        MetricSpec(
+            "runtime.step_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Summed wall time a thread spent in the instance: its payloads and its advances. An instance has at most "
+            "one thread at a time, so this is at most the wall time of the run. Reading a local file is not in it.",
+            relates_to=("runtime.cpu_micros", "io.wait_micros"),
+            derivation="threads * wall - sum of step_micros - sum of io.wait_micros = time threads had nothing to do",
+        ),
+        MetricSpec(
+            "runtime.cpu_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "CPU time of the same calls that runtime.step_micros times by the wall clock.",
+            relates_to=("runtime.step_micros",),
+            derivation="step_micros - cpu_micros = time the thread was in a call and had no core, or waited for the "
+            "operating system",
+        ),
+        # --- waiting before a stage ----------------------------------------------------------
+        MetricSpec(
+            "edge.queue_depth",
+            MetricKind.GAUGE,
+            "count",
+            _EDGE,
+            Reduction.MAX,
+            "Payloads and advances waiting before the stage edge_dst. The queues have no limit of their own: the "
+            "reader is what waits. In front of the scan edge_src is reader, and the payloads are splits read or, for "
+            "local files, ready to be read.",
+            relates_to=("memory.wait_micros", "runtime.step_micros"),
+        ),
+        # --- the input and its groups --------------------------------------------------------
+        MetricSpec(
+            "run.splits_total",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.LAST,
+            "Splits of the plan: the pieces in which the input is read, known before the first is read.",
+            relates_to=("run.splits_done",),
+            derivation="splits_done / splits_total = progress",
+            deterministic=True,
+        ),
+        MetricSpec(
+            "run.splits_admitted",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Splits the reader has paid memory for and started to read.",
+            relates_to=("run.splits_done", "memory.wait_micros"),
+            derivation="splits_admitted - splits_done = splits under way",
+            deterministic=True,
+        ),
+        MetricSpec(
+            "run.splits_done",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Splits that every stage has finished with.",
+            relates_to=("run.splits_total", "run.splits_admitted"),
+            deterministic=True,
+        ),
+        MetricSpec(
+            "run.advances",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "How often a stage was told that groups are complete. One advance can close several groups.",
+            relates_to=("operator.on_advance_calls", "output.groups_closed"),
+        ),
+        MetricSpec(
+            "output.groups_total",
+            MetricKind.GAUGE,
+            "count",
+            _OUTPUT,
+            Reduction.LAST,
+            "Groups of an output that close at a split known beforehand. State kept per block counts a group once "
+            "per block.",
+            relates_to=("output.groups_closed",),
+            deterministic=True,
+        ),
+        MetricSpec(
+            "output.groups_closed",
+            MetricKind.COUNTER,
+            "count",
+            _OUTPUT,
+            Reduction.SUM,
+            "Groups of an output whose state has been turned into a result, counted as output.groups_total counts "
+            "them.",
+            relates_to=("output.groups_total", "state.groups_open"),
+            deterministic=True,
+        ),
+        # --- what each output keeps and writes -----------------------------------------------
+        MetricSpec(
+            "output.rows_kept",
+            MetricKind.COUNTER,
+            "rows",
+            _OUTPUT,
+            Reduction.SUM,
+            "Cells of the input that the filter of an output kept. All of them if it has none.",
+            relates_to=("operator.rows_in",),
+            derivation="rows_kept / rows_in of the scan = selectivity",
+            deterministic=True,
+        ),
+        MetricSpec(
+            "output.rows_written",
+            MetricKind.COUNTER,
+            "rows",
+            _OUTPUT,
+            Reduction.SUM,
+            "Rows of the table, or cells of the arrays, that the sink of an output took in.",
+            relates_to=("output.bytes_written",),
+            deterministic=True,
+        ),
+        MetricSpec(
+            "output.bytes_written",
+            MetricKind.COUNTER,
+            "bytes",
+            _OUTPUT,
+            Reduction.SUM,
+            "Bytes an output has in its file or files. 0 for a table that is returned to Python.",
+            relates_to=("output.rows_written",),
+        ),
+        # --- state ---------------------------------------------------------------------------
+        MetricSpec(
+            "state.bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "State the instance holds for groups that are open. Only the scan and the state stage hold any.",
+            relates_to=("state.stage_bytes", "memory.paid_bytes"),
+        ),
+        MetricSpec(
+            "state.stage_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            ("operator_id",),
+            Reduction.MAX,
+            "State that all instances of a stage hold together. Its max is the most at one time, which the maxima of "
+            "state.bytes do not add up to.",
+            relates_to=("state.bytes", "state.groups_open"),
+        ),
+        MetricSpec(
+            "state.groups_open",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.MAX,
+            "Groups with a split admitted whose state has not been turned into a result yet, over all outputs.",
+            relates_to=("state.stage_bytes", "output.groups_total"),
+        ),
+        # --- memory --------------------------------------------------------------------------
+        MetricSpec(
+            "memory.paid_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.MAX,
+            "What is reserved under the memory limit: fixed buffers, what the process held before the run, the splits "
+            "under way and open state. The reader admits a split only if it fits.",
+            relates_to=("memory.wait_micros", "memory.resident_bytes"),
+        ),
+        MetricSpec(
+            "memory.live_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.MAX,
+            "What the engine has allocated, in blocks of 64 KiB and more. The least is not measured: min is the level "
+            "at the snapshot.",
+            relates_to=("memory.paid_bytes",),
+        ),
+        MetricSpec(
+            "memory.resident_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.MAX,
+            "Memory of the whole process as the operating system counts it, the Python interpreter included. Its max "
+            "is the most the process ever had, which can be from before the run. The least is not measured: min is the "
+            "level at the snapshot.",
+            relates_to=("memory.paid_bytes", "process.rss_bytes"),
+        ),
+        MetricSpec(
+            "memory.unreturned_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.LAST,
+            "Bytes reserved during the run and not given back at its end. 0 in every completed run; the engine checks "
+            "itself with it.",
+            relates_to=("memory.paid_bytes",),
+        ),
+        MetricSpec(
+            "memory.wait_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Time the reader held back the next split because it did not fit into the memory limit. The reader is the "
+            "only part of the engine that waits for memory; the threads go on with what was admitted.",
+            relates_to=("memory.waits", "memory.paid_bytes", "edge.queue_depth"),
+        ),
+        MetricSpec(
+            "memory.waits",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "How often the reader held back a split for memory.",
+            relates_to=("memory.wait_micros",),
+        ),
+        # --- input and output ----------------------------------------------------------------
+        MetricSpec(
+            "io.wait_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Wall time the scan spent reading local files. What comes from a server is read by other threads, and "
+            "io.request_micros times it.",
+            relates_to=("runtime.step_micros", "io.bytes_read"),
+        ),
+        MetricSpec(
+            "io.requests",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Requests sent to servers, those for headers and the repeated ones included.",
+            relates_to=("io.requests_repeated", "io.request_micros"),
+        ),
+        MetricSpec(
+            "io.requests_repeated",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Requests sent again after an attempt that failed.",
+            relates_to=("io.requests", "io.requests_failed"),
+        ),
+        MetricSpec(
+            "io.requests_failed",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Requests that ended without their bytes, whether they were repeated or not.",
+            relates_to=("io.requests", "io.requests_repeated"),
+        ),
+        MetricSpec(
+            "io.bytes_read",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "Bytes read from servers and local files, headers included.",
+            relates_to=("io.requests",),
+        ),
+        MetricSpec(
+            "io.request_micros",
+            MetricKind.HISTOGRAM,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Wall time of one request, from sending it until its last byte or its failure. Many are open at once, so "
+            "the sum can exceed the wall time of the run.",
+            relates_to=("io.requests", "io.in_flight"),
+            boundaries=DURATION_US_BUCKETS,
+        ),
+        MetricSpec(
+            "io.in_flight",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.MAX,
+            "Requests open at once.",
+            relates_to=("io.capacity", "io.requests"),
+        ),
+        MetricSpec(
+            "io.capacity",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.LAST,
+            "The most requests the engine keeps open at once.",
+            relates_to=("io.in_flight",),
+        ),
+        # --- errors --------------------------------------------------------------------------
+        MetricSpec(
+            "operator.errors",
+            MetricKind.COUNTER,
+            "count",
+            ("exc_type",),
+            Reduction.SUM,
+            "Number of errors, by the Python exception that the run raises. A run ends at its first one.",
+        ),
+        # --- hardware / process resources (sampled periodically by the SystemSampler) --------
+        # Process-scoped: CPU/memory are shared across operators in one process, so these are not
+        # attributed per-operator. They need psutil and are omitted without it.
+        MetricSpec(
+            "process.cpu_percent",
+            MetricKind.GAUGE,
+            "percent",
+            (),
+            Reduction.LAST,
+            "psutil.Process.cpu_percent() over the interval since the previous sample, where 100 "
+            "equals one fully used CPU core.",
+            relates_to=("runtime.cpu_micros",),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "process.rss_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.LAST,
+            "psutil.Process.memory_info().rss: resident set size of this process at the sample.",
+            relates_to=("memory.resident_bytes",),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "process.num_fds",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.LAST,
+            "psutil.Process.num_fds(): open file descriptors at the sample (POSIX; omitted elsewhere).",
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "process.num_threads",
+            MetricKind.GAUGE,
+            "count",
+            (),
+            Reduction.LAST,
+            "psutil.Process.num_threads(): OS threads in this process at the sample.",
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "host.cpu_percent",
+            MetricKind.GAUGE,
+            "percent",
+            (),
+            Reduction.LAST,
+            "Host-wide CPU utilization since the previous sample, from psutil.cpu_times(), of all processes. Omitted "
+            "while the operating system has not updated its figures.",
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "host.mem_percent",
+            MetricKind.GAUGE,
+            "percent",
+            (),
+            Reduction.LAST,
+            "psutil.virtual_memory().percent: fraction of host physical memory in use at the sample.",
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "host.net_bytes_sent",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.LAST,
+            "Bytes sent across all host network interfaces since the previous sample "
+            "(psutil.net_io_counters delta), by all processes.",
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "host.net_bytes_recv",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.LAST,
+            "Bytes received across all host network interfaces since the previous sample "
+            "(psutil.net_io_counters delta), by all processes; the OS-level counterpart to io.bytes_read.",
+            relates_to=("io.bytes_read",),
+            stability=Stability.EXPERIMENTAL,
+        ),
+    ]
+}
+
+EVENT_SPECS: dict[str, EventSpec] = {
+    s.name: s
+    for s in [
+        EventSpec(
+            "run.planned",
+            ("splits", "groups", "bytes", "plan_micros"),
+            "The headers are read and the plan is made: how many splits and groups it has, and at most how many "
+            "bytes it reads.",
+        ),
+        EventSpec(
+            "output.committed",
+            ("output", "name", "rows", "bytes"),
+            "An output became visible. output is its place among the outputs of the run.",
+        ),
+        EventSpec(
+            "run.cancelled",
+            (),
+            "The run ended because of Ctrl-C or another signal whose handler raised.",
+        ),
+        EventSpec(
+            "operator.error",
+            (
+                "operator_id",
+                "op_class",
+                "subtask_index",
+                "phase",
+                "exc_type",
+                "message",
+                "batch_rows",
+                "split",
+            ),
+            "The error that ended the run. phase is plan, open, process, on_advance, read or runtime. batch_rows is "
+            "the size of the payload at hand and split its rank, if there was one.",
+        ),
+        EventSpec(
+            "group.closed",
+            ("output", "group", "key", "block", "rows", "split"),
+            "The state of a group was turned into a result, because every split up to the one given is done. key has "
+            "the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 "
+            "for a group that got no row.",
+            min_tier=Tier.COUNTERS_PLUS_EVENTS,
+        ),
+        EventSpec(
+            "request.repeated",
+            ("object", "attempt", "reason"),
+            "A request to a server failed and was sent again.",
+            min_tier=Tier.COUNTERS_PLUS_EVENTS,
+        ),
+        EventSpec(
+            "memory.waited",
+            ("split", "micros"),
+            "The reader held back a split until it fitted into the memory limit.",
+            min_tier=Tier.COUNTERS_PLUS_EVENTS,
+        ),
+        EventSpec(
+            "split.finished",
+            ("split",),
+            "Every stage has finished with a split.",
+            min_tier=Tier.FULL,
+        ),
+    ]
+}
+
+
+def metric_spec(name: str) -> MetricSpec:
+    try:
+        return METRIC_SPECS[name]
+    except KeyError:
+        raise KeyError(f"undeclared metric {name!r}; add a MetricSpec to METRIC_SPECS") from None

@@ -1,7 +1,7 @@
 <!-- Generated from nautilus.telemetry.catalog — do not edit by hand; regenerate with `python -m nautilus.telemetry.report.reference`. -->
 # Nautilus telemetry reference
 
-Every metric Nautilus records, generated from the metric catalog (report schema v3, catalog v1).
+Every metric Nautilus records, generated from the metric catalog (report schema v4, catalog v2).
 
 Each entry gives what the metric measures, its unit and tier, and the metrics it relates to.
 
@@ -9,60 +9,64 @@ Each entry gives what the metric measures, its unit and tier, and the metrics it
 
 | name | kind | unit | tier | reduction | labels | meaning | relates_to | derivation |
 |---|---|---|---|---|---|---|---|---|
-| `async.capacity` | gauge | count | COUNTERS | last | operator_id, subtask_index | The configured max_in_flight bound on concurrent async I/O tasks for an async stage — the ceiling async.in_flight rises to before the actor stops reading (the stage's backpressure). | async.in_flight |  |
-| `async.in_flight` | gauge | count | COUNTERS | max | operator_id, subtask_index | High-water number of async I/O tasks in flight at once on one instance. At most async.capacity. | async.capacity, async.requests |  |
-| `async.request_micros` | counter | microseconds | COUNTERS | sum | operator_id, subtask_index | Summed wall time an async stage's I/O tasks spent awaiting external I/O (each write's or fetch's perf_counter span). Several tasks run at once, so this sum can exceed the run's wall time; the gap to wall is the overlap. Distinct from runtime.step_micros, which for an async stage counts only the actor's own coordination (a transform's integrate/on_eos self-time), never the awaited I/O. | async.requests, async.in_flight, runtime.step_micros |  |
-| `async.requests` | counter | count | COUNTERS | sum | operator_id, subtask_index | Number of async I/O tasks an async stage completed — one per batch an async sink writes or an async transform fetches. Recorded by the actor when it reaps the task, not by the awaiting code. | async.request_micros, async.in_flight |  |
-| `async.timeouts` | counter | count | COUNTERS | sum | operator_id, subtask_index | Number of async I/O tasks cancelled for exceeding the stage's per-request timeout_micros. Zero unless a timeout is configured. | async.requests |  |
-| `edge.batches_sent` | counter | batches | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Data batches pushed by the producer. |  |  |
-| `edge.credit_wait_micros` | counter | microseconds | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Time the producer awaited flow-control credit on a channel. |  |  |
-| `edge.frames_sent` | counter | count | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index, frame_type | Frames pushed by the producer. | operator.rows_out |  |
-| `edge.input_wait_micros` | counter | microseconds | COUNTERS | sum | operator_id | Time the actor was suspended in mailbox.get awaiting any input. | edge.send_wait_micros |  |
-| `edge.queue_capacity` | gauge | count | COUNTERS | last | operator_id, edge_src, edge_dst, channel_index | Configured channel capacity. | edge.queue_depth |  |
-| `edge.queue_depth` | gauge | count | COUNTERS | max | operator_id, edge_src, edge_dst, channel_index | Channel.depth() sampled by the producer after each send (high-water). | edge.queue_capacity | queue_depth / queue_capacity = saturation |
-| `edge.queue_depth_hist` | histogram | count | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Distribution of Channel.depth() sampled by the producer after each send. Where edge.queue_depth gives the high-water level, this gives how often each level occurred — the share of sends near capacity. In-process channels only (a socket channel reports no depth). | edge.queue_depth, edge.queue_capacity |  |
-| `edge.rows_sent` | counter | rows | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Rows pushed by the producer. | operator.rows_out |  |
-| `edge.send_wait_micros` | counter | microseconds | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Time the sending actor was suspended inside channel.send awaiting capacity. | edge.input_wait_micros, edge.queue_depth, edge.queue_capacity | send_wait_micros > 0 = the send awaited |
-| `eos.expected` | gauge | count | COUNTERS | last | operator_id | Number of input channels (mailbox.num_inputs). | eos.received |  |
-| `eos.received` | counter | count | COUNTERS | sum | operator_id, input_index | Number of EOS frames received, written as each one arrives. | eos.expected |  |
-| `host.cpu_percent` | gauge | percent | COUNTERS | last |  | psutil.cpu_percent(): host-wide CPU utilization since the previous sample. Per OS host; not summed across processes sharing a host. |  |  |
-| `host.mem_percent` | gauge | percent | COUNTERS | last |  | psutil.virtual_memory().percent: fraction of host physical memory in use at the sample. Per OS host; not summed across processes sharing a host. |  |  |
-| `host.net_bytes_recv` | gauge | bytes | COUNTERS | last |  | Bytes received across all host network interfaces since the previous sample (psutil.net_io_counters delta). Host-wide, not summed across co-located workers. |  |  |
-| `host.net_bytes_sent` | gauge | bytes | COUNTERS | last |  | Bytes sent across all host network interfaces since the previous sample (psutil.net_io_counters delta). Host-wide, not summed across co-located workers; the OS-level counterpart to the per-edge transport.bytes_sent, which counts application payload. | transport.bytes_sent |  |
-| `io.wait_micros` | counter | microseconds | COUNTERS | sum | operator_id | Wall time a source spent awaiting external I/O, recorded by the source itself via ctx.io_wait(). A source is the one operator that may await inside its own code, so its runtime.step_micros counts both its on-CPU frame construction and the awaits it performs between frames; subtracting this from step_micros leaves the on-CPU time, so a source whose io.wait_micros is most of its step_micros is I/O-bound, not compute-bound. Zero unless a source brackets its awaits. | runtime.step_micros |  |
-| `operator.batch_rows` | histogram | rows | COUNTERS | sum | operator_id, subtask_index | num_rows of each inbound batch. | operator.process_micros |  |
-| `operator.batches_in` | counter | batches | COUNTERS | sum | operator_id, subtask_index | Number of data batches received. |  |  |
-| `operator.batches_out` | counter | batches | COUNTERS | sum | operator_id, subtask_index | Number of non-empty data batches emitted. |  |  |
-| `operator.bytes_in` | counter | bytes | FULL | sum | operator_id, subtask_index | Approximate Arrow buffer size of received batches (get_total_buffer_size proxy). | operator.rows_in |  |
-| `operator.bytes_out` | counter | bytes | FULL | sum | operator_id, subtask_index | Approximate Arrow buffer size of emitted batches (get_total_buffer_size proxy). | operator.rows_out |  |
-| `operator.errors` | counter | count | COUNTERS | sum | operator_id, exc_type | Number of exceptions raised in an operator lifecycle method. |  |  |
-| `operator.on_eos_calls` | counter | calls | COUNTERS | sum | operator_id, subtask_index | Number of op.on_eos invocations. |  |  |
-| `operator.on_eos_micros` | histogram | microseconds | COUNTERS | sum | operator_id, subtask_index | Wall time of the op.on_eos(out) end-of-stream flush. |  |  |
-| `operator.process_calls` | counter | calls | COUNTERS | sum | operator_id, subtask_index | Number of op.process invocations. |  |  |
-| `operator.process_micros` | histogram | microseconds | COUNTERS | sum | operator_id, subtask_index | Wall time of one op.process(batch) call, measured with perf_counter_ns. | operator.batch_rows |  |
-| `operator.rows_in` | counter | rows | COUNTERS | sum | operator_id, subtask_index | Sum of num_rows across received batches. | operator.rows_out |  |
-| `operator.rows_out` | counter | rows | COUNTERS | sum | operator_id, subtask_index | Sum of num_rows across emitted batches. | operator.rows_in | rows_out / rows_in = selectivity |
-| `partition.route_micros` | histogram | microseconds | COUNTERS | sum | operator_id, edge_dst | Wall time of one partitioner.route(batch) call on the sending actor, measured with perf_counter_ns. Spans key extraction, per-key assignment, and the take into sub-batches; sits between the operator's process and the downstream send. | edge.rows_sent, edge.send_wait_micros |  |
-| `placement.instances_per_worker` | gauge | count | COUNTERS | last | node | Number of operator instances placed on a worker. |  |  |
-| `process.cpu_percent` | gauge | percent | COUNTERS | last |  | psutil.Process.cpu_percent() over the interval since the previous sample, where 100 equals one fully used CPU core. | runtime.loop_lag_micros |  |
+| `edge.queue_depth` | gauge | count | COUNTERS | max | edge_src, edge_dst | Payloads and advances waiting before the stage edge_dst. The queues have no limit of their own: the reader is what waits. In front of the scan edge_src is reader, and the payloads are splits read or, for local files, ready to be read. | memory.wait_micros, runtime.step_micros |  |
+| `host.cpu_percent` | gauge | percent | COUNTERS | last |  | Host-wide CPU utilization since the previous sample, from psutil.cpu_times(), of all processes. Omitted while the operating system has not updated its figures. |  |  |
+| `host.mem_percent` | gauge | percent | COUNTERS | last |  | psutil.virtual_memory().percent: fraction of host physical memory in use at the sample. |  |  |
+| `host.net_bytes_recv` | gauge | bytes | COUNTERS | last |  | Bytes received across all host network interfaces since the previous sample (psutil.net_io_counters delta), by all processes; the OS-level counterpart to io.bytes_read. | io.bytes_read |  |
+| `host.net_bytes_sent` | gauge | bytes | COUNTERS | last |  | Bytes sent across all host network interfaces since the previous sample (psutil.net_io_counters delta), by all processes. |  |  |
+| `io.bytes_read` | counter | bytes | COUNTERS | sum |  | Bytes read from servers and local files, headers included. | io.requests |  |
+| `io.capacity` | gauge | count | COUNTERS | last |  | The most requests the engine keeps open at once. | io.in_flight |  |
+| `io.in_flight` | gauge | count | COUNTERS | max |  | Requests open at once. | io.capacity, io.requests |  |
+| `io.request_micros` | histogram | microseconds | COUNTERS | sum |  | Wall time of one request, from sending it until its last byte or its failure. Many are open at once, so the sum can exceed the wall time of the run. | io.requests, io.in_flight |  |
+| `io.requests` | counter | count | COUNTERS | sum |  | Requests sent to servers, those for headers and the repeated ones included. | io.requests_repeated, io.request_micros |  |
+| `io.requests_failed` | counter | count | COUNTERS | sum |  | Requests that ended without their bytes, whether they were repeated or not. | io.requests, io.requests_repeated |  |
+| `io.requests_repeated` | counter | count | COUNTERS | sum |  | Requests sent again after an attempt that failed. | io.requests, io.requests_failed |  |
+| `io.wait_micros` | counter | microseconds | COUNTERS | sum |  | Wall time the scan spent reading local files. What comes from a server is read by other threads, and io.request_micros times it. | runtime.step_micros, io.bytes_read |  |
+| `memory.live_bytes` | gauge | bytes | COUNTERS | max |  | What the engine has allocated, in blocks of 64 KiB and more. The least is not measured: min is the level at the snapshot. | memory.paid_bytes |  |
+| `memory.paid_bytes` | gauge | bytes | COUNTERS | max |  | What is reserved under the memory limit: fixed buffers, what the process held before the run, the splits under way and open state. The reader admits a split only if it fits. | memory.wait_micros, memory.resident_bytes |  |
+| `memory.resident_bytes` | gauge | bytes | COUNTERS | max |  | Memory of the whole process as the operating system counts it, the Python interpreter included. Its max is the most the process ever had, which can be from before the run. The least is not measured: min is the level at the snapshot. | memory.paid_bytes, process.rss_bytes |  |
+| `memory.unreturned_bytes` | gauge | bytes | COUNTERS | last |  | Bytes reserved during the run and not given back at its end. 0 in every completed run; the engine checks itself with it. | memory.paid_bytes |  |
+| `memory.wait_micros` | counter | microseconds | COUNTERS | sum |  | Time the reader held back the next split because it did not fit into the memory limit. The reader is the only part of the engine that waits for memory; the threads go on with what was admitted. | memory.waits, memory.paid_bytes, edge.queue_depth |  |
+| `memory.waits` | counter | count | COUNTERS | sum |  | How often the reader held back a split for memory. | memory.wait_micros |  |
+| `operator.batch_rows` | histogram | rows | COUNTERS | sum |  | Rows of each payload received. | operator.process_micros |  |
+| `operator.batches_in` | counter | batches | COUNTERS | sum |  | Number of data payloads received. For the scan a payload is a split. |  |  |
+| `operator.batches_out` | counter | batches | COUNTERS | sum |  | Number of data payloads sent to the next stage. |  |  |
+| `operator.bytes_in` | counter | bytes | FULL | sum |  | Bytes in memory of the payloads received. | operator.rows_in |  |
+| `operator.bytes_out` | counter | bytes | FULL | sum |  | Bytes in memory of the payloads sent to the next stage. | operator.rows_out |  |
+| `operator.errors` | counter | count | COUNTERS | sum | exc_type | Number of errors, by the Python exception that the run raises. A run ends at its first one. |  |  |
+| `operator.on_advance_calls` | counter | calls | COUNTERS | sum |  | Number of advances the instance was told. Every instance of a stage is told each advance. | run.advances |  |
+| `operator.on_advance_micros` | histogram | microseconds | COUNTERS | sum |  | Wall time of one advance: closing the groups whose last split is done, and for a sink making its output visible at the end. | operator.on_advance_calls |  |
+| `operator.process_micros` | histogram | microseconds | COUNTERS | sum |  | Wall time of handling one data payload. Reading a local file is not in it. | operator.batch_rows, io.wait_micros |  |
+| `operator.rows_in` | counter | rows | COUNTERS | sum |  | Rows of the payloads received. For the scan a row is a cell of the input. For the state stage it is a cell that a filter kept, or an entry of the partial results that the scan folded itself. After that it is a row of a result table or a cell of a result array. | operator.rows_out, output.rows_kept |  |
+| `operator.rows_out` | counter | rows | COUNTERS | sum |  | Rows of the payloads sent to the next stage. The sink sends none; output.rows_written counts its rows. | operator.rows_in, output.rows_written |  |
+| `output.bytes_written` | counter | bytes | COUNTERS | sum | output | Bytes an output has in its file or files. 0 for a table that is returned to Python. | output.rows_written |  |
+| `output.groups_closed` | counter | count | COUNTERS | sum | output | Groups of an output whose state has been turned into a result, counted as output.groups_total counts them. | output.groups_total, state.groups_open |  |
+| `output.groups_total` | gauge | count | COUNTERS | last | output | Groups of an output that close at a split known beforehand. State kept per block counts a group once per block. | output.groups_closed |  |
+| `output.rows_kept` | counter | rows | COUNTERS | sum | output | Cells of the input that the filter of an output kept. All of them if it has none. | operator.rows_in | rows_kept / rows_in of the scan = selectivity |
+| `output.rows_written` | counter | rows | COUNTERS | sum | output | Rows of the table, or cells of the arrays, that the sink of an output took in. | output.bytes_written |  |
+| `process.cpu_percent` | gauge | percent | COUNTERS | last |  | psutil.Process.cpu_percent() over the interval since the previous sample, where 100 equals one fully used CPU core. | runtime.cpu_micros |  |
 | `process.num_fds` | gauge | count | COUNTERS | last |  | psutil.Process.num_fds(): open file descriptors at the sample (POSIX; omitted elsewhere). |  |  |
 | `process.num_threads` | gauge | count | COUNTERS | last |  | psutil.Process.num_threads(): OS threads in this process at the sample. |  |  |
-| `process.rss_bytes` | gauge | bytes | COUNTERS | last |  | psutil.Process.memory_info().rss: resident set size of this process at the sample. |  |  |
-| `runtime.await_count` | counter | count | COUNTERS | sum | operator_id, subtask_index | Number of awaits the actor performed. | runtime.step_micros |  |
-| `runtime.gil_percent` | gauge | percent | FULL | last |  | Fraction of the sampling interval the interpreter's global interpreter lock was held under contention, from the gilknocker monitor thread (100 means fully contended). Per process; recorded only at the FULL tier, and omitted when gilknocker is not installed. | runtime.loop_lag_micros, runtime.step_micros |  |
-| `runtime.loop_lag_micros` | histogram | microseconds | COUNTERS | sum |  | Difference between the requested asyncio.sleep interval and the monotonic time that actually elapsed before the sampler resumed, measured with perf_counter_ns. | runtime.step_micros |  |
-| `runtime.step_micros` | counter | microseconds | COUNTERS | sum | operator_id, subtask_index | Summed wall time the actor spent producing output: a transform's process and on_eos critical sections, or a source's frame generation (which includes any await a self-pacing source performs between frames). Accumulated in nanoseconds and reduced to microseconds once, so a step shorter than a microsecond still counts. | runtime.await_count |  |
-| `state.entries` | gauge | count | COUNTERS | max | operator_id, state_name | Count of (key, namespace) entries held in a named state. | state.keys | entries / keys = entries-per-key |
-| `state.keys` | gauge | count | COUNTERS | max | operator_id, state_name | Count of distinct keys held in a named state. | state.entries |  |
-| `transport.bytes_sent` | counter | bytes | FULL | sum | operator_id, edge_src, edge_dst, channel_index | Bytes written to a cross-process channel. |  |  |
-| `transport.decode_micros` | counter | microseconds | COUNTERS | sum | operator_id | Wall time this instance's inbound socket reader spent deserializing frames from the wire (Arrow IPC for a batch, msgpack for a control frame). Runs in the background read loop, so it overlaps the actor's own work; recorded once when the instance closes. No cross-process inbound edge means zero. | transport.encode_micros |  |
-| `transport.encode_micros` | counter | microseconds | COUNTERS | sum | operator_id, edge_src, edge_dst, channel_index | Wall time the producer spent serializing frames to the wire (Arrow IPC for a batch, msgpack for a control frame) on a cross-process edge. A component of edge.send_wait_micros, separated out so serialization is distinguishable from flow-control and network waiting. | transport.bytes_sent, edge.send_wait_micros, transport.decode_micros |  |
+| `process.rss_bytes` | gauge | bytes | COUNTERS | last |  | psutil.Process.memory_info().rss: resident set size of this process at the sample. | memory.resident_bytes |  |
+| `run.advances` | counter | count | COUNTERS | sum |  | How often a stage was told that groups are complete. One advance can close several groups. | operator.on_advance_calls, output.groups_closed |  |
+| `run.splits_admitted` | counter | count | COUNTERS | sum |  | Splits the reader has paid memory for and started to read. | run.splits_done, memory.wait_micros | splits_admitted - splits_done = splits under way |
+| `run.splits_done` | counter | count | COUNTERS | sum |  | Splits that every stage has finished with. | run.splits_total, run.splits_admitted |  |
+| `run.splits_total` | gauge | count | COUNTERS | last |  | Splits of the plan: the pieces in which the input is read, known before the first is read. | run.splits_done | splits_done / splits_total = progress |
+| `runtime.cpu_micros` | counter | microseconds | COUNTERS | sum |  | CPU time of the same calls that runtime.step_micros times by the wall clock. | runtime.step_micros | step_micros - cpu_micros = time the thread was in a call and had no core, or waited for the operating system |
+| `runtime.step_micros` | counter | microseconds | COUNTERS | sum |  | Summed wall time a thread spent in the instance: its payloads and its advances. An instance has at most one thread at a time, so this is at most the wall time of the run. Reading a local file is not in it. | runtime.cpu_micros, io.wait_micros | threads * wall - sum of step_micros - sum of io.wait_micros = time threads had nothing to do |
+| `state.bytes` | gauge | bytes | COUNTERS | sum |  | State the instance holds for groups that are open. Only the scan and the state stage hold any. | state.stage_bytes, memory.paid_bytes |  |
+| `state.groups_open` | gauge | count | COUNTERS | max |  | Groups with a split admitted whose state has not been turned into a result yet, over all outputs. | state.stage_bytes, output.groups_total |  |
+| `state.stage_bytes` | gauge | bytes | COUNTERS | max | operator_id | State that all instances of a stage hold together. Its max is the most at one time, which the maxima of state.bytes do not add up to. | state.bytes, state.groups_open |  |
 
 ## Events
 
 | name | tier | fields | meaning |
 |---|---|---|---|
-| `eos.forwarded` | COUNTERS_PLUS_EVENTS | operator_id, wall_micros | An instance received EOS on all inputs and broadcast EOS downstream. |
-| `operator.error` | COUNTERS | operator_id, op_class, phase, exc_type, message, traceback, frame_kind, input_index, batch_rows, source_location | An exception was raised in a lifecycle method (recorded, then re-raised unchanged). |
-| `operator.lifecycle.close` | COUNTERS | operator_id, rows_in, rows_out, wall_micros | An instance closed, with its end-of-life counts. |
-| `operator.lifecycle.open` | COUNTERS | operator_id, op_class, source_location, num_inputs | An instance opened. Carries the source location anchoring it to code. |
+| `group.closed` | COUNTERS_PLUS_EVENTS | output, group, key, block, rows, split | The state of a group was turned into a result, because every split up to the one given is done. key has the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 for a group that got no row. |
+| `memory.waited` | COUNTERS_PLUS_EVENTS | split, micros | The reader held back a split until it fitted into the memory limit. |
+| `operator.error` | COUNTERS | operator_id, op_class, subtask_index, phase, exc_type, message, batch_rows, split | The error that ended the run. phase is plan, open, process, on_advance, read or runtime. batch_rows is the size of the payload at hand and split its rank, if there was one. |
+| `output.committed` | COUNTERS | output, name, rows, bytes | An output became visible. output is its place among the outputs of the run. |
+| `request.repeated` | COUNTERS_PLUS_EVENTS | object, attempt, reason | A request to a server failed and was sent again. |
+| `run.cancelled` | COUNTERS |  | The run ended because of Ctrl-C or another signal whose handler raised. |
+| `run.planned` | COUNTERS | splits, groups, bytes, plan_micros | The headers are read and the plan is made: how many splits and groups it has, and at most how many bytes it reads. |
+| `split.finished` | FULL | split | Every stage has finished with a split. |

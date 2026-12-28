@@ -43,13 +43,15 @@ def load(place: str) -> ModuleType:
 
 
 def python_frames_during(run: Callable[[], Any]) -> list[str]:
-    """The Python functions that start or go on, on any thread, while ``run`` runs, without ``run`` itself."""
+    """The Python functions that start or go on, on any thread, while ``run`` runs, without ``run`` itself and without
+    the thread that samples the hardware figures, which takes no part in the run."""
     monitoring = sys.monitoring
     events = monitoring.events.PY_START | monitoring.events.PY_RESUME
     seen: list[str] = []
 
     def note(code: CodeType, _offset: int) -> None:
-        if code is not getattr(run, "__code__", None):
+        sampler = threading.current_thread().name == "nautilus-sampler"
+        if code is not getattr(run, "__code__", None) and not sampler:
             seen.append(code.co_qualname)
 
     monitoring.use_tool_id(monitoring.PROFILER_ID, "nautilus tests")

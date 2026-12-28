@@ -86,3 +86,39 @@ Every combinator returns a new `Dataset`, so a value is reusable and side-effect
     options:
       members_order: source
       show_root_heading: false
+
+## `RunResult`
+
+::: nautilus.RunResult
+    options:
+      members_order: source
+      show_root_heading: false
+
+## `RunReport`
+
+What `result.telemetry` is. The [telemetry reference](telemetry-reference.md) has the meaning of every metric in it.
+
+::: nautilus.telemetry.report.RunReport
+    options:
+      members_order: source
+      show_root_heading: false
+
+::: nautilus.TelemetryConfig
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.Tier
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.RecorderRegistry
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.telemetry.report.Sink
+    options:
+      heading_level: 2
+      show_root_heading: true

@@ -1,7 +1,6 @@
 # Owner: package 2 (Python API and binding).
 """The season with nautilus."""
 
-import json
 import os
 
 import job as jobs
@@ -42,9 +41,9 @@ def main() -> None:
         weekly.write_parquet(job.out / "field_week.parquet"),
     ]
     memory = int(os.environ.get("SEASON_MEMORY_LIMIT", 2_000_000_000))
-    report = nt.run(outputs, memory=memory)
+    result = nt.run(outputs, memory=memory)
     if "SEASON_REPORT" in os.environ:
-        print(json.dumps(report), flush=True)
+        print(result.telemetry.to_json(), flush=True)
 
 
 if __name__ == "__main__":

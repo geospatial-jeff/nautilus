@@ -104,8 +104,9 @@ def test_the_file_that_is_written_equals_what_collect_returns(
     rows: tuple[str, pa.Table], tmp_path: pathlib.Path
 ) -> None:
     source, _ = rows
-    report = nt.run([totals(source).write_parquet(tmp_path / "out.parquet")], memory="4GB")
-    assert report["splits"] == 9 and report["unreturned_bytes"] == 0
+    result = nt.run([totals(source).write_parquet(tmp_path / "out.parquet")], memory="4GB")
+    assert result.telemetry.summary.splits_done == 9
+    assert result.telemetry.peak("memory.unreturned_bytes") == 0
     assert pq.read_table(tmp_path / "out.parquet").equals(totals(source).collect())
     with pytest.raises(ValueError, match="exists already"):
         nt.run([totals(source).write_parquet(tmp_path / "out.parquet")])

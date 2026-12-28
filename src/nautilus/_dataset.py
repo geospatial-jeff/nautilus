@@ -19,7 +19,7 @@ import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
@@ -33,7 +33,11 @@ from nautilus._expr import (
     type_of,
     type_of_aggregate,
 )
-from nautilus._report import Report, report_of
+from nautilus._result import RunResult
+from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
+
+if TYPE_CHECKING:
+    from nautilus.telemetry.report import Sink
 
 _VERSION = 1
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
@@ -200,15 +204,44 @@ class Dataset:
                     )
         return Output(self, {"write_zarr": {"path": os.fspath(path)}})
 
-    def collect(self, *, threads: int | None = None, memory: int | str | None = None) -> pa.Table:
+    def run(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        sink: Sink | None = None,
+        registry: RecorderRegistry | None = None,
+    ) -> RunResult:
+        """Run the plan and return its rows and the report about the run. For the arguments see :func:`run`."""
+        return run(
+            [Output(self, "collect")],
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            sink=sink,
+            registry=registry,
+        )
+
+    def collect(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        sink: Sink | None = None,
+        registry: RecorderRegistry | None = None,
+    ) -> pa.Table:
         """Run the plan and return its rows as a ``pyarrow.Table``, in no promised order.
 
         Only the result of ``group_by`` can be collected, and not one with a value per cell, which needs
-        ``write_zarr``. Both raise ``NotImplementedError``. For the arguments and the other exceptions see ``run``, which
-        also gives the report that is dropped here.
+        ``write_zarr``. Both raise ``NotImplementedError``. For the arguments and the other exceptions see
+        ``nautilus.run``. The report goes only to ``sink``; :meth:`run` returns it beside the rows.
         """
-        tables, _ = _run([Output(self, "collect")], threads=threads, memory=memory)
-        return tables[0]
+        result = self.run(
+            threads=threads, memory=memory, telemetry=telemetry, sink=sink, registry=registry
+        )
+        return result.to_table()
 
     def _then(
         self, verb: str, arguments: dict[str, Any], columns: Mapping[str, _Column] | None
@@ -427,9 +460,15 @@ def _is_big_endian(array: Any) -> bool:
 
 
 def run(
-    outputs: Sequence[Output], *, threads: int | None = None, memory: int | str | None = None
-) -> Report:
-    """Compute all outputs in one run and return its report when they are complete.
+    outputs: Sequence[Output],
+    *,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    telemetry: TelemetryConfig | None = None,
+    sink: Sink | None = None,
+    registry: RecorderRegistry | None = None,
+) -> RunResult:
+    """Compute all outputs in one run and return its result when they are complete.
 
     The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of a
     ``read_`` function with equal arguments, which for ``read_cog`` means the same ``pyarrow.Table`` object.
@@ -440,6 +479,10 @@ def run(
     An error or Ctrl-C ends the run, and then there is no output. The end of a run is the exception, when the outputs
     are made visible one after the other: Ctrl-C raises after all of them are there, and an error leaves those that are.
 
+    The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
+    ``telemetry`` says how much is recorded; see ``TelemetryConfig``. ``sink`` is handed the report of every run, also
+    of one that failed. With ``registry`` another thread can ask for the report while the run is under way.
+
     Raises:
         TypeError: An argument is of the wrong kind.
         ValueError: The plan is wrong, such as a column that the files do not have; an output exists already; a file
@@ -448,7 +491,32 @@ def run(
         MemoryError: The plan cannot stay inside ``memory``. Raised before any data is read, with a list of what it needs.
         OSError: A file or an address cannot be read or written.
     """
-    return _run(outputs, threads=threads, memory=memory)[1]
+    document, constants = _plan(outputs)
+    limit = _bytes(memory)
+    config = telemetry or DEFAULT_CONFIG
+    registry = registry or RecorderRegistry()
+    recorder, sampler = registry._begin(config, document, threads=threads, memory=limit)
+    try:
+        if sampler is not None:
+            sampler.start()
+        tables = _native.run(document, constants, threads, limit, recorder)
+    except BaseException as error:
+        if sampler is not None:
+            sampler.stop()
+        report = registry.report()
+        error.telemetry = report  # type: ignore[attr-defined]
+        if sink is not None:
+            try:
+                sink.emit_report(report)
+            except Exception as second:
+                error.add_note(f"The sink failed as well: {second!r}")
+        raise
+    if sampler is not None:
+        sampler.stop()
+    report = registry.report()
+    if sink is not None:
+        sink.emit_report(report)
+    return RunResult([pa.table(table) for table in tables if table is not None], report)
 
 
 def explain(
@@ -462,15 +530,6 @@ def explain(
     cannot run raises what ``run`` raises.
     """
     return _native.explain(*_plan(outputs), threads, _bytes(memory))
-
-
-def _run(
-    outputs: Sequence[Output], *, threads: int | None, memory: int | str | None
-) -> tuple[list[pa.Table], Report]:
-    registry = _native.RecorderRegistry()
-    tables = _native.run(*_plan(outputs), threads, _bytes(memory), registry)
-    found = [pa.table(table) for table in tables if table is not None]
-    return found, report_of(registry.snapshot())
 
 
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:
