@@ -43,6 +43,31 @@ nt.read_parquet("measurements/").group_by("key").agg(total=col("value").sum(), r
 nt.read_zarr("weather.zarr").group_by("latitude").agg(mean=col("temperature").mean()).collect()
 ```
 
+## CLI
+
+`nautilus run` takes a function of yours, as `module:function`, that returns a dataset or a list of outputs. With this
+as `jobs.py`:
+
+```python
+def totals():
+    return nt.read_parquet("measurements/").group_by("key").agg(total=col("value").sum(), rows=nt.count())
+```
+
+```bash
+nautilus run jobs:totals                    # run it; prints its first rows and a telemetry summary
+nautilus run jobs:totals --threads 4 --memory 2GB
+nautilus run jobs:totals --show markdown    # the telemetry digest formatted for an AI agent
+nautilus run jobs:totals --save report.json
+nautilus explain jobs:totals                # what a run would do, without running it
+nautilus catalog                            # every metric nautilus records, with its meaning
+
+# Print a ready-to-paste prompt for an AI coding agent: your task plus the run's
+# telemetry, what each metric means, and the relevant source files.
+nautilus task "make this pipeline faster" --on jobs:totals
+```
+
+Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).
+
 ## Status
 
 A prototype, being built. **This is all that a computation can consist of today:**
