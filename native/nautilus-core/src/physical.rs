@@ -95,6 +95,8 @@ pub struct ReductionSpec {
     pub group_keys: Vec<(String, ArrayRef)>,
     /// Number of groups.
     pub groups: u32,
+    /// The types of the strip's columns, which [`Aggregate::column`] and [`KeyLayout::Range`] name by their place.
+    pub columns: Vec<ValueType>,
     /// The keys that vary within a split. No keys means one value per group.
     pub keys: Vec<(String, KeyLayout)>,
     /// What is computed.
@@ -133,8 +135,9 @@ impl ReductionSpec {
 /// [`KeyLayout::MISSING`], and its cells belong to no group.
 #[derive(Clone, Debug)]
 pub enum KeyLayout {
-    /// The cell's own place along a dimension. Together with the other dimensions of the block this makes a dense
-    /// array per block, which owners hold.
+    /// The cell's own place along a dimension. There is such a key for every dimension but the items' own
+    /// ([`BlockGrid::item_axis`](crate::BlockGrid::item_axis)), over which the reduction folds, and in their order.
+    /// Together they make a dense array per block, which owners hold.
     Cell {
         /// The dimension of the cells.
         dimension: usize,
@@ -243,7 +246,8 @@ pub struct Aggregate {
     pub function: Function,
     /// Which of the strip's columns; `None` counts rows. Only a count may have `None`.
     pub column: Option<usize>,
-    /// The type of the result, and for a count the width of its state. A count that does not fit is an error.
+    /// The type of the result, which may be any: the finished value is cast to it, and one that does not fit is an
+    /// error. For a count it is also the width of the state.
     pub result: ValueType,
 }
 
