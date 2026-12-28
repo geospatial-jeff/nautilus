@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-use common::{Job, graph, jobs, operator};
-use nautilus_core::{ErrorKind, Lease, Native, Out, Payload, Split, Stage, State, To};
+use common::{Job, graph, jobs, operator, server};
+use nautilus_core::{ErrorKind, Lease, Native, Out, Payload, ReadRange, Split, Stage, State, To};
 use nautilus_runtime::{Graph, Limits, run};
 use nautilus_store::Store;
 use proptest::prelude::*;
@@ -117,4 +117,12 @@ fn the_reader_waits_for_a_slow_split() {
     // It is told to advance once.
     assert_eq!((report.stages[0].calls, report.advances), (4, 1));
     assert!(report.stages[0].busiest_seconds >= 0.6);
+}
+
+#[test]
+fn a_request_that_is_sent_again_is_counted() {
+    let reads = vec![ReadRange::part(server::busy_once(), 0..10)];
+    let graph = graph(1, reads, operator(|_, _| Ok(()), |_, _| Ok(())), vec![]);
+    let report = run(graph, Limits { threads: 1, memory: 1000 }, &mut || false).unwrap();
+    assert_eq!((report.requests, report.repeated_requests, report.bytes_read), (2, 1, 10));
 }

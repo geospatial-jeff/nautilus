@@ -85,8 +85,10 @@ pub struct Report {
     /// How long the reader waited because the next split did not fit into the limit. Much of it is normal: a store
     /// delivers faster than the splits can be computed, and the limit is what holds it back.
     pub waited_for_memory_seconds: f64,
-    /// Requests to a server since the store was made, those for headers included.
+    /// Requests to a server since the store was made, those for headers and those that were sent again included.
     pub requests: u64,
+    /// How many of them were sent again because the attempt before had failed.
+    pub repeated_requests: u64,
     /// Bytes read since the store was made.
     pub bytes_read: u64,
     /// The most that was paid for at one time, the fixed bytes included.

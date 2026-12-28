@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ fn byte(path: &str, at: u64) -> u8 {
     path.bytes().fold(at as u8, |all, b| all.wrapping_mul(31).wrapping_add(b))
 }
 
+/// An object whose server says once that it is busy.
+pub fn busy_once() -> Arc<str> {
+    format!("{}/busy", address(0, 0, 0)).into()
+}
+
 fn serve(mut connection: TcpStream) -> std::io::Result<()> {
     let mut lines = BufReader::new(connection.try_clone()?).lines();
     let mut asked = 0;
@@ -62,6 +68,11 @@ fn serve(mut connection: TcpStream) -> std::io::Result<()> {
         }
         if path.ends_with("/missing") {
             write!(connection, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+            continue;
+        }
+        static WAS_BUSY: AtomicBool = AtomicBool::new(false);
+        if path.ends_with("/busy") && !WAS_BUSY.swap(true, Relaxed) {
+            write!(connection, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")?;
             continue;
         }
         let (start, end) = (range.start, range.end);

@@ -26,8 +26,8 @@ pub fn resident_bytes() -> u64 {
 /// The largest resident size of this process so far, as the operating system has recorded it.
 ///
 /// macOS records too much when many threads map and unmap memory: a program that never had more than 64 MB mapped got
-/// a peak of 65 to 160 MB, the more the busier the machine was. Samples of [`resident_bytes`] do not have this fault,
-/// but they can miss a short peak.
+/// a peak of 65 to 160 MB, the more the busier the machine was. It can also be a few percent below the
+/// largest sample of [`resident_bytes`]. Samples in turn can miss a short peak, so a limit is kept only if both say so.
 pub fn peak_resident_bytes() -> u64 {
     // SAFETY: `getrusage` fills in the struct.
     let usage = unsafe {

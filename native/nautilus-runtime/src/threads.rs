@@ -463,6 +463,7 @@ impl Threads {
                 reading_seconds: shared.reading.load(Relaxed) as f64 / 1e9,
                 waited_for_memory_seconds: budget.waited_seconds(),
                 requests: traffic.requests,
+                repeated_requests: traffic.repeated,
                 bytes_read: traffic.bytes,
                 peak_paid_bytes: budget.peak(),
                 unreturned_bytes: budget.outstanding().0,
