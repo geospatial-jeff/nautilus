@@ -48,7 +48,7 @@ impl Place {
             _ => return None,
         };
         // A key that is stored in another tag, which none of these is, has the number of that tag in second place.
-        let key = |id| keys.chunks_exact(4).skip(1).find(|key| key[0] == id && key[1] == 0).map(|key| key[3]);
+        let key = |id| keys.as_chunks::<4>().0.iter().skip(1).find(|key| key[0] == id && key[1] == 0).map(|key| key[3]);
         // GTRasterType 2: the coordinates are those of the middle of a pixel.
         if key(1025) == Some(2) {
             for (axis, corner) in corner.iter_mut().enumerate() {
