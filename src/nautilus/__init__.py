@@ -1,0 +1,32 @@
+# Owner: package 2 (Python API and binding).
+"""Describe a computation over arrays and tables; a compiled engine runs it.
+
+Nothing here computes. A verb returns a new :class:`Dataset` that remembers what was asked for, ``run`` and
+``collect`` hand the whole plan to the engine once, and no Python code runs until the result exists.
+
+    import nautilus as nt
+    from nautilus import col
+
+    totals = nt.read_parquet("input").group_by("key").agg(total=col("value").sum())
+    table = totals.collect()
+"""
+
+from nautilus._dataset import Dataset, Grouped, Output, explain, read_parquet, run
+from nautilus._expr import Aggregate, Expr, col
+from nautilus._native import Raster, raster
+from nautilus._report import Report
+
+__all__ = [
+    "Aggregate",
+    "Dataset",
+    "Expr",
+    "Grouped",
+    "Output",
+    "Raster",
+    "Report",
+    "col",
+    "explain",
+    "raster",
+    "read_parquet",
+    "run",
+]

@@ -1,66 +1,32 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin==1.17.1"]
+build-backend = "maturin"
 
 [project]
 name = "nautilus"
-version = "0.1.0"
-description = "A decentralized, entirely-streaming parallel compute framework"
+version = "0.2.0"
+description = "A streaming engine for computations over arrays and tables, described in Python and run without it"
 readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 authors = [{ name = "Jeff Albrecht", email = "geospatialjeff@gmail.com" }]
-dependencies = [
-  "pyarrow>=17",
-  "numpy>=1.26",
-  "msgpack>=1.0",
-  "cloudpickle>=3.0",
-  "typer>=0.12",
-  "rich>=13",
-]
+dependencies = ["pyarrow>=17"]
 
-[project.scripts]
-nautilus = "nautilus.cli:main"
+[dependency-groups]
+dev = ["maturin==1.17.1", "pytest>=8", "ruff>=0.5", "black>=24", "mypy>=1.10", "numpy>=2"]
 
-[project.optional-dependencies]
-fast = ["uvloop>=0.19; sys_platform != 'win32'"]
-# Hardware/resource telemetry: psutil for process/host CPU, memory, fds, and network; gilknocker for the
-# FULL-tier GIL-contention gauge. Both optional — loop-lag works without either, and each gauge is
-# omitted when its library is absent.
-system = ["psutil>=5.9", "gilknocker>=0.4"]
-# Cloud-Optimized GeoTIFF imagery (the Sentinel-2 NDVI example): async, range-request COG reads with
-# no GDAL/rasterio in the stack. async-geotiff (over async-tiff) does the decoding; obstore does the I/O.
-geo = ["async-geotiff>=0.5", "obstore>=0.11"]
-# The documentation site (docs/, built with `mkdocs build`): Material theme, plus mkdocstrings to pull the
-# API reference from source docstrings. mkdocs-material vendors the pymdown-extensions the config relies on.
-docs = ["mkdocs-material>=9.5", "mkdocstrings[python]>=0.24", "black>=24"]
-dev = [
-  "pytest>=8",
-  "pytest-asyncio>=0.23",
-  "ruff>=0.5",
-  "black>=24",
-  "mypy>=1.10",
-  "import-linter>=2.0",
-  "psutil>=5.9",
-  "gilknocker>=0.4",
-]
+[tool.uv]
+# `uv run` and `uv sync` would build the engine again. `maturin develop` builds it.
+package = false
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/nautilus"]
-artifacts = ["src/nautilus/telemetry/dashboard.html"]
+[tool.maturin]
+manifest-path = "native/nautilus-py/Cargo.toml"
+python-source = "src"
+module-name = "nautilus._native"
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 filterwarnings = ["error::DeprecationWarning"]
-# The docker-marked multi-node integration test needs Docker + docker compose; exclude it from the
-# default suite so the unit run stays hermetic and fast. Run it with `pytest -m docker`.
-addopts = "-m 'not docker and not network'"
-markers = [
-  "docker: multi-node integration tests requiring Docker + docker compose (run with -m docker)",
-  "network: tests that reach the public internet (e.g. the Sentinel-2 example); run with -m network",
-]
 
 [tool.ruff]
 line-length = 100
@@ -68,22 +34,15 @@ src = ["src", "tests"]
 target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "ASYNC"]
-# B027: operator ABCs intentionally provide empty default lifecycle hooks (open/close/on_eos)
-# that subclasses may override — a deliberate template-method pattern, not a mistake.
-# E501: black owns line length; it deliberately leaves long docstrings/comments unwrapped, so we do
-# not double-enforce a hard column limit on prose (black still wraps code at line-length=100).
-ignore = ["B027", "E501"]
-
-[tool.ruff.lint.per-file-ignores]
-# Typer's API intentionally puts typer.Option/Argument(...) calls in argument defaults (B008).
-"src/nautilus/cli.py" = ["B008"]
+select = ["E", "F", "I", "UP", "B"]
+# E501: black owns the line length, and leaves long docstrings alone.
+ignore = ["E501"]
 
 [tool.black]
 line-length = 100
-# py313, not py314: this keeps black from stripping the parentheses off multi-type except clauses.
-# PEP 758's unparenthesized `except A, B:` (3.14) reads like the removed Python-2 `except A, name:`
-# form, so we keep the explicit-tuple spelling. ruff still targets py314 for its real checks.
+# black knows .gitignore but not .git/info/exclude: `black .` would rewrite tools and checkouts in hidden folders.
+force-exclude = '/(\.[^/]+|target)/'
+# Not py314, for which black removes the parentheses of `except (A, B):`.
 target-version = ["py313"]
 
 [tool.mypy]
@@ -91,116 +50,9 @@ python_version = "3.14"
 packages = ["nautilus"]
 mypy_path = "src"
 strict = true
-warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-# pyarrow ships a py.typed marker but its compute functions (pc.max/value_counts/cast) are generated
-# dynamically and absent from the stubs; treat these libraries as untyped rather than fight it.
-module = ["pyarrow.*", "msgpack.*", "cloudpickle.*", "uvloop.*", "typer.*", "rich.*", "click.*", "psutil.*", "gilknocker.*"]
+# pyarrow has no complete types.
+module = ["pyarrow.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
-
-[[tool.mypy.overrides]]
-# Typer command decorators are untyped from mypy's view (typer is treated as untyped above).
-module = ["nautilus.cli"]
-disallow_untyped_decorators = false
-
-# Mechanically enforces the "no central scheduler on the data path" guarantee:
-# data-path packages may not import the control-plane package.
-[tool.importlinter]
-root_package = "nautilus"
-
-[[tool.importlinter.contracts]]
-name = "Data path must not import the control plane (cluster)"
-type = "forbidden"
-# Every package that runs in a worker (the data path + operator-authoring packages) is a source here, so
-# a forbidden chain is caught no matter which one starts it. nautilus.transport landed in Stage 1; the IR
-# (api) and compiler landed in Stage 2a; the operator/state/tensor packages are listed so new
-# operator code cannot import the control plane and pass CI. (nautilus.dsl is excluded: its terminal
-# legitimately reaches cluster.deploy, lazily, and it is the value layer above the data path, not in it.)
-source_modules = [
-  "nautilus.runtime",
-  "nautilus.core",
-  "nautilus.telemetry",
-  "nautilus.transport",
-  "nautilus.api",
-  "nautilus.compile",
-  "nautilus.operators",
-  "nautilus.state",
-  "nautilus.tensors",
-  "nautilus.security",
-]
-forbidden_modules = ["nautilus.cluster"]
-
-[[tool.importlinter.contracts]]
-name = "The compiler imports only the IR (api)"
-type = "forbidden"
-# compile lowers api -> PhysicalPlan and nothing more. The forbidden list is every internal package
-# except api (and compile's own modules): a forbidden contract is a denylist, so to mean "imports only
-# api" it must name each sibling. Keeping the plan free of these imports is what lets it cloudpickle to
-# a worker that has only the data path, and keeps the compiler off the runtime and the report layer.
-source_modules = ["nautilus.compile"]
-forbidden_modules = [
-  "nautilus.core",
-  "nautilus.runtime",
-  "nautilus.driver",
-  "nautilus.transport",
-  "nautilus.telemetry",
-  "nautilus.state",
-  "nautilus.cluster",
-  "nautilus.operators",
-  "nautilus.dsl",
-  "nautilus.tensors",
-]
-
-[[tool.importlinter.contracts]]
-name = "Per-record data path must not import the telemetry report (boundary) layer"
-type = "forbidden"
-# The boundary runners moved to nautilus.driver, so the whole of nautilus.runtime is now the per-record
-# data path and is forbidden the report layer as a package — no hand-maintained submodule list. The
-# report is assembled in nautilus.driver (and the cluster coordinator); core/api/compile and the
-# operator-authoring packages (operators/state/tensors) may not reach it either, so report
-# assembly can never creep onto the hot path and compile.lower can never reach telemetry.report.Topology.
-source_modules = [
-  "nautilus.core",
-  "nautilus.runtime",
-  "nautilus.api",
-  "nautilus.compile",
-  "nautilus.operators",
-  "nautilus.state",
-  "nautilus.tensors",
-]
-forbidden_modules = ["nautilus.telemetry.report", "nautilus.telemetry.live"]
-
-[[tool.importlinter.contracts]]
-name = "The IR (api) imports nothing else in nautilus"
-type = "forbidden"
-# api/graph.py is a pure value layer built from the standard library alone, so a LogicalGraph can be
-# built, diffed, and serialized without dragging in the runtime. Previously only documented; enforced
-# here so a stray import into the value layer is caught.
-source_modules = ["nautilus.api"]
-forbidden_modules = [
-  "nautilus.core",
-  "nautilus.operators",
-  "nautilus.dsl",
-  "nautilus.compile",
-  "nautilus.runtime",
-  "nautilus.driver",
-  "nautilus.transport",
-  "nautilus.telemetry",
-  "nautilus.state",
-  "nautilus.cluster",
-  "nautilus.tensors",
-]
-
-[[tool.importlinter.contracts]]
-name = "Telemetry data-path layer must not import the report (boundary) layer"
-type = "forbidden"
-source_modules = [
-  "nautilus.telemetry.model",
-  "nautilus.telemetry.catalog",
-  "nautilus.telemetry.recorder",
-  "nautilus.telemetry.registry",
-  "nautilus.telemetry.system",
-]
-forbidden_modules = ["nautilus.telemetry.report"]
