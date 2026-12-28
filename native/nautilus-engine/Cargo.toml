@@ -14,6 +14,7 @@ workspace = true
 nautilus-core.workspace = true
 nautilus-runtime.workspace = true
 nautilus-store.workspace = true
+nautilus-expr.workspace = true
 nautilus-reduce.workspace = true
 nautilus-operators.workspace = true
 nautilus-cog.workspace = true
@@ -23,6 +24,7 @@ arrow.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 libdeflater.workspace = true
 parquet.workspace = true
 tempfile.workspace = true

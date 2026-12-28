@@ -9,23 +9,50 @@ nautilus computes over large arrays and tables on all cores of one machine, insi
 describe the computation in Python. A compiled engine plans it, reads and computes on threads that share memory, and
 returns when the result is complete. No Python code runs in between.
 
+This finds, for a stack of satellite images, the largest vegetation index of every pixel and month, and the mean per
+field and week. Both results come from one pass over the images:
+
 ```python
 import nautilus as nt
 from nautilus import col
 
-value = col("value")
-totals = nt.read_parquet("measurements/").group_by("key").agg(total=value.sum(), n=value.count())
-table = totals.collect(memory="2GB")    # a pyarrow.Table with key, total and n
+# `scenes` is a pyarrow.Table with a row per scene: its month, its week, and the addresses of its images.
+images = nt.read_cog(
+    scenes, bands=["red", "nir", "scl"], window=nt.Window(4096, 4096, 6144, 6144), align_to="red"
+)
+red, nir = col("red").cast("float32"), col("nir").cast("float32")
+clear = images.filter(col("scl").is_in([4, 5, 6, 7, 11]))
+ndvi = clear.select(
+    "month", "week", "y", "x",
+    ndvi=(nir - red) / (nir + red),
+    field=nt.raster(fields, missing=0),    # an array of integers in the shape of the window
+)
+monthly = ndvi.group_by("month", "y", "x").agg(greenest=col("ndvi").max())
+weekly = ndvi.group_by("week", "field").agg(mean=col("ndvi").mean(), pixels=col("ndvi").count())
+nt.run([monthly.write_zarr("monthly.zarr"), weekly.write_parquet("weekly.parquet")], memory="2GB")
+```
+
+Tables and arrays are described in the same way, and a small result can come back as a `pyarrow.Table`:
+
+```python
+nt.read_parquet("measurements/").group_by("key").agg(total=col("value").sum(), rows=nt.count()).collect()
+nt.read_zarr("weather.zarr").group_by("latitude").agg(mean=col("temperature").mean()).collect()
 ```
 
 ## Status
 
-A prototype, being built. **This is all that Python can ask for today:** read Parquet files, group by one integer key
-whose values lie in a narrow range, aggregate columns with `sum`, `count`, `min`, `max` and `mean`, and collect the
-result or write it to a Parquet file. Anything else raises an error that names what is missing.
+A prototype, being built. **This is all that a computation can consist of today:**
 
-The engine also computes the mean of a Zarr array along an axis, and monthly and weekly NDVI from Cloud-Optimized
-GeoTIFFs over HTTP. Those two plans are still written by hand inside the engine, and only the benchmarks run them.
+| Step | What there is |
+|---|---|
+| Read | `read_cog`, `read_zarr` (format 3), `read_parquet` |
+| Per cell | `filter` and `select` with `+ - * /`, comparisons, `& \| ~`, `is_in`, `cast` |
+| Per group | `group_by(...).agg(...)` with `sum`, `count`, `min`, `max`, `mean` |
+| Key | a column of the scenes, a dimension, a raster of labels, or an integer column of a narrow range |
+| Result | `write_zarr`, `write_parquet`, `collect` |
+
+There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error that names the verb at
+fault before any data is read, and `nt.explain(outputs)` shows what the engine would do with one that can.
 
 On an Apple M2 Pro the three jobs are faster than the short programs a user could write instead, such as DuckDB or a
 numpy loop. [`benchmarks/targets/`](benchmarks/targets/README.md) has the jobs and the programs, and
@@ -45,5 +72,6 @@ uv run pytest -q                                    # tests of the Python side, 
 cargo test --manifest-path native/Cargo.toml        # tests of the engine
 ```
 
-Build again after every change in `native/`; changes in `src/nautilus/` need no build. CI also runs the formatters,
-clippy and mypy, as [`ci.yml`](.github/workflows/ci.yml) lists them.
+Build again after every change in `native/`, and after `uv sync`, which removes the engine from the environment. Changes
+in `src/nautilus/` need no build. CI also runs the formatters, clippy and mypy, as
+[`ci.yml`](.github/workflows/ci.yml) lists them.

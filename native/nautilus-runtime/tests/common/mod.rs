@@ -1,214 +1,487 @@
-//! A graph in which every split carries one value, its rank, and state is held both in the scan and by owners.
+//! Random graphs that check from inside what the runtime promises to operators.
+//!
+//! Every split carries a few values for every output. A value passes the stages that its output visits; some of them
+//! keep it until its group closes and some send it on at once, and the last stage keeps it as the result. A [`Ledger`]
+//! notes every payload from the moment it is sent until its handler returns, so an operator that is told to advance
+//! can see whether the runtime was right to tell it.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+#![allow(dead_code)] // each test file compiles this module for itself
+
+pub mod server;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, UInt64Array};
 use nautilus_core::physical::StateCost;
 use nautilus_core::*;
-use nautilus_runtime::Graph;
+use nautilus_runtime::{Graph, Report};
 use nautilus_store::Store;
+use proptest::prelude::*;
 
-/// Bytes that every instance pays for each group.
-pub const STATE: u64 = 10;
-/// Bytes that every split pays.
-pub const SPLIT: u64 = 100;
-const OWNERS: usize = 3;
+/// What an output does with its values in a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visit {
+    /// They go past it, straight to a later stage.
+    Skip,
+    Pass,
+    /// They stay there until their group closes.
+    Hold,
+}
 
-/// Which group each split belongs to, and how wild the delays are.
+/// How the groups of an output follow each other in the order of the splits.
+#[derive(Clone, Copy, Debug)]
+pub enum Order {
+    OneByOne,
+    /// Neighbours overlap: a week goes on after the first scenes of the next month's.
+    Overlapping,
+    Random,
+}
+
+#[derive(Clone, Debug)]
+pub struct Output {
+    pub order: Order,
+    pub groups: u32,
+    /// For the scan and the stages in the middle.
+    pub visits: Vec<Visit>,
+    /// Bytes that every instance pays for each group where the output is held.
+    pub share: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum How {
+    Error,
+    Panic,
+}
+
+/// Something goes wrong in an instance after it has handled `after` calls.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    pub stage: usize,
+    pub instance: usize,
+    pub after: usize,
+    pub how: How,
+}
+
+/// A graph and how it runs. It has no key in any output where all visits hold only one group.
 #[derive(Clone, Debug)]
 pub struct Job {
-    pub group_of_rank: Vec<u32>,
     pub threads: usize,
+    pub scans: usize,
+    /// Whether the stage is keyed, and its instances. The scan comes before them and the sinks, one per output, after.
+    pub middle: Vec<(bool, usize)>,
+    pub outputs: Vec<Output>,
+    pub splits: usize,
+    /// The longest time that an operator, and the server, takes for something.
     pub delay_us: u64,
+    /// Whether the splits are read from a server, which answers in any order, and how many requests may be open.
+    pub remote: Option<usize>,
+    pub fixed_bytes: u64,
     pub seed: u64,
+    pub fault: Option<Fault>,
+}
+
+pub fn jobs() -> impl Strategy<Value = Job> {
+    let visit = prop::sample::select(vec![Visit::Skip, Visit::Pass, Visit::Hold]);
+    let order = prop::sample::select(vec![Order::OneByOne, Order::Overlapping, Order::Random]);
+    let output = (order, 1u32..9, prop::collection::vec(visit, 5), 0u64..50);
+    let output = output.prop_map(|(order, groups, visits, share)| Output { order, groups, visits, share });
+    let size = (1usize..12, 1usize..9, prop::collection::vec((any::<bool>(), 1usize..5), 0..5), 0usize..50);
+    let how = (prop::sample::select(vec![0u64, 50, 400]), prop::option::weighted(0.3, 1usize..6), 0u64..1000);
+    (size, prop::collection::vec(output, 1..4), how, any::<u64>()).prop_map(
+        |((threads, scans, middle, splits), mut outputs, (delay_us, remote, fixed_bytes), seed)| {
+            outputs.iter_mut().for_each(|output| output.visits.truncate(1 + middle.len()));
+            Job { threads, scans, middle, outputs, splits, delay_us, remote, fixed_bytes, seed, fault: None }
+        },
+    )
+}
+
+/// A number that depends on all of `parts` and looks random.
+pub fn mix(parts: &[u64]) -> u64 {
+    parts.iter().fold(0x9e37_79b9_7f4a_7c15, |all, part| {
+        let n = (all ^ part).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        n ^ (n >> 31)
+    })
 }
 
 impl Job {
-    fn groups(&self) -> impl Iterator<Item = (u32, Rank, Rank)> {
+    /// The number of stages between the scan and the sinks, plus one: where the sinks are.
+    pub fn sink(&self) -> usize {
+        self.middle.len() + 1
+    }
+
+    pub fn instances(&self, stage: usize) -> usize {
+        match stage {
+            0 => self.scans,
+            stage if stage == self.sink() => self.outputs.len(),
+            stage => self.middle[stage - 1].1,
+        }
+    }
+
+    fn group(&self, output: usize, rank: usize) -> u32 {
+        let Output { order, groups, .. } = self.outputs[output];
+        let even = (rank * groups as usize / self.splits) as u32;
+        let random = mix(&[self.seed, output as u64, rank as u64]) as u32;
+        match order {
+            Order::OneByOne => even,
+            Order::Overlapping => even.saturating_sub(random % 2),
+            Order::Random => random % groups,
+        }
+    }
+
+    /// The first rank of every group of an output, and the one after its last.
+    fn spans(&self, output: usize) -> BTreeMap<u32, (Rank, Rank)> {
         let mut spans = BTreeMap::new();
-        for (rank, group) in self.group_of_rank.iter().enumerate() {
-            spans.entry(*group).or_insert((rank as Rank, 0)).1 = rank as Rank + 1;
+        for rank in 0..self.splits {
+            spans.entry(self.group(output, rank)).or_insert((rank as Rank, 0)).1 = rank as Rank + 1;
         }
-        spans.into_iter().map(|(group, (opens, closes))| (group, opens, closes))
+        spans
     }
 
-    /// What the state of all groups costs at the rank where most is open, with one split.
-    #[allow(dead_code)] // each test file compiles this module for itself
+    fn values(&self, output: usize, rank: usize) -> Vec<u64> {
+        (0..mix(&[self.seed, output as u64, rank as u64, 1]) % 4).map(|n| rank as u64 * 8 + n).collect()
+    }
+
+    fn split(&self, rank: usize) -> Split {
+        let random = |n: u64, most| mix(&[self.seed, rank as u64, n]) % most;
+        let part = |n| {
+            let start = random(n, 100_000);
+            ReadRange::part(server::address(self.delay_us, rank, n), start..start + 1 + random(n + 10, 5000))
+        };
+        let reads = self.remote.iter().flat_map(|_| (2..3 + random(2, 3)).map(part)).collect();
+        Split { item: rank as u32, blocks: vec![0], reads, decoded_bytes: random(1, 200) }
+    }
+
+    fn state(&self) -> Vec<StateCost> {
+        let mut costs = vec![];
+        for (at, output) in self.outputs.iter().enumerate() {
+            let held = output.visits.iter().enumerate().filter(|(_, visit)| **visit == Visit::Hold);
+            let bytes = held.map(|(stage, _)| self.instances(stage) as u64 * output.share).sum();
+            costs.extend(self.spans(at).into_values().map(|(opens, closes)| StateCost { opens, closes, bytes }));
+        }
+        costs
+    }
+
+    /// The largest sum of a split and the state that is open with it, found by trying every rank.
     pub fn smallest_limit(&self) -> u64 {
-        let state = (self.threads as u64 + 1 + OWNERS as u64) * STATE;
-        let open = |rank| self.groups().filter(|(_, opens, closes)| (*opens..*closes).contains(&rank)).count() as u64;
-        (0..self.group_of_rank.len() as Rank).map(|rank| open(rank) * state + SPLIT).max().unwrap_or(0)
+        let state = self.state();
+        let open =
+            |rank: Rank| state.iter().filter(|s| (s.opens..s.closes).contains(&rank)).map(|s| s.bytes).sum::<u64>();
+        let needed = (0..self.splits).map(|rank| open(rank as Rank) + self.split(rank).cost());
+        self.fixed_bytes + needed.max().unwrap_or(0)
     }
 
-    pub fn graph(&self) -> Graph {
-        let closes: Arc<BTreeMap<u32, Rank>> =
-            Arc::new(self.groups().map(|(group, _, closes)| (group, closes)).collect());
-        let end = self.group_of_rank.len() as Rank;
-        let delay = Delay { most_us: self.delay_us, next: Arc::new(AtomicU64::new(self.seed | 1)) };
-        let held = || Held { closes: closes.clone(), closed: 0, values: BTreeMap::new(), delay: delay.clone() };
-        let stage = |name, keyed, instances| Stage { name, keyed, instances };
-        let keeper = |output| Box::new(Keeper { held: held(), output }) as Box<dyn Operator>;
-        let state_bytes = (self.threads as u64 + 1 + OWNERS as u64) * STATE;
-        let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: vec![], decoded_bytes: SPLIT };
-        let group_of_item: Arc<[u32]> = self.group_of_rank.clone().into();
-        let scan = |_| Box::new(Scan { held: held(), group_of_item: group_of_item.clone() }) as Box<dyn Operator>;
-        Graph {
-            splits: (0..self.group_of_rank.len()).map(split).collect(),
-            stages: vec![
-                stage("scan", false, (0..self.threads).map(scan).collect()),
-                stage("state", true, std::iter::once(0).chain([1; OWNERS]).map(keeper).collect()),
-                stage("encode", false, (0..self.threads).map(|_| Box::new(Pass(delay.clone())) as _).collect()),
-                stage(
-                    "sink",
-                    true,
-                    (0..2).map(|output| Box::new(Collect { output, end, parts: vec![] }) as _).collect(),
-                ),
-            ],
-            closes: closes.values().copied().collect(),
-            state: self.groups().map(|(_, opens, closes)| StateCost { opens, closes, bytes: state_bytes }).collect(),
-            fixed_bytes: 0,
-            outputs: 2,
-            store: Store::new(1),
+    pub fn graph(&self) -> (Graph, Arc<Mutex<Ledger>>) {
+        let ledger = Ledger {
+            splits: (0..self.splits as Rank).collect(),
+            advanced: (0..=self.sink()).map(|stage| vec![None; self.instances(stage)]).collect(),
+            ..Ledger::default()
+        };
+        let (job, ledger) = (Arc::new(self.clone()), Arc::new(Mutex::new(ledger)));
+        let spans: Arc<[_]> = (0..self.outputs.len()).map(|output| self.spans(output)).collect();
+        let node = |stage, number| Node {
+            job: job.clone(),
+            ledger: ledger.clone(),
+            spans: spans.clone(),
+            stage,
+            number,
+            passed: None,
+            calls: 0,
+            held: vec![BTreeMap::new(); self.outputs.len()],
+        };
+        let names = ["scan", "one", "two", "three", "four", "five", "six"];
+        let stages = (0..=self.sink()).map(|stage| Stage {
+            name: names[stage],
+            keyed: stage == self.sink() || (stage > 0 && self.middle[stage - 1].0),
+            instances: (0..self.instances(stage)).map(|number| Box::new(node(stage, number)) as _).collect(),
+        });
+        let graph = Graph {
+            splits: (0..self.splits).map(|rank| self.split(rank)).collect(),
+            stages: stages.collect(),
+            closes: spans.iter().flat_map(|spans| spans.values().map(|(_, closes)| *closes)).collect(),
+            state: self.state(),
+            fixed_bytes: self.fixed_bytes,
+            outputs: self.outputs.len(),
+            store: Store::new(self.remote.unwrap_or(1)),
+        };
+        (graph, ledger)
+    }
+
+    /// Checks that every value is in the result of its group once and nothing else is, and that nothing is left over.
+    pub fn check(&self, report: &Report, ledger: &Mutex<Ledger>) {
+        assert_eq!(report.unreturned_bytes, 0);
+        assert_eq!(report.splits, self.splits);
+        for (output, table) in report.tables.iter().enumerate() {
+            let table = table.as_ref().expect("a table per output");
+            let column = |at: usize| table.column(at).as_any().downcast_ref::<UInt64Array>().unwrap().values().to_vec();
+            let mut found: Vec<_> = column(1).into_iter().zip(column(0)).collect();
+            found.sort();
+            let of_rank =
+                |rank| self.values(output, rank).into_iter().map(move |v| (v, self.group(output, rank) as u64));
+            assert_eq!(found, (0..self.splits).flat_map(of_rank).collect::<Vec<_>>(), "output {output}");
         }
+        let ledger = lock(ledger);
+        assert!(ledger.under_way.is_empty() && ledger.splits.is_empty());
+        assert_eq!(ledger.commits, self.outputs.len());
+        assert!(ledger.advanced.iter().flatten().all(|mark| *mark == Some(self.splits as Rank)));
     }
 }
 
-/// Sleeps for a random time, so that frames overtake each other in as many ways as possible.
-#[derive(Clone)]
-struct Delay {
-    most_us: u64,
-    next: Arc<AtomicU64>,
+/// An operator made of two functions.
+struct Calls<D, A>(D, A);
+impl<D, A> Operator for Calls<D, A>
+where
+    D: FnMut(Payload, &dyn Out) -> Result<()> + Send,
+    A: FnMut(Rank, &dyn Out) -> Result<()> + Send,
+{
+    fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
+        self.0(payload, out)
+    }
+    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
+        self.1(mark, out)
+    }
 }
-impl Delay {
+
+/// See [`Calls`].
+pub fn operator(
+    on_data: impl FnMut(Payload, &dyn Out) -> Result<()> + Send + 'static,
+    on_advance: impl FnMut(Rank, &dyn Out) -> Result<()> + Send + 'static,
+) -> Box<dyn Operator> {
+    Box::new(Calls(on_data, on_advance))
+}
+
+/// What a payload goes back to, as its ticket should have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Split(Rank),
+    /// An advance that a stage was told.
+    Advance(usize, Rank),
+}
+
+/// What is known about a run at any moment, from outside the runtime.
+#[derive(Default)]
+pub struct Ledger {
+    /// Payloads that were sent and whose handler has not returned.
+    under_way: HashMap<u64, Cause>,
+    /// Splits that the scan has not handled.
+    splits: BTreeSet<Rank>,
+    /// Per stage and instance the last mark whose handler has returned.
+    advanced: Vec<Vec<Option<Rank>>>,
+    sent: u64,
+    pub commits: usize,
+    /// When the fault of the job happened.
+    pub failed: Option<Instant>,
+}
+
+pub fn lock(ledger: &Mutex<Ledger>) -> MutexGuard<'_, Ledger> {
+    ledger.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Ledger {
+    /// Whether it was right to tell `stage` of `mark`.
+    fn check_advance(&self, stage: usize, mark: Rank) -> Result<()> {
+        let wrong = |what: String| Err(Error::internal(format!("stage {stage} was told {mark} too early: {what}")));
+        if let Some(rank) = self.splits.first().filter(|rank| **rank < mark) {
+            return wrong(format!("split {rank} is not handled"));
+        }
+        let is_before = |cause: &Cause| match *cause {
+            Cause::Split(rank) => rank < mark,
+            Cause::Advance(of, told) => of < stage && told <= mark,
+        };
+        if let Some(cause) = self.under_way.values().find(|cause| is_before(cause)) {
+            return wrong(format!("a payload of {cause:?} is under way"));
+        }
+        if stage > 0 && self.advanced[stage - 1].iter().any(|passed| *passed < Some(mark)) {
+            return wrong(format!("the stage before is at {:?}", self.advanced[stage - 1]));
+        }
+        Ok(())
+    }
+}
+
+/// One instance of any stage.
+struct Node {
+    job: Arc<Job>,
+    ledger: Arc<Mutex<Ledger>>,
+    /// Per output and group: when it opens and closes.
+    spans: Arc<[BTreeMap<u32, (Rank, Rank)>]>,
+    stage: usize,
+    number: usize,
+    passed: Option<Rank>,
+    calls: usize,
+    /// Per output and group: values that wait for their group to close, or in a sink for the end.
+    held: Vec<BTreeMap<u32, Vec<u64>>>,
+}
+
+impl Node {
+    fn random(&self, n: u64) -> u64 {
+        mix(&[self.job.seed, self.stage as u64, self.number as u64, self.calls as u64, n])
+    }
+
+    /// Takes a random time, so that frames overtake each other in as many ways as possible.
     fn wait(&self) {
-        let n = self.next.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
-        let n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        if self.most_us > 0 && n % 3 != 0 {
-            std::thread::sleep(Duration::from_micros((n >> 33) % self.most_us));
+        let random = self.random(0);
+        match random % 4 {
+            0 => {}
+            1 => std::thread::yield_now(),
+            2 => (0..random % 2000).for_each(|_| std::hint::spin_loop()),
+            _ if self.job.delay_us == 0 => {}
+            _ => std::thread::sleep(Duration::from_micros((random >> 33) % self.job.delay_us)),
         }
     }
-}
 
-/// The values of open groups. A value that comes after its group has closed is an error of the runtime.
-struct Held {
-    closes: Arc<BTreeMap<u32, Rank>>,
-    closed: Rank,
-    values: BTreeMap<u32, Vec<u64>>,
-    delay: Delay,
-}
-impl Held {
-    fn add(&mut self, group: u32, values: &[u64]) -> Result<()> {
-        if self.closes[&group] <= self.closed {
+    fn maybe_fail(&mut self) -> Result<()> {
+        self.calls += 1;
+        let Some(Fault { stage, instance, after, how }) = self.job.fault else { return Ok(()) };
+        if (stage, instance, after) != (self.stage, self.number, self.calls - 1) {
+            return Ok(());
+        }
+        lock(&self.ledger).failed = Some(Instant::now());
+        match how {
+            How::Error => Err(Error::data("a bad tile")),
+            How::Panic => panic!("a fault"),
+        }
+    }
+
+    fn is_sink(&self) -> bool {
+        self.stage == self.job.sink()
+    }
+
+    /// Keeps the values or sends them on.
+    fn take(
+        &mut self,
+        output: usize,
+        group: u32,
+        values: Vec<u64>,
+        lease: Lease,
+        cause: Cause,
+        out: &dyn Out,
+    ) -> Result<()> {
+        if !self.is_sink() && self.job.outputs[output].visits[self.stage] != Visit::Hold {
+            return self.send(output, group, values, lease, cause, out);
+        }
+        // A sink gets what an advance has caused after the group has closed.
+        if !self.is_sink() && Some(self.spans[output][&group].1) <= self.passed {
             return Err(Error::internal(format!("{values:?} came after group {group} had closed")));
         }
-        self.values.entry(group).or_default().extend(values);
+        self.held[output].entry(group).or_default().extend(values);
         Ok(())
     }
-    /// The groups that close, with a lease for each, also for those of which nothing was seen.
-    fn close(&mut self, mark: Rank, out: &dyn Out) -> Vec<State> {
-        let closing = self.closes.iter().filter(|(_, rank)| (self.closed + 1..=mark).contains(rank));
-        let states = closing.map(|(group, _)| State {
-            group: *group,
-            block: None,
-            columns: vec![u64::values(self.values.remove(group).unwrap_or_default())],
-            lease: out.lease(STATE),
-        });
-        let states = states.collect();
-        self.closed = mark;
-        states
-    }
-}
 
-/// Keeps the value of a split until its group closes, and sends it to an owner at once: the two ways in which state
-/// is held.
-struct Scan {
-    held: Held,
-    group_of_item: Arc<[u32]>,
-}
-impl Operator for Scan {
-    fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
-        let Payload::Split(split) = payload else { panic!("{payload:?}") };
-        self.held.delay.wait();
-        let item = split.split.item;
-        let (group, value) = (self.group_of_item[item as usize], item as u64);
-        self.held.add(group, &[value])?;
-        let state = State { group, block: None, columns: vec![u64::values(vec![value])], lease: Lease::none() };
-        out.send(To::Instance { stage: 1, instance: 1 + item as usize % OWNERS }, 1, Payload::State(state))
-    }
-    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        self.held.delay.wait();
-        for state in self.held.close(mark, out) {
-            out.send(To::Instance { stage: 1, instance: 0 }, 0, Payload::State(state))?;
+    fn send(
+        &mut self,
+        output: usize,
+        group: u32,
+        values: Vec<u64>,
+        lease: Lease,
+        cause: Cause,
+        out: &dyn Out,
+    ) -> Result<()> {
+        let visits = &self.job.outputs[output].visits;
+        let next = (self.stage + 1..visits.len()).find(|stage| visits[*stage] != Visit::Skip);
+        let stage = next.unwrap_or(self.job.sink());
+        // In one payload or two; the lease goes with the first.
+        let cut = self.random(values.first().copied().unwrap_or(1)) as usize % (values.len() + 1);
+        let (first, second) = values.split_at(cut);
+        for (values, lease) in [(first, Some(lease)), (second, None)] {
+            if values.is_empty() && lease.is_none() {
+                continue;
+            }
+            let id = {
+                let mut ledger = lock(&self.ledger);
+                ledger.sent += 1;
+                let id = ledger.sent;
+                ledger.under_way.insert(id, cause);
+                id
+            };
+            let to = match stage {
+                stage if stage == self.job.sink() => To::Instance { stage, instance: output },
+                stage if self.job.middle[stage - 1].0 => {
+                    To::Instance { stage, instance: self.random(id) as usize % self.job.instances(stage) }
+                }
+                stage => To::Any { stage },
+            };
+            let columns = vec![u64::values(vec![id]), u64::values(values.to_vec())];
+            let state = State { group, block: None, columns, lease: lease.unwrap_or(Lease::none()) };
+            out.send(to, output, Payload::State(state))?;
         }
         Ok(())
     }
 }
 
-/// The merger of what the scan held (output 0), or an owner of what it sent at once (output 1).
-struct Keeper {
-    held: Held,
-    output: usize,
-}
-impl Operator for Keeper {
-    fn on_data(&mut self, output: usize, payload: Payload, _: &dyn Out) -> Result<()> {
-        let Payload::State(state) = payload else { panic!("{payload:?}") };
-        assert_eq!(output, self.output);
-        self.held.delay.wait();
-        self.held.add(state.group, u64::slice(&state.columns[0]).unwrap())
-    }
-    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        self.held.delay.wait();
-        for State { group, columns, lease, .. } in self.held.close(mark, out) {
-            let values = u64::slice(&columns[0]).unwrap();
-            let groups = vec![group as u64; values.len()];
-            let data = ResultData::Table(table(groups, values.to_vec()));
-            out.send(To::Any { stage: 2 }, self.output, Payload::Result(ResultPart { data, lease }))?;
-        }
-        Ok(())
-    }
-}
-
-struct Pass(Delay);
-impl Operator for Pass {
+impl Operator for Node {
     fn on_data(&mut self, output: usize, payload: Payload, out: &dyn Out) -> Result<()> {
-        let Payload::Result(ResultPart { data: ResultData::Table(table), .. }) = payload else { panic!("{payload:?}") };
-        self.0.wait();
-        out.send(To::Instance { stage: 3, instance: output }, output, Payload::Encoded(Encoded::Table(table)))
-    }
-    fn on_advance(&mut self, _: Rank, _: &dyn Out) -> Result<()> {
-        Ok(())
-    }
-}
-
-struct Collect {
-    output: usize,
-    end: Rank,
-    parts: Vec<RecordBatch>,
-}
-impl Operator for Collect {
-    fn on_data(&mut self, _: usize, payload: Payload, _: &dyn Out) -> Result<()> {
-        let Payload::Encoded(Encoded::Table(table)) = payload else { panic!("{payload:?}") };
-        self.parts.push(table);
-        Ok(())
-    }
-    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        if mark == self.end {
-            let column = |at| self.parts.iter().flat_map(|p| values(p, at)).collect();
-            out.publish(self.output, table(column(0), column(1)));
+        self.maybe_fail()?;
+        self.wait();
+        match payload {
+            Payload::Split(FetchedSplit { split, bytes }) => {
+                server::check(&split.reads, &bytes)?;
+                let rank = split.item as Rank;
+                if Some(rank) < self.passed {
+                    return Err(Error::internal(format!("split {rank} came after {:?}", self.passed)));
+                }
+                for output in 0..self.job.outputs.len() {
+                    let (group, values) =
+                        (self.job.group(output, rank as usize), self.job.values(output, rank as usize));
+                    self.take(output, group, values, Lease::none(), Cause::Split(rank), out)?;
+                }
+                if !lock(&self.ledger).splits.remove(&rank) {
+                    return Err(Error::internal(format!("split {rank} came twice")));
+                }
+            }
+            Payload::State(State { group, columns, lease, .. }) => {
+                let id = u64::slice(&columns[0]).unwrap()[0];
+                let values = u64::slice(&columns[1]).unwrap().to_vec();
+                let cause = lock(&self.ledger).under_way.get(&id).copied();
+                let cause = cause.ok_or_else(|| Error::internal(format!("payload {id} came twice")))?;
+                let is_late = match cause {
+                    Cause::Split(rank) => Some(rank) < self.passed,
+                    Cause::Advance(_, mark) => Some(mark) <= self.passed,
+                };
+                if is_late {
+                    return Err(Error::internal(format!("a payload of {cause:?} came after {:?}", self.passed)));
+                }
+                self.take(output, group, values, lease, cause, out)?;
+                lock(&self.ledger).under_way.remove(&id);
+            }
+            other => return Err(Error::internal(format!("nobody sent {other:?}"))),
         }
         Ok(())
     }
-}
 
-fn table(groups: Vec<u64>, values: Vec<u64>) -> RecordBatch {
-    let columns = [("group", UInt64Array::from(groups)), ("value", UInt64Array::from(values))];
-    RecordBatch::try_from_iter(columns.map(|(name, column)| (name, Arc::new(column) as _))).unwrap()
-}
-
-/// A column of a published table.
-pub fn values(table: &RecordBatch, column: usize) -> Vec<u64> {
-    table.column(column).as_any().downcast_ref::<UInt64Array>().unwrap().values().to_vec()
+    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
+        lock(&self.ledger).check_advance(self.stage, mark)?;
+        if Some(mark) <= self.passed {
+            return Err(Error::internal(format!("told {mark} after {:?}", self.passed)));
+        }
+        self.maybe_fail()?;
+        self.wait();
+        let passed = self.passed.replace(mark).unwrap_or(0);
+        for output in 0..self.job.outputs.len() {
+            if self.is_sink() || self.job.outputs[output].visits[self.stage] != Visit::Hold {
+                continue;
+            }
+            let spans = self.spans.clone();
+            for (group, _) in spans[output].iter().filter(|(_, span)| (passed + 1..=mark).contains(&span.1)) {
+                let lease = out.lease(self.job.outputs[output].share);
+                let values = self.held[output].remove(group).unwrap_or_default();
+                // Of a group of which nothing came here, only some instances send on that they have nothing.
+                if !values.is_empty() || self.random(*group as u64).is_multiple_of(2) {
+                    self.send(output, *group, values, lease, Cause::Advance(self.stage, mark), out)?;
+                }
+            }
+        }
+        if self.is_sink() && mark == self.job.splits as Rank {
+            let rows =
+                || self.held[self.number].iter().flat_map(|(group, values)| values.iter().map(|v| (*group as u64, *v)));
+            let (groups, values): (Vec<_>, Vec<_>) = rows().unzip();
+            let columns = [("group", UInt64Array::from(groups)), ("value", UInt64Array::from(values))];
+            let columns = columns.map(|(name, column)| (name, Arc::new(column) as _));
+            out.publish(self.number, RecordBatch::try_from_iter(columns)?);
+            lock(&self.ledger).commits += 1;
+        }
+        lock(&self.ledger).advanced[self.stage][self.number] = Some(mark);
+        Ok(())
+    }
 }

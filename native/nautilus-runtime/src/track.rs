@@ -42,15 +42,24 @@ impl Track {
         }
     }
 
+    /// The lowest rank that is not finished.
+    fn mark(&self) -> Rank {
+        self.unfinished.first().copied().unwrap_or(self.splits)
+    }
+
+    /// What the splits allow the first stage to be told. Marks at which nothing closes are of no interest, except the
+    /// last.
+    fn input(&self) -> Option<Rank> {
+        match self.mark() {
+            end if end == self.splits => Some(end),
+            mark => self.closes.range(..=mark).next_back().copied(),
+        }
+    }
+
     /// The stages that are to be told now. Each is told one mark at a time, and only what the stage before is done
     /// with, or for the first stage what the splits allow.
     pub(crate) fn waves(&mut self) -> Vec<Wave> {
-        let mark = self.unfinished.first().copied().unwrap_or(self.splits);
-        // Marks at which nothing closes are of no interest, except the last.
-        let input = match mark {
-            end if end == self.splits => Some(end),
-            mark => self.closes.range(..=mark).next_back().copied(),
-        };
+        let input = self.input();
         let mut waves = vec![];
         for stage in 0..self.told.len() {
             let ready = if stage == 0 { input } else { self.done[stage - 1] };
@@ -63,6 +72,17 @@ impl Track {
             }
         }
         waves
+    }
+
+    /// Whether nothing is under way while the split of rank `next` waits to be admitted: those before it are finished,
+    /// and every stage is done with what they allow.
+    pub(crate) fn is_idle(&self, next: Rank) -> bool {
+        self.mark() == next && self.done.iter().all(|done| *done == self.input())
+    }
+
+    /// Whether the last stage has been told the last mark, at which the sinks commit.
+    pub(crate) fn is_committing(&self) -> bool {
+        self.told.last() == Some(&Some(self.splits))
     }
 
     /// Whether every stage is done with the last mark.

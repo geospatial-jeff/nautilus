@@ -6,15 +6,16 @@ import pathlib
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
 import nautilus as nt
-from nautilus import col
+from nautilus import _dataset, col
 
 
 @pytest.fixture
@@ -57,6 +58,46 @@ def test_sum_and_count_equal_pyarrow(rows: tuple[str, pa.Table], threads: int | 
     found = totals(source).collect(threads=threads).sort_by("key")
     # The engine also says that a key and a count are never null.
     assert found.cast(expected.schema).equals(expected)
+
+
+def test_missing_cells_and_dropped_rows_are_counted_as_in_pyarrow(tmp_path: pathlib.Path) -> None:
+    random = np.random.default_rng(5)
+    size = 30_000
+    a, b = (pa.array(random.normal(0, 1, size), mask=random.random(size) < 0.2) for _ in range(2))
+    k = pa.array(random.integers(0, 50, size), mask=random.random(size) < 0.1)
+    table = pa.table({"a": a, "b": b, "k": k})
+    pq.write_table(table, tmp_path / "input.parquet", row_group_size=7_000)
+
+    rows = nt.read_parquet(tmp_path / "input.parquet").filter((col("a") > -1) | (col("b") > 1))
+    difference = col("a") - col("b")
+    grouped = rows.group_by("k").agg(rows=nt.count(), n=difference.count(), least=difference.min())
+
+    kept = table.filter((pc.field("a") > -1) | (pc.field("b") > 1))
+    # A missing key makes no group.
+    kept = kept.filter(pc.field("k").is_valid())
+    kept = kept.append_column("d", pc.subtract(kept["a"], kept["b"]))
+    expected = kept.group_by("k").aggregate([([], "count_all"), ("d", "count"), ("d", "min")])
+    expected = expected.rename_columns(["k", "rows", "n", "least"]).sort_by("k")
+    assert grouped.collect().sort_by("k").cast(expected.schema).equals(expected)
+
+
+def test_results_have_the_types_that_the_verbs_expect(rows: tuple[str, pa.Table]) -> None:
+    source, _ = rows
+    types = ("int8", "uint16", "int32", "uint64", "float32", "float64")
+    key = col("key") + 5  # The smallest is then 0, which every type holds.
+    cells = {f"{t}": key.cast(t) for t in types}
+    cells |= {f"half_{t}": key.cast(t) / 2 for t in types} | {"bool": key.cast("int32") > 0}
+    known = nt.read_parquet(source).select(k=col("unused").cast("int16"), **cells)
+    aggregates = {}
+    for name in cells:
+        value = col(name)
+        aggregates |= {f"{name}_max": value.max(), f"{name}_count": value.count()}
+        aggregates |= {f"{name}_sum": value.sum(), f"{name}_mean": value.mean()}
+    totals = known.group_by("k").agg(**aggregates, rows=nt.count().cast("uint32"))
+    assert totals._columns is not None
+    expected = {name: column.type for name, column in totals._columns.items()}
+    found = {field.name: _dataset._type_name(field.type) for field in totals.collect().schema}
+    assert found == expected
 
 
 def test_the_file_that_is_written_equals_what_collect_returns(
@@ -104,16 +145,48 @@ def test_what_cannot_run_is_refused_before_the_run(rows: tuple[str, pa.Table]) -
     source, _ = rows
     with pytest.raises(MemoryError):
         totals(source).collect(memory="1MB")
-    with pytest.raises(ValueError, match="there is no column nothing"):
-        nt.read_parquet(source).group_by("key").agg(n=col("nothing").count()).collect()
-    with pytest.raises(NotImplementedError, match="value"):
-        nt.read_parquet(source).group_by("value").agg(n=col("key").count()).collect()
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="read_parquet: "):
         totals(source + "/none").collect()
+
+
+# What only the files can tell: the mistake, the exception and its message, which begins with the verb.
+table, value, key = nt.read_parquet, col("value"), col("key")
+MISTAKES: list[tuple[Callable[[str], nt.Dataset | nt.Grouped], type[Exception], str]] = [
+    (lambda source: table(source).filter(col("vlue") > 0), ValueError, "filter: there is no column vlue; the columns are unused, value, key"),
+    (lambda source: table(source).filter(value), ValueError, "filter: "),
+    (lambda source: table(source).filter(key | (value > 0)), ValueError, "filter: "),
+    (lambda source: table(source).select("key", "ky"), ValueError, "select: there is no column ky"),
+    (lambda source: table(source).select("key", a=key + col("unused")), ValueError, "select: a: .*int64 and int32"),
+    (lambda source: table(source).select("key", a=key * 0.5), ValueError, "select: a: .*int64"),
+    (lambda source: table(source).group_by("ky"), ValueError, "group_by: there is no column ky"),
+    (lambda source: table(source).group_by("value"), NotImplementedError, "group_by: the key value of type float64"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("mistake", "exception", "message"), MISTAKES)
+def test_a_mistake_that_the_files_show_names_its_verb_before_data_is_read(
+    rows: tuple[str, pa.Table],
+    mistake: Callable[[str], nt.Dataset | nt.Grouped],
+    exception: type[Exception],
+    message: str,
+) -> None:
+    source, _ = rows
+    # Without its data every file still opens, and reading any of it would be another error.
+    for path in pathlib.Path(source).iterdir():
+        content = path.read_bytes()
+        footer = int.from_bytes(content[-8:-4], "little") + 8
+        path.write_bytes(b"PAR1" + b"\xff" * (len(content) - footer - 4) + content[-footer:])
+    wrong = mistake(source)
+    if isinstance(wrong, nt.Dataset):
+        wrong = wrong.group_by("key")
+    with pytest.raises(exception, match=f"^{message}"):
+        wrong.agg(n=nt.count()).collect()
 
 
 def test_explain_names_columns_and_keys(rows: tuple[str, pa.Table], tmp_path: pathlib.Path) -> None:
     source, _ = rows
     text = nt.explain([totals(source).write_parquet(tmp_path / "out.parquet")], threads=2)
-    assert "columns key, value" in text and "9 splits, 2 threads" in text
+    assert all(
+        name in text for name in ("value, key", "sum of value", "from -5 to 299", "out.parquet")
+    )
     assert not (tmp_path / "out.parquet").exists()

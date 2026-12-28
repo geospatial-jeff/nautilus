@@ -47,8 +47,7 @@ fn a_literal_comes_back_as_the_number_it_was() {
     for literal in numbers.into_iter().chain([i64::MIN, 0, i64::MAX].map(Literal::Int)).chain([Literal::Bool(true)]) {
         let written = serde_json::to_string(&literal).unwrap();
         let read: Literal = serde_json::from_str(&written).unwrap();
-        // NaN is not equal to itself.
-        assert_eq!(format!("{read:?}"), format!("{literal:?}"), "{written}");
+        assert_eq!(read, literal, "{written}");
     }
     assert_eq!(serde_json::to_string(&Literal::Float(f64::NAN)).unwrap(), "\"NaN\"");
     for refused in ["null", "\"nan\"", "9223372036854775808"] {

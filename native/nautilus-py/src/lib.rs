@@ -29,7 +29,7 @@ static ALLOCATOR: nautilus_runtime::allocator::Allocator = nautilus_runtime::all
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Raster, explain, hand_built, raster, run};
+    use super::{Raster, explain, raster, run};
 }
 
 /// The table per output, and the report.
@@ -47,23 +47,12 @@ fn run<'py>(
 ) -> PyResult<Outcome<'py>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let options = Options { threads, memory };
-    finish(py, |cancel| nautilus_engine::run(document, &constants, options, cancel))
-}
-
-/// Runs a plan that is written by hand in `nautilus-engine/src/hand_built.rs`.
-#[pyfunction]
-#[pyo3(signature = (job, arguments, constants, threads, memory))]
-fn hand_built<'py>(
-    py: Python<'py>,
-    job: &str,
-    arguments: &str,
-    constants: Vec<Bound<'py, PyAny>>,
-    threads: Option<usize>,
-    memory: Option<u64>,
-) -> PyResult<Outcome<'py>> {
-    let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let options = Options { threads, memory };
-    finish(py, |cancel| nautilus_engine::run_hand_built(job, arguments, &constants, options, cancel))
+    let report = without_lock(py, |cancel| nautilus_engine::run(document, &constants, options, cancel))?;
+    let about = describe(py, &report)?;
+    let table = |table: Option<RecordBatch>| {
+        table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
+    };
+    Ok((report.tables.into_iter().map(table).collect::<PyResult<_>>()?, about))
 }
 
 /// What the planner decides for a plan.
@@ -78,7 +67,7 @@ fn explain(
 ) -> PyResult<String> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let options = Options { threads, memory };
-    py.detach(|| nautilus_engine::explain(document, &constants, options)).map_err(exception)
+    without_lock(py, |cancel| nautilus_engine::explain_with_cancel(document, &constants, options, cancel))
 }
 
 /// A raster of labels in the engine's form. It holds no reference to the array it was made from.
@@ -137,34 +126,31 @@ fn constant(value: &Bound<'_, PyAny>) -> PyResult<Constant> {
     Ok(Constant::Table(table))
 }
 
-/// Runs `work` without the interpreter lock and turns what it returns into Python objects.
-fn finish<'py>(
-    py: Python<'py>,
-    work: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<Report> + Send,
-) -> PyResult<Outcome<'py>> {
-    let (report, signal) = py.detach(|| {
+/// Runs `work` without the interpreter lock, and tells it to stop when a signal handler has raised an exception.
+fn without_lock<T: Send>(
+    py: Python<'_>,
+    work: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<T> + Send,
+) -> PyResult<T> {
+    let (outcome, signal) = py.detach(|| {
         let mut signal = None;
-        let report = work(&mut || {
+        let outcome = work(&mut || {
             signal = Python::attach(|py| py.check_signals()).err();
             signal.is_some()
         });
-        (report, signal)
+        (outcome, signal)
     });
     // What the user's signal handler raised, usually KeyboardInterrupt, says more than that the run was cancelled.
     if let Some(raised) = signal {
         return Err(raised);
     }
-    let report = report.map_err(exception)?;
-    let about = describe(py, &report)?;
-    let table = |table: Option<RecordBatch>| {
-        table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
-    };
-    Ok((report.tables.into_iter().map(table).collect::<PyResult<_>>()?, about))
+    outcome.map_err(exception)
 }
 
 fn describe<'py>(py: Python<'py>, report: &Report) -> PyResult<Bound<'py, PyDict>> {
     let about = PyDict::new(py);
     about.set_item("seconds", report.seconds)?;
+    about.set_item("threads", report.threads)?;
+    about.set_item("reading_seconds", report.reading_seconds)?;
     about.set_item("splits", report.splits)?;
     about.set_item("advances", report.advances)?;
     about.set_item("waited_for_memory_seconds", report.waited_for_memory_seconds)?;
@@ -176,9 +162,14 @@ fn describe<'py>(py: Python<'py>, report: &Report) -> PyResult<Bound<'py, PyDict
     about.set_item("unreturned_bytes", report.unreturned_bytes)?;
     let stages = PyDict::new(py);
     for stage in &report.stages {
-        stages.set_item(stage.name, stage.busy_seconds)?;
+        let of_stage = PyDict::new(py);
+        of_stage.set_item("instances", stage.instances)?;
+        of_stage.set_item("calls", stage.calls)?;
+        of_stage.set_item("busy_seconds", stage.busy_seconds)?;
+        of_stage.set_item("busiest_seconds", stage.busiest_seconds)?;
+        stages.set_item(stage.name, of_stage)?;
     }
-    about.set_item("busy_seconds", stages)?;
+    about.set_item("stages", stages)?;
     Ok(about)
 }
 

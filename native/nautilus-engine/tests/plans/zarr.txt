@@ -1,0 +1,10 @@
+read temperature
+0: item 0, blocks [0], 1 reads, 0 bytes sent on
+1: item 1, blocks [0], 1 reads, 0 bytes sent on
+2: item 2, blocks [0], 1 reads, 0 bytes sent on
+collect
+  column {"column":"temperature"}
+  group of each item [0, 0, 0]
+  key latitude = axis 1 with groups [0, 1, 2, 3] of 4 values
+  mean = Mean of Some(0) as float64
+  held by the scan, closes at [3]
