@@ -178,7 +178,7 @@ impl Sink for Keep {
 impl Encoder for Keep {
     fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
         self.0.lock().unwrap().parts.push(part.data);
-        Ok(Encoded::Written { name: String::new(), bytes: 0 })
+        Ok(Encoded::Written { name: String::new(), bytes: 0, cells: 0 })
     }
 }
 

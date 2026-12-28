@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{mix, operator};
+use common::{mix, operator, run};
 use nautilus_core::physical::StateCost;
 use nautilus_core::{Error, ErrorKind, Lease, Native, Out, Payload, Rank, Result, Split, Stage, State, To};
-use nautilus_runtime::{Graph, Limits, allocator, memory, run};
+use nautilus_runtime::{Graph, Limits, allocator, memory};
 use nautilus_store::Store;
 
 #[global_allocator]
@@ -72,7 +72,7 @@ fn graph(fails_at: Option<u64>) -> Graph {
     };
     let nothing = |_, _: &dyn Out| Ok(());
     let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: vec![], decoded_bytes: decoded_bytes(rank) };
-    let stage = |name, keyed, instances| Stage { name, keyed, instances };
+    let stage = |name, keyed, instances| Stage { name, op_class: "Calls", keyed, instances };
     let groups = (0..SPLITS / SPLITS_PER_GROUP).map(|group| (group * SPLITS_PER_GROUP, (group + 1) * SPLITS_PER_GROUP));
     Graph {
         splits: (0..SPLITS).map(split).collect(),
@@ -84,19 +84,13 @@ fn graph(fails_at: Option<u64>) -> Graph {
         closes: groups.clone().map(|(_, closes)| closes).collect(),
         state: groups.map(|(opens, closes)| StateCost { opens, closes, bytes: (STATE * OWNERS) as u64 }).collect(),
         fixed_bytes: memory::resident_bytes(),
-        outputs: 0,
+        outputs: vec![],
         store: Store::new(1),
     }
 }
 
-/// Bytes that are allocated now in blocks of 64 KiB and more.
-fn live_bytes() -> u64 {
-    allocator::reset_peak();
-    allocator::peak()
-}
-
-/// The largest resident size while `work` runs, from a sample every millisecond. Not `Report::peak_resident_bytes`,
-/// which macOS overstates for a graph like this one.
+/// The largest resident size while `work` runs, from a sample every millisecond. Not the record's
+/// `memory.resident_bytes`, which macOS overstates for a graph like this one.
 fn peak_resident_bytes<T>(work: impl FnOnce() -> T) -> (T, u64) {
     let is_over = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -119,16 +113,19 @@ fn resident_memory_stays_within_a_tenth_of_the_limit() {
     let limits = Limits { threads: THREADS, memory: LIMIT };
     let all: u64 = (0..SPLITS).map(decoded_bytes).sum();
     assert!(all > 5 * LIMIT, "{all}");
-    let before = live_bytes();
+    let before = allocator::live();
 
-    let (report, resident) = peak_resident_bytes(|| run(graph(None), limits, &mut || false).unwrap());
-    assert!(report.peak_paid_bytes <= LIMIT);
-    assert!(report.peak_live_bytes > LIMIT / 2, "the run used only {} bytes", report.peak_live_bytes);
-    assert!(resident > LIMIT / 2 && report.peak_resident_bytes > LIMIT / 2);
+    let ((result, record), resident) = peak_resident_bytes(|| run(graph(None), limits, &mut || false));
+    result.unwrap();
+    let [paid, live, recorded, unreturned] = ["paid", "live", "resident", "unreturned"]
+        .map(|of| record.gauge("run", &format!("memory.{of}_bytes")).unwrap());
+    assert!(paid.max <= LIMIT);
+    assert!(live.max > LIMIT / 2, "the run used only {} bytes", live.max);
+    assert!(resident > LIMIT / 2 && recorded.max > LIMIT / 2);
     assert!(resident <= LIMIT / 10 * 11, "{resident} bytes were resident");
-    assert!(report.waited_for_memory_seconds > 0.0);
-    assert_eq!((report.unreturned_bytes, live_bytes()), (0, before));
+    assert!(record.counter("run", "memory.wait_micros") > 0);
+    assert_eq!((unreturned.max, live.last, allocator::live()), (0, before, before));
 
-    let error = run(graph(Some(SPLITS / 2)), limits, &mut || false).unwrap_err();
-    assert_eq!((error.kind, live_bytes()), (ErrorKind::Data, before));
+    let error = run(graph(Some(SPLITS / 2)), limits, &mut || false).0.unwrap_err();
+    assert_eq!((error.kind, allocator::live()), (ErrorKind::Data, before));
 }

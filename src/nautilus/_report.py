@@ -1,7 +1,13 @@
 # Owner: package 2 (Python API and binding).
-"""What :func:`nautilus.run` returns. ``describe`` in ``native/nautilus-py/src/lib.rs`` fills it."""
+"""What :func:`nautilus.run` returns, made of what the run has recorded."""
 
-from typing import TypedDict
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    # They are the names of forms, which only the stub has.
+    from nautilus._native import Instance, Snapshot
 
 
 class Stage(TypedDict):
@@ -44,3 +50,43 @@ class Report(TypedDict):
     peak_live_bytes: int
     peak_resident_bytes: int
     unreturned_bytes: int
+
+
+def report_of(snapshot: Snapshot) -> Report:
+    """The figures of a run that is over."""
+    stages: dict[str, list[Instance]] = {}
+    for instance in snapshot["instances"]:
+        stages.setdefault(instance["operator_id"], []).append(instance)
+    (run,), (store,) = stages.pop("run"), stages.pop("store")
+
+    def count(instance: Instance, name: str) -> int:
+        return instance["counters"].get((name, ()), 0)
+
+    def peak(name: str) -> int:
+        return run["gauges"][name, ()][2]
+
+    def stage(instances: list[Instance]) -> Stage:
+        busy = [count(instance, "runtime.step_micros") / 1e6 for instance in instances]
+        calls = ("operator.batches_in", "operator.on_advance_calls")
+        return {
+            "instances": len(instances),
+            "calls": sum(count(instance, name) for instance in instances for name in calls),
+            "busy_seconds": sum(busy),
+            "busiest_seconds": max(busy),
+        }
+
+    return {
+        "seconds": snapshot["wall_micros"] / 1e6,
+        "threads": snapshot["threads"],
+        "stages": {name: stage(instances) for name, instances in stages.items()},
+        "reading_seconds": sum(count(scan, "io.wait_micros") for scan in stages["scan"]) / 1e6,
+        "splits": count(run, "run.splits_done"),
+        "advances": count(run, "run.advances"),
+        "waited_for_memory_seconds": count(run, "memory.wait_micros") / 1e6,
+        "requests": count(store, "io.requests"),
+        "bytes_read": count(store, "io.bytes_read"),
+        "peak_paid_bytes": peak("memory.paid_bytes"),
+        "peak_live_bytes": peak("memory.live_bytes"),
+        "peak_resident_bytes": peak("memory.resident_bytes"),
+        "unreturned_bytes": peak("memory.unreturned_bytes"),
+    }

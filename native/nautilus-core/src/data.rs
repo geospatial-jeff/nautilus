@@ -190,6 +190,12 @@ pub struct Strip<'a> {
 }
 
 impl Strip<'_> {
+    /// How many of the cells the filter keeps.
+    pub fn kept(&self) -> u64 {
+        // In bytes, of which a register holds many. The entries are 0 or 1, so 255 of them fit.
+        let count = |cells: &[u8]| cells.iter().sum::<u8>() as u64;
+        self.selected.map_or(self.cells.len() as u64, |cells| cells.chunks(u8::MAX as usize).map(count).sum())
+    }
     /// The place of the first cell in its block.
     pub fn first(&self) -> Shape {
         self.chunk.shape.place(self.cells.start).plus(&self.chunk.offset)
@@ -215,6 +221,17 @@ mod tests {
             }
             assert_eq!(next, shape.cells());
         }
+    }
+
+    #[test]
+    fn a_strip_counts_what_its_filter_keeps() {
+        let shape = Shape::new(&[STRIP_CELLS as u32]);
+        let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(1), shape, selected: None, columns: vec![] };
+        let strip = |selected| Strip { chunk: &chunk, cells: 0..1000, selected, columns: &[] };
+        assert_eq!(strip(None).kept(), 1000);
+        assert_eq!(strip(Some(&[1; 1000][..])).kept(), 1000);
+        let some: Vec<u8> = (0..1000).map(|cell| (cell % 7 == 0) as u8).collect();
+        assert_eq!(strip(Some(&some[..])).kept(), 143);
     }
 
     #[test]

@@ -12,15 +12,19 @@ mod names;
 pub mod order;
 pub mod planner;
 
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
+use arrow::array::RecordBatch;
 use nautilus_core::plan::{Constant, Plan};
+use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, Result};
-use nautilus_runtime::Graph;
+use nautilus_runtime::{Graph, GraphOutput};
 use nautilus_store::Store;
 
-pub use nautilus_runtime::{Limits, Report, StageReport};
+pub use nautilus_core::telemetry;
+pub use nautilus_runtime::{EVENT_LOG_CAPACITY, Limits, RecorderRegistry, Snapshot, Status};
 
 use memory::Need;
 use planner::Planned;
@@ -52,18 +56,27 @@ impl Options {
     }
 }
 
-/// Runs a plan document. `cancel` is called on this thread a few times a second, while headers are read and during the
-/// run. Once it has returned true it is not called again, and `run` returns an error of kind `Cancelled` with no output
-/// created.
+/// Runs a plan document and returns the table of each output that is collected. `cancel` is called on this thread a few
+/// times a second, while headers are read and during the run. Once it has returned true it is not called again, and
+/// `run` returns an error of kind `Cancelled` with no output created.
+///
+/// `registry` says what the run does and did, from the first header on, also when this returns an error. It must not
+/// have served another run.
 pub fn run(
     document: &str,
     constants: &[Constant],
     options: Options,
+    registry: &Arc<RecorderRegistry>,
     cancel: &mut dyn FnMut() -> bool,
-) -> Result<Report> {
-    let (store, limits) = (Store::new(REQUESTS), options.limits()?);
-    let planned = plan(document, constants, &store, limits, cancel)?;
-    execute(planned, store, limits, cancel)
+) -> Result<Vec<Option<RecordBatch>>> {
+    let limits = options.limits()?;
+    registry.begin(limits)?;
+    let store = Store::with_recorder(REQUESTS, registry.store());
+    let planned = plan(document, constants, &store, limits, cancel);
+    let result = planned.and_then(|planned| execute(planned, store, limits, registry, cancel));
+    // The runtime has said so already if it was reached.
+    registry.finish(result.as_ref().err());
+    result
 }
 
 /// What [`run`] would do with the same arguments, as text. Reads headers and footers but no data, and creates no
@@ -76,9 +89,16 @@ pub fn explain_with_cancel(
     options: Options,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<String> {
-    let (store, limits) = (Store::new(REQUESTS), options.limits()?);
+    let limits = options.limits()?;
+    let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
+    let store = Store::with_recorder(REQUESTS, recorder.clone());
     let planned = plan(document, constants, &store, limits, cancel)?;
-    explain::explain(&planned.physical, planned.leader, limits, store.traffic().requests)
+    explain::explain(&planned.physical, planned.leader, limits, headers(recorder.as_deref()))
+}
+
+/// Requests that were sent for headers, if the store has sent no others yet.
+fn headers(recorder: Option<&telemetry::StoreRecorder>) -> u64 {
+    recorder.map_or(0, |recorder| recorder.requests.value())
 }
 
 /// Plans on a second thread, so that this one can call the first back from a server that does not answer.
@@ -112,18 +132,30 @@ fn plan(
     })
 }
 
-fn execute(planned: Planned, store: Store, limits: Limits, cancel: &mut dyn FnMut() -> bool) -> Result<Report> {
+fn execute(
+    planned: Planned,
+    store: Store,
+    limits: Limits,
+    registry: &Arc<RecorderRegistry>,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<Vec<Option<RecordBatch>>> {
     let mut plan = planned.physical;
     // Measured now, so that the headers that were read and the plan itself are in it.
     let need = Need::of(&plan)?;
     need.check(limits.memory)?;
+    registry.opens(|| explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref())))?;
     for output in &mut plan.outputs {
         output.sink.open()?;
     }
-    let (outputs, closes) = (plan.outputs.len(), nautilus_operators::closing_ranks(&plan.outputs));
+    let output = |output: &nautilus_core::physical::PhysicalOutput| GraphOutput {
+        name: output.name.clone(),
+        groups: nautilus_operators::groups(output),
+    };
+    let outputs = plan.outputs.iter().map(output).collect();
+    let closes = nautilus_operators::closing_ranks(&plan.outputs);
     let stages =
         nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, plan.instances, plan.splits.len())?;
     let graph =
         Graph { splits: plan.splits, stages, closes, state: plan.state, fixed_bytes: need.fixed(), outputs, store };
-    nautilus_runtime::run(graph, limits, cancel)
+    nautilus_runtime::run(graph, limits, registry, cancel)
 }

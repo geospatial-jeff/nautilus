@@ -1,4 +1,5 @@
-//! Runs that end early: each ends soon, with the first error, and leaves no thread, no operator and no output.
+//! Runs that end early: each ends soon, with the first error, leaves no thread, no operator and no output, and hands over
+//! what was recorded until then.
 
 mod common;
 
@@ -7,10 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{Fault, How, Job, Order, Output, Visit, graph, jobs, lock, operator, server};
+use common::{Fault, How, Job, Order, Output, STAGES, Visit, graph, jobs, lock, operator, run, server};
 use nautilus_core::physical::StateCost;
+use nautilus_core::telemetry::{InstanceSnapshot, Value};
 use nautilus_core::{Error, ErrorKind, Out, Payload, ReadRange, To};
-use nautilus_runtime::{Graph, Limits, run};
+use nautilus_runtime::{Graph, Limits, RecorderRegistry, Snapshot, Status};
 use proptest::prelude::*;
 
 /// The tests of this file count the threads of the process, so they take turns.
@@ -58,24 +60,53 @@ fn assert_no_thread() {
     }
 }
 
+/// Checks that a record says of a run what its error says, and returns the recorder that it blames.
+fn blamed(record: &Snapshot, error: &Error) -> Option<(&'static str, usize)> {
+    let is_error = error.kind != ErrorKind::Cancelled;
+    assert_eq!(record.status, if is_error { Status::Failed } else { Status::Cancelled });
+    let last = record.events.iter().filter(|event| ["operator.error", "run.cancelled"].contains(&event.name));
+    let [last] = last.collect::<Vec<_>>()[..] else { panic!("{:?}", record.events) };
+    let count = |name| record.instances.iter().flat_map(|of| &of.counters).filter(|(n, ..)| *n == name).count();
+    assert_eq!((last.name == "operator.error", count("operator.errors")), (is_error, is_error as usize));
+    if !is_error {
+        return None;
+    }
+    assert!(last.fields.contains(&("message", Value::Text(error.message.clone()))), "{last:?}");
+    let is_blamed = |of: &&InstanceSnapshot| of.counters.iter().any(|(name, ..)| *name == "operator.errors");
+    let failed = record.instances.iter().find(is_blamed).unwrap();
+    assert_eq!(failed.operator_id, last.operator_id);
+    Some((failed.operator_id, failed.subtask_index))
+}
+
 /// Runs a job in which something goes wrong, by itself or because `cancel` says so, and returns how it ended.
 fn check(job: &Job, cancel: &mut dyn FnMut() -> bool) -> Option<Error> {
     let ((graph, ledger), start) = (job.graph(), Instant::now());
     // A run that hangs ends as cancelled, which is not the error that the caller expects.
     let mut cancel = || cancel() || start.elapsed() > Duration::from_secs(10);
-    let result = run(graph, Limits { threads: job.threads, memory: 1 << 30 }, &mut cancel);
+    let (result, record) = run(graph, Limits { threads: job.threads, memory: 1 << 30 }, &mut cancel);
     let failed = lock(&ledger).failed.unwrap_or(start);
     assert!(failed.elapsed() < Duration::from_secs(1), "ended {:?} after the fault", failed.elapsed());
     assert_no_thread();
     assert_eq!(Arc::strong_count(&ledger), 1, "an operator is left");
     assert!(!lock(&ledger).called_again);
     match result {
-        Ok(report) => {
-            job.check(&report, &ledger);
+        Ok(tables) => {
+            job.check(&tables, &record, &ledger);
             None
         }
         Err(error) => {
             assert_eq!(lock(&ledger).commits, 0, "{error}");
+            let place = job.fault.filter(|_| error.kind != ErrorKind::Cancelled);
+            assert_eq!(blamed(&record, &error), place.map(|fault| (STAGES[fault.stage], fault.instance)));
+            // The call that failed is counted too.
+            if let Some(Fault { stage, instance, after, .. }) = place {
+                let of = record.of(STAGES[stage]).nth(instance).unwrap();
+                let calls = of
+                    .counters
+                    .iter()
+                    .filter(|(name, ..)| ["operator.batches_in", "operator.on_advance_calls"].contains(name));
+                assert_eq!(calls.map(|(.., value)| value).sum::<u64>(), after as u64 + 1);
+            }
             Some(error)
         }
     }
@@ -165,10 +196,11 @@ fn a_request_to_stop_does_not_come_between_two_commits() {
     };
     let graph = graph(1, vec![], operator(|_, _| Ok(()), |_, _| Ok(())), vec![sink(), sink()]);
     let mut calls = 0;
-    let result = run(graph, Limits { threads: 1, memory: 1 << 20 }, &mut || {
+    let (result, record) = run(graph, Limits { threads: 1, memory: 1 << 20 }, &mut || {
         calls += 1;
         true
     });
+    assert_eq!(record.status, Status::Completed);
     assert_eq!((result.is_ok(), commits.load(SeqCst), calls), (true, 2, 1));
 }
 
@@ -177,8 +209,11 @@ fn a_cancel_that_panics_leaves_no_thread() {
     let _alone = alone();
     let (graph, ledger) = Job { delay_us: 20_000, ..job() }.graph();
     let limits = Limits { threads: 4, memory: 1 << 30 };
-    let result = catch_unwind(AssertUnwindSafe(|| run(graph, limits, &mut || panic!("the caller's fault"))));
+    let registry = RecorderRegistry::new(Default::default(), 10);
+    let mut cancel = || panic!("the caller's fault");
+    let result = catch_unwind(AssertUnwindSafe(|| nautilus_runtime::run(graph, limits, &registry, &mut cancel)));
     assert!(result.is_err());
+    assert_eq!(registry.snapshot().status, Status::Cancelled);
     assert_no_thread();
     assert_eq!((Arc::strong_count(&ledger), lock(&ledger).commits), (1, 0));
 }
@@ -186,7 +221,9 @@ fn a_cancel_that_panics_leaves_no_thread() {
 fn error_of(graph: Graph, memory: u64, cancel: &mut dyn FnMut() -> bool) -> Error {
     let start = Instant::now();
     let mut cancel = || cancel() || start.elapsed() > Duration::from_secs(5);
-    let error = run(graph, Limits { threads: 2, memory }, &mut cancel).unwrap_err();
+    let (result, record) = run(graph, Limits { threads: 2, memory }, &mut cancel);
+    let error = result.unwrap_err();
+    blamed(&record, &error);
     assert_no_thread();
     error
 }

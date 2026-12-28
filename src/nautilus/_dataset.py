@@ -33,7 +33,7 @@ from nautilus._expr import (
     type_of,
     type_of_aggregate,
 )
-from nautilus._report import Report
+from nautilus._report import Report, report_of
 
 _VERSION = 1
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
@@ -467,8 +467,10 @@ def explain(
 def _run(
     outputs: Sequence[Output], *, threads: int | None, memory: int | str | None
 ) -> tuple[list[pa.Table], Report]:
-    tables, report = _native.run(*_plan(outputs), threads, _bytes(memory))
-    return [pa.table(table) for table in tables if table is not None], report
+    registry = _native.RecorderRegistry()
+    tables = _native.run(*_plan(outputs), threads, _bytes(memory), registry)
+    found = [pa.table(table) for table in tables if table is not None]
+    return found, report_of(registry.snapshot())
 
 
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:

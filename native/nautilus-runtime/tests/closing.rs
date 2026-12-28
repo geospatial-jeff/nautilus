@@ -6,19 +6,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-use common::{Job, graph, jobs, operator, server};
+use common::{Job, graph, jobs, operator, run, server};
+use nautilus_core::telemetry::{Tier, Value};
 use nautilus_core::{ErrorKind, Lease, Native, Out, Payload, ReadRange, Split, Stage, State, To};
-use nautilus_runtime::{Graph, Limits, run};
+use nautilus_runtime::{Graph, Limits, RecorderRegistry};
 use nautilus_store::Store;
 use proptest::prelude::*;
 
 /// Runs a job that must succeed. A run that hangs is cancelled, and that is an error.
 fn check(job: &Job, memory: u64) {
     let ((graph, ledger), start) = (job.graph(), Instant::now());
-    let report = run(graph, Limits { threads: job.threads, memory }, &mut || start.elapsed() > Duration::from_secs(10));
-    let report = report.unwrap_or_else(|error| panic!("{error}"));
-    assert!(report.peak_paid_bytes <= memory);
-    job.check(&report, &ledger);
+    let limits = Limits { threads: job.threads, memory };
+    let (tables, record) = run(graph, limits, &mut || start.elapsed() > Duration::from_secs(10));
+    let tables = tables.unwrap_or_else(|error| panic!("{error}"));
+    assert!(record.gauge("run", "memory.paid_bytes").unwrap().max <= memory);
+    job.check(&tables, &record, &ledger);
 }
 
 proptest! {
@@ -36,7 +38,7 @@ proptest! {
     fn one_byte_less_than_the_smallest_limit_is_refused(job in jobs()) {
         prop_assume!(job.smallest_limit() > 0);
         let limits = Limits { threads: job.threads, memory: job.smallest_limit() - 1 };
-        let error = run(job.graph().0, limits, &mut || false).unwrap_err();
+        let error = run(job.graph().0, limits, &mut || false).0.unwrap_err();
         prop_assert_eq!(error.kind, ErrorKind::Memory);
         prop_assert!(error.message.contains("open state"), "{}", error);
     }
@@ -79,7 +81,7 @@ fn a_burst_of_short_frames_loses_none() {
         Ok(())
     };
     let split = |item| Split { item, blocks: vec![0], reads: vec![], decoded_bytes: 1 };
-    let stage = |name, keyed, instances| Stage { name, keyed, instances };
+    let stage = |name, keyed, instances| Stage { name, op_class: "Calls", keyed, instances };
     let graph = Graph {
         splits: (0..SPLITS as u32).map(split).collect(),
         stages: vec![
@@ -91,17 +93,19 @@ fn a_burst_of_short_frames_loses_none() {
         closes: (1..SPLITS).step_by(7).collect(),
         state: vec![],
         fixed_bytes: 0,
-        outputs: 0,
+        outputs: vec![],
         store: Store::new(1),
     };
     let start = Instant::now();
     let limits = Limits { threads: 12, memory: 500 };
-    let report = run(graph, limits, &mut || start.elapsed() > Duration::from_secs(60)).unwrap();
+    let (result, record) = run(graph, limits, &mut || start.elapsed() > Duration::from_secs(60));
+    result.unwrap();
     assert_eq!(sum.load(SeqCst), SPLITS * (SPLITS - 1) / 2);
-    let calls: Vec<_> = report.stages.iter().map(|stage| stage.calls).collect();
+    let received = ["scan", "state", "encode", "sink"].map(|stage| record.counter(stage, "operator.batches_in"));
     // Each instance is told every advance of its stage, and an owner sends one payload for each.
-    let told: Vec<_> = calls.iter().zip([SPLITS, SPLITS, 0, 0]).map(|(calls, payloads)| calls - payloads).collect();
-    assert!(told[1] >= 5 && told[1] % 5 == 0, "{calls:?}");
+    let told = record.counter("state", "operator.on_advance_calls");
+    assert_eq!(received, [SPLITS, SPLITS, told, told]);
+    assert!(told >= 5 && told % 5 == 0, "{told}");
 }
 
 /// Longer than the reader waits before it asks whether any bytes can still come back.
@@ -112,17 +116,26 @@ fn the_reader_waits_for_a_slow_split() {
         Ok(())
     };
     let graph = graph(3, vec![], operator(slow, |_, _| Ok(())), vec![]);
-    let report = run(graph, Limits { threads: 2, memory: 100 }, &mut || false).unwrap();
-    assert!(report.waited_for_memory_seconds > 0.3, "{}", report.waited_for_memory_seconds);
-    // It is told to advance once.
-    assert_eq!((report.stages[0].calls, report.advances), (4, 1));
-    assert!(report.stages[0].busiest_seconds >= 0.6);
+    let (result, record) = run(graph, Limits { threads: 2, memory: 100 }, &mut || false);
+    result.unwrap();
+    let waited = record.counter("run", "memory.wait_micros");
+    assert!(waited > 300_000, "{waited}");
+    assert_eq!(record.events.iter().filter(|event| event.name == "memory.waited").count(), 2);
+    let calls = ["operator.batches_in", "operator.on_advance_calls"].map(|name| record.counter("scan", name));
+    assert_eq!((calls, record.counter("run", "run.advances")), ([3, 1], 1));
+    assert!(record.counter("scan", "runtime.step_micros") >= 600_000);
 }
 
 #[test]
-fn a_request_that_is_sent_again_is_counted() {
+fn a_request_that_fails_and_is_sent_again_is_counted() {
     let reads = vec![ReadRange::part(server::busy_once(), 0..10)];
     let graph = graph(1, reads, operator(|_, _| Ok(()), |_, _| Ok(())), vec![]);
-    let report = run(graph, Limits { threads: 1, memory: 1000 }, &mut || false).unwrap();
-    assert_eq!((report.requests, report.repeated_requests, report.bytes_read), (2, 1, 10));
+    let registry = RecorderRegistry::new(Tier::CountersPlusEvents, 10);
+    let graph = Graph { store: Store::with_recorder(4, registry.store()), ..graph };
+    nautilus_runtime::run(graph, Limits { threads: 1, memory: 1000 }, &registry, &mut || false).unwrap();
+    let record = registry.snapshot();
+    let names = ["io.requests", "io.requests_repeated", "io.requests_failed", "io.bytes_read"];
+    assert_eq!(names.map(|name| record.counter("store", name)), [2, 1, 1, 10]);
+    let repeated = record.events.iter().find(|event| event.name == "request.repeated").unwrap();
+    assert_eq!((repeated.operator_id, &repeated.fields[1]), ("store", &("attempt", Value::Number(2))));
 }
