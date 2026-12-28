@@ -1,6 +1,7 @@
 //! The loops, one operation each. All slices of a call have the same length unless it says otherwise.
 //!
-//! Every loop is written without a branch on the cells, so that the compiler turns it into vector instructions.
+//! No loop but the search in a long list branches on a cell, so that the compiler can turn it into vector instructions.
+//! `benches/ndvi.rs` shows when one of those that NDVI needs has lost them.
 
 use nautilus_core::plan::BinaryOp;
 use nautilus_core::{Column, Native, Shape, Values, each_type};
