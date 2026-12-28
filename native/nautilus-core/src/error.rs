@@ -24,6 +24,19 @@ pub enum ErrorKind {
     Internal,
 }
 
+impl ErrorKind {
+    /// The name of the Python exception, for the record of a run.
+    pub fn exc_type(self) -> &'static str {
+        match self {
+            ErrorKind::Invalid | ErrorKind::Data => "ValueError",
+            ErrorKind::Unsupported => "NotImplementedError",
+            ErrorKind::Io => "OSError",
+            ErrorKind::Memory => "MemoryError",
+            ErrorKind::Cancelled | ErrorKind::Internal => "RuntimeError",
+        }
+    }
+}
+
 /// An error with a text that names what the user can act on: the file, the column, the sizes.
 #[derive(Clone, Debug)]
 pub struct Error {

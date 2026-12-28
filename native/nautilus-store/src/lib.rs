@@ -18,6 +18,9 @@
 //!
 //! Only `http://`, `https://` and local files can be read, and only local folders can be listed. Other addresses are
 //! refused by name.
+//!
+//! A store records every request in the [`StoreRecorder`] that it was made with, if it was made with one: here is the
+//! one place that sends requests, so nobody else has to count them.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -26,13 +29,14 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::future::{Either, select, try_join_all};
 use futures::stream::StreamExt;
+use nautilus_core::telemetry::{StoreRecorder, Tier};
 use nautilus_core::{Error, Fetch, ReadRange, Result};
 use object_store::client::{HttpError, HttpErrorKind};
 use object_store::http::HttpBuilder;
@@ -59,22 +63,10 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// What one open request takes in buffers of the connection. Measured with 96 requests of 6 to 12 MB.
 pub const BYTES_PER_REQUEST: u64 = 1_500_000;
 
-/// What a store has done, for the report.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Traffic {
-    /// Requests sent, after joining and with those that were sent again. Local reads do not count.
-    pub requests: u64,
-    /// Requests that were sent again because the attempt before had failed.
-    pub repeated: u64,
-    /// Bytes received or read.
-    pub bytes: u64,
-}
-
 /// See the crate's documentation. Dropping it ends its threads and every request that is still open.
 pub struct Store {
     remote: Arc<Remote>,
     io: OnceLock<Runtime>,
-    bytes_read: AtomicU64,
 }
 
 struct Remote {
@@ -84,9 +76,7 @@ struct Remote {
     first_wait: Duration,
     is_stopped: AtomicBool,
     stop: Notify,
-    requests: AtomicU64,
-    repeated: AtomicU64,
-    bytes: AtomicU64,
+    recorder: Option<Arc<StoreRecorder>>,
 }
 
 /// One request and which of the caller's reads it answers.
@@ -97,12 +87,25 @@ struct Joined {
 }
 
 impl Store {
-    /// A store that keeps at most `requests` requests open.
+    /// A store that keeps at most `requests` requests open and records nothing.
     pub fn new(requests: usize) -> Store {
-        Store::with_waits(requests, PATIENCE, FIRST_WAIT)
+        Store::with_recorder(requests, None)
     }
 
-    fn with_waits(requests: usize, patience: Duration, first_wait: Duration) -> Store {
+    /// One that records what it does.
+    pub fn with_recorder(requests: usize, recorder: Option<Arc<StoreRecorder>>) -> Store {
+        Store::with_waits(requests, PATIENCE, FIRST_WAIT, recorder)
+    }
+
+    fn with_waits(
+        requests: usize,
+        patience: Duration,
+        first_wait: Duration,
+        recorder: Option<Arc<StoreRecorder>>,
+    ) -> Store {
+        if let Some(recorder) = &recorder {
+            recorder.capacity.set(requests.max(1) as u64);
+        }
         let remote = Remote {
             slots: Semaphore::new(requests.max(1)),
             clients: Mutex::default(),
@@ -110,11 +113,9 @@ impl Store {
             first_wait,
             is_stopped: AtomicBool::new(false),
             stop: Notify::new(),
-            requests: AtomicU64::new(0),
-            repeated: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
+            recorder,
         };
-        Store { remote: Arc::new(remote), io: OnceLock::new(), bytes_read: AtomicU64::new(0) }
+        Store { remote: Arc::new(remote), io: OnceLock::new() }
     }
 
     /// Whether an address names a local file.
@@ -144,8 +145,10 @@ impl Store {
             let range = read.range.clone().map_or(0..size, |range| range.start.min(size)..range.end.min(size));
             let mut bytes = vec![0; (range.end - range.start) as usize];
             file.read_exact_at(&mut bytes, range.start).map_err(failed)?;
-            self.bytes_read.fetch_add(bytes.len() as u64, Relaxed);
             answers.push(Bytes::from(bytes));
+        }
+        if let Some(recorder) = &self.remote.recorder {
+            recorder.bytes_read.add(answers.iter().map(|bytes| bytes.len() as u64).sum());
         }
         Ok(answers)
     }
@@ -163,15 +166,6 @@ impl Store {
     pub fn stop(&self) {
         self.remote.is_stopped.store(true, SeqCst);
         self.remote.stop.notify_waiters();
-    }
-
-    /// What has been read so far.
-    pub fn traffic(&self) -> Traffic {
-        Traffic {
-            requests: self.remote.requests.load(Relaxed),
-            repeated: self.remote.repeated.load(Relaxed),
-            bytes: self.remote.bytes.load(Relaxed) + self.bytes_read.load(Relaxed),
-        }
     }
 
     fn io(&self) -> Result<&Runtime> {
@@ -309,12 +303,13 @@ impl Remote {
         let _slot = self.slots.acquire().await.map_err(|_| Error::internal("the store is closed"))?;
         let mut wait = self.first_wait;
         for attempt in 1.. {
-            self.requests.fetch_add(1, Relaxed);
-            let failure = match self.attempt(&*client, &key, request.range.clone()).await {
-                Ok(bytes) => {
-                    self.bytes.fetch_add(bytes.len() as u64, Relaxed);
-                    return Ok(bytes);
-                }
+            let sent = self.recorder.as_deref().map(Sent::new);
+            let answer = self.attempt(&*client, &key, request.range.clone()).await;
+            if let Some(sent) = sent {
+                sent.ended(&answer);
+            }
+            let failure = match answer {
+                Ok(bytes) => return Ok(bytes),
                 Err(failure) => failure,
             };
             if !failure.can_pass {
@@ -328,7 +323,17 @@ impl Remote {
             let random = RandomState::new().hash_one(attempt) as u32 as f64 / u32::MAX as f64;
             sleep(wait.mul_f64(0.5 + random / 2.)).await;
             wait *= 2;
-            self.repeated.fetch_add(1, Relaxed);
+            if let Some(recorder) = &self.recorder {
+                recorder.repeated.add(1);
+                recorder.event(Tier::CountersPlusEvents, "request.repeated", || {
+                    let object = (*request.object).into();
+                    vec![
+                        ("object", object),
+                        ("attempt", (attempt as u64 + 1).into()),
+                        ("reason", failure.message.into()),
+                    ]
+                });
+            }
         }
         unreachable!("the last attempt returns")
     }
@@ -370,6 +375,31 @@ impl Remote {
             return Err(Failure::passing(format!("the answer has {} bytes in place of {size}", all.len())));
         }
         Ok(all)
+    }
+}
+
+/// A request that is under way. Also one that is given up in the middle, because the run ends, is no longer in flight.
+struct Sent<'a>(&'a StoreRecorder, Instant);
+
+impl<'a> Sent<'a> {
+    fn new(recorder: &'a StoreRecorder) -> Self {
+        recorder.requests.add(1);
+        recorder.in_flight.add(1);
+        Sent(recorder, Instant::now())
+    }
+
+    fn ended(self, answer: &std::result::Result<Bytes, Failure>) {
+        self.0.request_micros.observe(self.1.elapsed().as_micros() as u64);
+        match answer {
+            Ok(bytes) => self.0.bytes_read.add(bytes.len() as u64),
+            Err(_) => self.0.failed.add(1),
+        }
+    }
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.sub(1);
     }
 }
 
@@ -443,6 +473,9 @@ fn join(reads: &[ReadRange]) -> Vec<Joined> {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use nautilus_core::telemetry::{EventLog, Value};
 
     use super::*;
 
@@ -574,12 +607,20 @@ mod tests {
         for (number, fault) in faults.into_iter().enumerate() {
             // The first two attempts fail, and the reads after them do not.
             let server = Server::start(move |request| if request < 2 { fault } else { Fault::None });
-            let store = Store::with_waits(4, SHORT, FIRST_WAIT);
+            let log = Arc::new(EventLog::new(Tier::CountersPlusEvents, 10));
+            let recorder = Arc::new(StoreRecorder::new(log.clone()));
+            let store = Store::with_waits(4, SHORT, FIRST_WAIT, Some(recorder.clone()));
             let reads = [server.part(0..50_000), server.part(50_010..100_000)];
             let found = store.read(&reads).unwrap();
             assert_eq!((&found[0][..], &found[1][..]), (&body()[..50_000], &body()[50_010..]), "fault {number}");
-            let traffic = store.traffic();
-            assert_eq!((traffic.requests, traffic.repeated, traffic.bytes), (3, 2, 100_000), "fault {number}");
+            let StoreRecorder { requests, repeated, failed, bytes_read, .. } = &*recorder;
+            let counted = [requests, repeated, failed, bytes_read].map(|counter| counter.value());
+            assert_eq!(counted, [3, 2, 2, 100_000], "fault {number}");
+            assert_eq!(recorder.request_micros.data().unwrap().count, 3);
+            assert_eq!(recorder.in_flight.data().map(|level| (level.last, level.max)), Some((0, 1)));
+            let (events, _) = log.events();
+            assert_eq!(events.len(), 2);
+            assert_eq!((events[1].name, &events[1].fields[1].1), ("request.repeated", &Value::Number(3)));
             // An object read as a whole takes the same way.
             let whole = ReadRange { object: (*server.address).into(), range: None, size: 100_000 };
             assert_eq!(store.read(&[whole]).unwrap()[0], body());
@@ -603,7 +644,7 @@ mod tests {
     #[test]
     fn a_failure_that_stays_ends_after_the_last_attempt() {
         let server = Server::start(|_| Fault::Status(503));
-        let store = Store::with_waits(1, SHORT, Duration::from_millis(1));
+        let store = Store::with_waits(1, SHORT, Duration::from_millis(1), None);
         let error = store.read(&[server.part(0..10)]).unwrap_err();
         assert!(error.message.contains("503") && error.message.ends_with("(8 attempts)"), "{error}");
         assert_eq!(server.requests.load(Relaxed), ATTEMPTS as u64);

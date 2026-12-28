@@ -15,10 +15,22 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, UInt64Array};
 use nautilus_core::physical::StateCost;
+use nautilus_core::telemetry::Tier;
 use nautilus_core::*;
-use nautilus_runtime::{Graph, Report};
+use nautilus_runtime::{Graph, GraphOutput, Limits, RecorderRegistry, Snapshot, Status};
 use nautilus_store::Store;
 use proptest::prelude::*;
+
+/// What the sinks of a run published.
+pub type Tables = Vec<Option<RecordBatch>>;
+
+/// Runs a graph with everything recorded, and returns the record with the result.
+pub fn run(graph: Graph, limits: Limits, cancel: &mut dyn FnMut() -> bool) -> (Result<Tables>, Snapshot) {
+    // So few events that the allocator, which counts large blocks, does not see the log.
+    let registry = RecorderRegistry::new(Tier::Full, 100);
+    let result = nautilus_runtime::run(graph, limits, &registry, cancel);
+    (result, registry.snapshot())
+}
 
 /// What an output does with its values in a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,9 +203,9 @@ impl Job {
             calls: 0,
             held: vec![BTreeMap::new(); self.outputs.len()],
         };
-        let names = ["scan", "one", "two", "three", "four", "five", "six"];
         let stages = (0..=self.sink()).map(|stage| Stage {
-            name: names[stage],
+            name: STAGES[stage],
+            op_class: "Node",
             keyed: stage == self.sink() || (stage > 0 && self.middle[stage - 1].0),
             instances: (0..self.instances(stage)).map(|number| Box::new(node(stage, number)) as _).collect(),
         });
@@ -203,17 +215,17 @@ impl Job {
             closes: spans.iter().flat_map(|spans| spans.values().map(|(_, closes)| *closes)).collect(),
             state: self.state(),
             fixed_bytes: self.fixed_bytes,
-            outputs: self.outputs.len(),
+            outputs: vec![GraphOutput::default(); self.outputs.len()],
             store: Store::new(self.remote.unwrap_or(1)),
         };
         (graph, ledger)
     }
 
-    /// Checks that every value is in the result of its group once and nothing else is, and that nothing is left over.
-    pub fn check(&self, report: &Report, ledger: &Mutex<Ledger>) {
-        assert_eq!(report.unreturned_bytes, 0);
-        assert_eq!(report.splits, self.splits);
-        for (output, table) in report.tables.iter().enumerate() {
+    /// Checks that every value is in the result of its group once and nothing else is, that nothing is left over, and
+    /// that the record says the same.
+    pub fn check(&self, tables: &Tables, record: &Snapshot, ledger: &Mutex<Ledger>) {
+        self.check_record(record);
+        for (output, table) in tables.iter().enumerate() {
             let table = table.as_ref().expect("a table per output");
             let column = |at: usize| table.column(at).as_any().downcast_ref::<UInt64Array>().unwrap().values().to_vec();
             let mut found: Vec<_> = column(1).into_iter().zip(column(0)).collect();
@@ -226,8 +238,38 @@ impl Job {
         assert!(ledger.under_way.is_empty() && ledger.splits.is_empty());
         assert_eq!(ledger.commits, self.outputs.len());
         assert!(ledger.advanced.iter().flatten().all(|mark| *mark == Some(self.splits as Rank)));
+        let instances = |stage| record.of(STAGES[stage]).count();
+        assert!((0..=self.sink()).all(|stage| instances(stage) == self.instances(stage)));
+        assert_eq!(self.sum(record, "operator.batches_in"), ledger.sent + self.splits as u64);
+    }
+
+    /// The sum of a counter over all stages.
+    fn sum(&self, record: &Snapshot, name: &str) -> u64 {
+        (0..=self.sink()).map(|stage| record.counter(STAGES[stage], name)).sum()
+    }
+
+    /// Checks what holds in the record of every run that has succeeded.
+    fn check_record(&self, record: &Snapshot) {
+        let splits = self.splits as u64;
+        assert_eq!(record.status, Status::Completed);
+        assert_eq!(record.gauge("run", "memory.unreturned_bytes").unwrap().last, 0);
+        assert_eq!(record.gauge("run", "run.splits_total").unwrap().last, splits);
+        assert_eq!(["run.splits_admitted", "run.splits_done"].map(|name| record.counter("run", name)), [splits; 2]);
+        assert_eq!(record.gauge("run", "state.groups_open").unwrap().last, self.state().len() as u64);
+        // A split comes from the reader, and all else from an operator.
+        assert_eq!(self.sum(record, "operator.batches_in"), self.sum(record, "operator.batches_out") + splits);
+        assert_eq!(self.sum(record, "operator.errors"), 0);
+        let queues = record.of("run").flat_map(|run| &run.gauges).filter(|(name, ..)| *name == "edge.queue_depth");
+        assert!(queues.map(|(.., depth)| depth).all(|depth| depth.last == 0));
+        assert_eq!(
+            record.events.len() as u64 + record.events_dropped,
+            1 + splits + record.counter("run", "memory.waits")
+        );
     }
 }
+
+/// The names of the stages of a [`Job`], of which it uses the first.
+pub const STAGES: [&str; 7] = ["scan", "one", "two", "three", "four", "five", "six"];
 
 /// An operator made of two functions.
 struct Calls<D, A>(D, A);
@@ -255,9 +297,9 @@ pub fn operator(
 /// A scan, and sinks if there are any, over splits that read `reads`.
 pub fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sinks: Vec<Box<dyn Operator>>) -> Graph {
     let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: reads.clone(), decoded_bytes: 100 };
-    let mut stages = vec![Stage { name: "scan", instances: vec![scan], keyed: false }];
+    let mut stages = vec![Stage { name: "scan", op_class: "Scan", instances: vec![scan], keyed: false }];
     if !sinks.is_empty() {
-        stages.push(Stage { name: "sink", instances: sinks, keyed: true });
+        stages.push(Stage { name: "sink", op_class: "Sink", instances: sinks, keyed: true });
     }
     Graph {
         splits: (0..splits).map(split).collect(),
@@ -265,7 +307,7 @@ pub fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sink
         closes: Default::default(),
         state: vec![],
         fixed_bytes: 0,
-        outputs: 0,
+        outputs: vec![],
         store: Store::new(4),
     }
 }

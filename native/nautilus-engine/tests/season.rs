@@ -11,10 +11,10 @@ use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{Float64Type, Int32Type, Int64Type};
 use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
-use nautilus_engine::{Options, run};
+use nautilus_engine::{Options, Snapshot, run};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use common::{Random, document, tiff};
+use common::{Random, document, registry, tiff};
 
 /// Tiles of red and nir; those of scl are half as wide.
 const TILE: usize = 32;
@@ -26,6 +26,12 @@ const WINDOW: [usize; 4] = [TILE, TILE, 2 * TILE, 2 * TILE];
 fn chunk(group: &Path, array: &str, month: usize, [row, column]: [usize; 2], bytes: usize) -> Vec<u8> {
     let stored = fs::read(group.join(format!("{array}/c/{month}/{row}/{column}"))).unwrap();
     zstd::bulk::decompress(&stored, bytes).unwrap()
+}
+
+/// The sums of a counter over the instances of a stage, for each of the two outputs.
+fn of_outputs(record: &Snapshot, stage: &str, name: &str) -> [u64; 2] {
+    let counters = || record.of(stage).flat_map(|of| &of.counters).filter(|(found, ..)| *found == name);
+    ["0", "1"].map(|output| counters().filter(|(_, labels, _)| labels[0].1 == output).map(|(.., value)| value).sum())
 }
 
 #[test]
@@ -94,8 +100,22 @@ fn equals_a_loop_over_all_pixels() {
         plan["outputs"][0]["sink"]["write_zarr"]["path"] = group.to_str().into();
         plan["outputs"][1]["sink"]["write_parquet"]["path"] = file.to_str().into();
         let options = Options { threads: Some(threads), memory: None };
-        let report = run(&plan.to_string(), &constants, options, &mut || false).unwrap();
-        assert_eq!(report.unreturned_bytes, 0);
+        let registry = registry();
+        run(&plan.to_string(), &constants, options, &registry, &mut || false).unwrap();
+        let record = registry.snapshot();
+        let last = |name| record.gauge("run", name).unwrap().last;
+        assert_eq!((last("memory.unreturned_bytes"), last("state.groups_open")), (0, 0));
+        assert_eq!(record.counter("scan", "operator.rows_in"), (scenes.len() * rows * columns) as u64);
+        // The number of groups is per block for the months.
+        let (months, cells) = (monthly.len() as u64, (rows * columns) as u64);
+        // The filter of both outputs is the same. That some pixels are in no field shows only in the groups.
+        let kept: u64 = monthly.values().flatten().map(|cell| cell.1 as u64).sum();
+        assert_eq!(of_outputs(&record, "scan", "output.rows_kept"), [kept; 2]);
+        assert_eq!(of_outputs(&record, "sink", "output.rows_written"), [months * cells, weekly.len() as u64]);
+        let weeks = scenes.iter().map(|scene| scene.1).collect::<std::collections::BTreeSet<_>>().len() as u64;
+        assert_eq!(of_outputs(&record, "state", "output.groups_closed"), [months * 4, weeks]);
+        let files = fs::metadata(&file).unwrap().len();
+        assert_eq!(of_outputs(&record, "sink", "output.bytes_written")[1], files);
 
         let attributes: serde_json::Value =
             serde_json::from_slice(&fs::read(group.join("zarr.json")).unwrap()).unwrap();
@@ -167,7 +187,7 @@ fn groups_are_in_rising_order_although_the_newest_scene_is_listed_first() {
         "outputs": [{"input": 1, "sink": {"write_zarr": {"path": group}}}]
     });
     let options = Options { threads: Some(4), memory: None };
-    run(&plan.to_string(), &[Constant::Table(table)], options, &mut || false).unwrap();
+    run(&plan.to_string(), &[Constant::Table(table)], options, &registry(), &mut || false).unwrap();
 
     let metadata: serde_json::Value = serde_json::from_slice(&fs::read(group.join("zarr.json")).unwrap()).unwrap();
     assert_eq!(metadata["attributes"]["year"], serde_json::json!([2023, 2023, 2024]));

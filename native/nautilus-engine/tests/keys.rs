@@ -8,7 +8,7 @@ use std::path::Path;
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Float64Type, Int64Type};
-use common::{Files, Random, plan, zarr};
+use common::{Files, Random, plan, registry, zarr};
 use nautilus_core::physical::KeyLayout;
 use nautilus_engine::{Options, run};
 use serde_json::{Value, json};
@@ -138,8 +138,8 @@ fn tables_equal_a_loop_over_all_cells() {
         for threads in [1, 4] {
             let document = input.document(keys, json!("collect")).to_string();
             let options = Options { threads: Some(threads), memory: None };
-            let report = run(&document, &[], options, &mut || false).unwrap();
-            let table = report.tables[0].as_ref().unwrap();
+            let tables = run(&document, &[], options, &registry(), &mut || false).unwrap();
+            let table = tables[0].as_ref().unwrap();
             assert_eq!(rows(table, keys), input.expected(keys), "{keys:?} on {threads} threads");
         }
     }
@@ -151,7 +151,7 @@ fn the_sum_over_time_is_an_array_although_the_dimensions_have_coordinates() {
     let input = Input::new();
     let out = input.folder.path().join("out.zarr");
     let document = input.document(&["longitude", "latitude"], json!({"write_zarr": {"path": out}})).to_string();
-    run(&document, &[], Options { threads: Some(4), memory: None }, &mut || false).unwrap();
+    run(&document, &[], Options { threads: Some(4), memory: None }, &registry(), &mut || false).unwrap();
 
     let expected = input.expected(&["latitude", "longitude"]);
     let (_, latitudes) = &input.along["latitude"];
