@@ -1320,7 +1320,6 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "nautilus-core",
- "proptest",
 ]
 
 [[package]]
