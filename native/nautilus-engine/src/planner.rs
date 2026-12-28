@@ -21,7 +21,7 @@ use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, Sin
 use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files};
-use nautilus_zarr::GroupWriter;
+use nautilus_zarr::{Group, GroupWriter};
 
 use crate::names::{self, Grouping, Meaning, Names};
 use crate::order::{self, Leader};
@@ -93,7 +93,7 @@ fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch)
     Ok(match node {
         Node::ReadParquet { path } => whole(Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?)),
         Node::ReadZarr { path, missing } => {
-            whole(Arc::new(crate::until::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?))
+            whole(Arc::new(Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?))
         }
         Node::ReadCog { items, bands, window, align_to } => {
             let Some(Constant::Table(items)) = constants.get(*items) else {
