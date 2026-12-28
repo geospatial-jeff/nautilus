@@ -116,8 +116,10 @@ into 3 partial results, one per station. With a million rows the scan does most 
 input and adds it up. Reading telemetry like this is how you tune a pipeline; the
 [telemetry reference](telemetry-reference.md) lists every metric.
 
-`report.to_markdown()` is a digest of all of this to hand to a coding agent, and `report.to_json()` is the full
-report, which explains every metric in it. For the rows and the report of one run call `means.run()` in place of
+From the command line, `nautilus run jobs:means --show markdown` runs the function `means` of `jobs.py` and prints
+a digest of all of this; the [CLI reference](cli-reference.md) has every command. In Python the digest is
+`report.to_markdown()`, which is meant for a coding agent, and `report.to_json()` is the full report, with the
+meaning of every metric in it. For the rows and the report of one run call `means.run()` in place of
 `means.collect()`. An output never replaces a file, so delete `means.parquet` before you run this again.
 
 ## Next

@@ -22,9 +22,9 @@ Each entry gives what the metric measures, its unit and tier, and the metrics it
 | `io.requests_failed` | counter | count | COUNTERS | sum |  | Requests that ended without their bytes, whether they were repeated or not. | io.requests, io.requests_repeated |  |
 | `io.requests_repeated` | counter | count | COUNTERS | sum |  | Requests sent again after an attempt that failed. | io.requests, io.requests_failed |  |
 | `io.wait_micros` | counter | microseconds | COUNTERS | sum |  | Wall time the scan spent reading local files. What comes from a server is read by other threads, and io.request_micros times it. | runtime.step_micros, io.bytes_read |  |
-| `memory.live_bytes` | gauge | bytes | COUNTERS | max |  | What the engine has allocated, in blocks of 64 KiB and more. | memory.paid_bytes |  |
+| `memory.live_bytes` | gauge | bytes | COUNTERS | max |  | What the engine has allocated, in blocks of 64 KiB and more. The least is not measured: min is the level at the snapshot. | memory.paid_bytes |  |
 | `memory.paid_bytes` | gauge | bytes | COUNTERS | max |  | What is reserved under the memory limit: fixed buffers, what the process held before the run, the splits under way and open state. The reader admits a split only if it fits. | memory.wait_micros, memory.resident_bytes |  |
-| `memory.resident_bytes` | gauge | bytes | COUNTERS | max |  | Memory of the whole process as the operating system counts it, the Python interpreter included. Its max is the most the process ever had, which can be from before the run. | memory.paid_bytes, process.rss_bytes |  |
+| `memory.resident_bytes` | gauge | bytes | COUNTERS | max |  | Memory of the whole process as the operating system counts it, the Python interpreter included. Its max is the most the process ever had, which can be from before the run. The least is not measured: min is the level at the snapshot. | memory.paid_bytes, process.rss_bytes |  |
 | `memory.unreturned_bytes` | gauge | bytes | COUNTERS | last |  | Bytes reserved during the run and not given back at its end. 0 in every completed run; the engine checks itself with it. | memory.paid_bytes |  |
 | `memory.wait_micros` | counter | microseconds | COUNTERS | sum |  | Time the reader held back the next split because it did not fit into the memory limit. The reader is the only part of the engine that waits for memory; the threads go on with what was admitted. | memory.waits, memory.paid_bytes, edge.queue_depth |  |
 | `memory.waits` | counter | count | COUNTERS | sum |  | How often the reader held back a split for memory. | memory.wait_micros |  |
@@ -62,7 +62,7 @@ Each entry gives what the metric measures, its unit and tier, and the metrics it
 
 | name | tier | fields | meaning |
 |---|---|---|---|
-| `group.closed` | COUNTERS_PLUS_EVENTS | output, group, key, block, split | The state of a group was turned into a result, because every split up to the one given is done. key has the values of the group; block is there if the state is kept per block. |
+| `group.closed` | COUNTERS_PLUS_EVENTS | output, group, key, block, rows, split | The state of a group was turned into a result, because every split up to the one given is done. key has the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 for a group that got no row. |
 | `memory.waited` | COUNTERS_PLUS_EVENTS | split, micros | The reader held back a split until it fitted into the memory limit. |
 | `operator.error` | COUNTERS | operator_id, op_class, subtask_index, phase, exc_type, message, batch_rows, split | The error that ended the run. phase is plan, open, process, on_advance, read or runtime. batch_rows is the size of the payload at hand and split its rank, if there was one. |
 | `output.committed` | COUNTERS | output, name, rows, bytes | An output became visible. output is its place among the outputs of the run. |

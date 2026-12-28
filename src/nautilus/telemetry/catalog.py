@@ -441,7 +441,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "bytes",
             (),
             Reduction.MAX,
-            "What the engine has allocated, in blocks of 64 KiB and more.",
+            "What the engine has allocated, in blocks of 64 KiB and more. The least is not measured: min is the level "
+            "at the snapshot.",
             relates_to=("memory.paid_bytes",),
         ),
         MetricSpec(
@@ -451,7 +452,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.MAX,
             "Memory of the whole process as the operating system counts it, the Python interpreter included. Its max "
-            "is the most the process ever had, which can be from before the run.",
+            "is the most the process ever had, which can be from before the run. The least is not measured: min is the "
+            "level at the snapshot.",
             relates_to=("memory.paid_bytes", "process.rss_bytes"),
         ),
         MetricSpec(
@@ -688,9 +690,10 @@ EVENT_SPECS: dict[str, EventSpec] = {
         ),
         EventSpec(
             "group.closed",
-            ("output", "group", "key", "block", "split"),
+            ("output", "group", "key", "block", "rows", "split"),
             "The state of a group was turned into a result, because every split up to the one given is done. key has "
-            "the values of the group; block is there if the state is kept per block.",
+            "the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 "
+            "for a group that got no row.",
             min_tier=Tier.COUNTERS_PLUS_EVENTS,
         ),
         EventSpec(

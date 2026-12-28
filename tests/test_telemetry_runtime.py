@@ -6,12 +6,14 @@ import threading
 import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
+import rasterio
 
 import nautilus as nt
 from nautilus import RecorderRegistry, TelemetryConfig, Tier, col
@@ -19,8 +21,6 @@ from nautilus.telemetry import EVENT_SPECS, METRIC_SPECS, MetricKind
 from nautilus.telemetry.report import BufferSink, NullSink, RunReport, Sink
 
 FULL = TelemetryConfig(tier=Tier.FULL)
-#: These need more than a job over local files: a server, or a limit that holds the reader back.
-ELSEWHERE = {"io.request_micros", "operator.errors"}
 
 
 @pytest.fixture
@@ -127,10 +127,26 @@ def test_the_report_agrees_with_the_data(
 def test_a_report_describes_itself(source: str) -> None:
     report = totals(source).run(telemetry=FULL).telemetry
     names = check_against_the_catalog(report)
-    assert names == set(METRIC_SPECS) - ELSEWHERE
     doc = json.loads(report.to_json())
     assert {m["name"] for m in doc["catalog"]["metrics"]} == names
     assert {e["name"] for e in doc["catalog"]["events"]} == {e.name for e in report.events}
+
+
+def test_everything_in_the_catalog_is_recorded_by_some_run(
+    source: str, served: str, tmp_path: pathlib.Path
+) -> None:
+    _Files.failures = 1
+    _Files.open.set()
+    written = nt.run([totals(source).write_parquet(tmp_path / "out.parquet")], telemetry=FULL)
+    fetched = pixels(served).run(telemetry=FULL)
+    damage(source)
+    with pytest.raises(ValueError) as caught:
+        totals(source).run(telemetry=FULL)
+    reports = [written.telemetry, fetched.telemetry, caught.value.telemetry]  # type: ignore[attr-defined]
+    assert set().union(*map(check_against_the_catalog, reports)) == set(METRIC_SPECS)
+    events = {ev.name for report in reports for ev in report.events}
+    # The first needs a run that is too large for a test, the second a signal.
+    assert events == set(EVENT_SPECS) - {"memory.waited", "run.cancelled"}
 
 
 def test_counts_that_are_called_deterministic_are(source: str) -> None:
@@ -242,45 +258,58 @@ def test_hardware_row_present_with_sampling_absent_when_off(source: str) -> None
 
 
 class _Files(BaseHTTPRequestHandler):
-    """Serves ranges of ``content``, but no data while ``open`` is not set."""
+    """Serves ranges of ``content``. While ``open`` is not set it answers only for the header."""
 
     protocol_version = "HTTP/1.1"
     content = b""
+    failures = 0
     open = threading.Event()
 
     def do_GET(self) -> None:
-        asked = self.headers.get("Range", f"bytes=0-{len(self.content) - 1}").removeprefix("bytes=")
-        first, last = asked.split("-")
-        start = int(first) if first else len(self.content) - int(last)
-        end = min(int(last) + 1 if first and last else len(self.content), len(self.content))
-        if start < len(self.content) // 2:
+        first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+        start, end = int(first), min(int(last) + 1, len(self.content))
+        if start > 0:
             self.open.wait(30)
+            if _Files.failures > 0:
+                _Files.failures -= 1
+                self.send_error(503)
+                return
         self.send_response(206)
         self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(self.content)}")
         self.send_header("Content-Length", str(end - start))
         self.end_headers()
         self.wfile.write(self.content[start:end])
 
-    def do_HEAD(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(self.content)))
-        self.end_headers()
-
     def log_message(self, *args: object) -> None:
         pass
 
 
 @pytest.fixture
-def served(source: str) -> Iterator[str]:
-    _Files.content = pathlib.Path(source).read_bytes()
+def served(tmp_path: pathlib.Path) -> Iterator[str]:
+    """The address of an image of 1024 x 1024 pixels."""
+    cells = np.random.default_rng(1).integers(1, 9000, (1, 1024, 1024), dtype="uint16")
+    profile: dict[str, Any] = {"driver": "COG", "count": 1, "height": 1024, "width": 1024}
+    place = rasterio.transform.from_origin(0, 0, 10, 10)
+    with rasterio.open(
+        tmp_path / "image.tif", "w", dtype="uint16", transform=place, BLOCKSIZE=256,
+        COMPRESS="DEFLATE", OVERVIEWS="NONE", **profile,
+    ) as file:  # fmt: skip
+        file.write(cells)
+    _Files.content = (tmp_path / "image.tif").read_bytes()
+    _Files.failures = 0
     _Files.open.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Files)
-    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}/input.parquet"
+    yield f"http://127.0.0.1:{server.server_address[1]}/image.tif"
     _Files.open.set()
     server.shutdown()
     server.server_close()
+
+
+def pixels(address: str) -> nt.Dataset:
+    window, scenes = nt.Window(0, 0, 1024, 1024), {"scene": ["a"], "red": [address]}
+    images = nt.read_cog(scenes, bands=["red"], window=window, align_to="red")
+    return images.group_by("scene").agg(largest=col("red").max())
 
 
 def test_progress_can_be_asked_for_while_a_run_is_under_way(served: str) -> None:
@@ -288,24 +317,25 @@ def test_progress_can_be_asked_for_while_a_run_is_under_way(served: str) -> None
     assert registry.report().status == "waiting" and registry.report().progress() == 0.0
 
     result: list[nt.RunResult] = []
-    run = threading.Thread(target=lambda: result.append(totals(served).run(registry=registry)))
+    run = threading.Thread(target=lambda: result.append(pixels(served).run(registry=registry)))
     run.start()
     deadline = time.monotonic() + 30
-    # The server holds back the first splits, so the run stands still where it can be looked at.
-    while registry.report().total("run.splits_admitted") < 5 and time.monotonic() < deadline:
+    # The server holds back the pixels, so the run stands still where it can be looked at.
+    while registry.report().summary.splits_total == 0 or not registry.report().peak("io.in_flight"):
+        assert run.is_alive() and time.monotonic() < deadline
         time.sleep(0.005)
     during = registry.report()
-    assert during.status == "running" and not result
-    assert during.summary.splits_total == 5 and during.progress() < 1.0
-    assert during.operator("store").gauges and during.peak("io.in_flight") >= 1  # type: ignore
+    assert not result
+    assert during.status == "running" and during.progress() == 0.0
+    assert during.summary.total_rows_in == 0 and during.meta.wall_micros > 0
     _Files.open.set()
     run.join(30)
 
     after = registry.report()
     assert after.status == "completed" and after.progress() == 1.0
+    assert after.summary.total_rows_in == 1024 * 1024
     assert after.to_dict() == result[0].telemetry.to_dict(), "it stands still once the run is over"
-    names = check_against_the_catalog(after)
-    assert "io.request_micros" in names and after.total("io.requests") >= 2
+    assert after.total("io.requests") >= 2
 
 
 def test_a_registry_serves_one_run(source: str) -> None:
