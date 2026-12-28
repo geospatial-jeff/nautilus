@@ -1,0 +1,17 @@
+# Base: the namespace and the Job. Apply it as it is to see that nautilus runs on the cluster; for your own pipeline
+# build on it from a kustomization of yours (see ../README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: nautilus-bench
+
+resources:
+  - namespace.yaml
+  - job.yaml
+
+# Point the pod at your image. Build + push this repo's Dockerfile, then either edit here or run
+#   kustomize edit set image nautilus=<acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag>
+images:
+  - name: nautilus
+    newName: nautilus
+    newTag: latest

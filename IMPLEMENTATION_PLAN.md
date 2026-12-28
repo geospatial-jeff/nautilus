@@ -7,7 +7,7 @@ tickets, state and memory.
 
 The native engine runs the three jobs of `benchmarks/targets/` from Python, inside its memory limit and faster than the
 short programs that a user could write instead. It has few of the features around the engine that `main` has:
-monitoring, the dashboard, security, deployment, most examples. The owner's rule decides what comes
+monitoring, the dashboard, security, benchmark tools. The owner's rule decides what comes
 back: query patterns that the new engine makes impossible may go, and nothing else.
 
 | Line | Needed | Engine |
@@ -68,12 +68,17 @@ the engine forces a change. Its page returns with it.
    asked.
 2. **Security, in the same change as the dashboard:** its token, and the refusal to listen beyond the local machine
    without one. The token must not reveal the cluster secret, which on `main` it did.
-3. **Deployment:** the Docker image, a Kubernetes job, the deployment guide, and wheels built and tested in CI, so that
-   installing needs no compiler. CI also has to cover the versions of Python and of the dependencies that are allowed.
-4. **Examples and guides:** the example programs that the engine can run, the pipelines built into the command, a
-   table of what is raised when a run fails, and the comparison with xarray and SQL on climate data.
+3. **Deployment:** written and not yet run: the Docker image with a compose file and its test, a Kubernetes Job, the
+   deployment guide, and `wheels.yml`, which builds and tests the wheels and attaches them to a release when a tag is
+   pushed. Left: without `memory=` the engine takes half of the machine's memory also in a container that has less; and
+   CI has to cover the versions of Python and of the dependencies that are allowed.
+4. **Examples and guides:** the pipelines built into the command, a table of what is raised when a run fails, and the
+   comparison with xarray and SQL on climate data. Of `main`'s example programs only `sentinel2_ndvi.py` is back. The
+   others need text keys, images as cells or several processes.
 5. **Benchmark tools:** `nautilus bench` and `bench-check` with a baseline, a digest of the result that ignores row
-   order and rounding, the synthetic benchmarks, the gate on a fixed machine and the Terraform of that machine.
+   order and rounding, and the synthetic benchmarks. The workflows of the gate on a fixed machine and the Terraform of
+   that machine are back and not yet run. The machine has to be recreated, because a job now needs a compiler, and
+   `bench-rebaseline.yml` has to record a baseline before the gate can pass.
 6. **The Python API:** a `pyarrow` table as input; `drop`, `rename`, `with_column` and `count_by`; the plan as data;
    `run_async`; helpers for testing a pipeline.
 7. **An error when a file changes between planning and reading.** Today values of two versions can be mixed.

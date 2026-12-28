@@ -1,0 +1,20 @@
+.venv
+.git
+.claude
+.moonshot
+**/__pycache__
+*.pyc
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.import_linter_cache
+.compose-out
+# The host's build of the engine: large, and the module is for another system but would be packed into the wheel.
+native/target
+src/nautilus/_native*.so
+benchmarks
+tests
+docs
+site
+*.md
+!README.md

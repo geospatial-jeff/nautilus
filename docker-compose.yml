@@ -1,0 +1,24 @@
+# One job in one container: the image runs `nautilus` on the built-in pipeline bench-keyed, which makes its own input, and
+# saves the telemetry report to a mounted volume that the integration test reads back. There is one service, because a
+# run is one process; for your own job change `command` and mount your module and data.
+#
+# No `ports:` — a run listens on nothing.
+
+services:
+  job:
+    build: .
+    image: nautilus:latest
+    # The engine starts a thread per core that the container may use, so `cpus` sets the threads as well.
+    cpus: 2
+    # What the container may use before the kernel kills it. The kernel also counts files that were just written, and the
+    # engine promises only to stay below its own limit, so --memory is the smaller of the two. Without --memory
+    # the engine would take half of the memory of the whole machine, because it does not see mem_limit.
+    mem_limit: 2g
+    environment:
+      NAUTILUS_BENCH_ROWS: ${NAUTILUS_BENCH_ROWS:-1000000}
+      NAUTILUS_BENCH_KEYS: ${NAUTILUS_BENCH_KEYS:-1000}
+    command: >
+      run bench-keyed --memory 1500MB
+      --save /out/report.json --head 0 --show none
+    volumes:
+      - ./.compose-out:/out

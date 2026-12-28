@@ -48,6 +48,13 @@ module-name = "nautilus._native"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["error::DeprecationWarning"]
+# The docker-marked test builds the image and runs docker-compose.yml, and the network-marked one reads a real satellite
+# scene; exclude them from the default suite so the unit run stays hermetic and fast. Run them with `pytest -m docker`.
+addopts = "-m 'not docker and not network'"
+markers = [
+    "docker: runs the image; requires Docker + docker compose (run with -m docker)",
+    "network: tests that reach the public internet (e.g. the Sentinel-2 example); run with -m network",
+]
 
 [tool.ruff]
 line-length = 100

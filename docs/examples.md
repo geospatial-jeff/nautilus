@@ -65,6 +65,18 @@ nt.read_zarr("temperature.zarr").group_by("latitude").agg(mean=col("temperature"
 # [{'latitude': 50.0, 'mean': 3.0}, {'latitude': 40.0, 'mean': 7.0}]
 ```
 
+## Average NDVI over satellite scenes
+
+[`examples/sentinel2_ndvi.py`](https://github.com/geospatial-jeff/nautilus/blob/main/examples/sentinel2_ndvi.py) is a
+complete program: Sentinel-2 item ids in, the mean vegetation index (NDVI) of each scene out, read from the public
+archive with `read_cog`. It looks up the addresses of the images in a STAC catalog before the run. In a checkout:
+
+```bash
+python examples/sentinel2_ndvi.py S2B_2VMJ_20260629_0_L2A            # all 121 million pixels
+python examples/sentinel2_ndvi.py --window 4096 4096 2048 2048       # a part of the default scene
+python examples/sentinel2_ndvi.py --write means.parquet --threads 4
+```
+
 ## Join two streams
 
 The native engine has no joins; the Python engine, on the branch `main`, does. A grouped result is usually
@@ -151,7 +163,8 @@ computation uses is refused. The Python engine, on the branch `main`, has it.
 
 The native engine has no `map_async`, because no Python code runs between the start of a run and its
 result. Look up what you need before the run: for images, a value per scene can be a column of the table
-that `read_cog` is given, and then a key. The Python engine, on the branch `main`, has `map_async`.
+that `read_cog` is given, and then a key. The [program above](#average-ndvi-over-satellite-scenes) looks up the
+addresses of its images like this. The Python engine, on the branch `main`, has `map_async`.
 
 ## Count the whole stream, sort, take top N
 

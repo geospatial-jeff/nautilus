@@ -14,3 +14,6 @@ dist/
 # Cargo's build directory, and the module that `maturin develop` puts beside the Python files
 /native/target/
 /src/nautilus/_native*.so
+
+# What the job of docker-compose.yml writes
+/.compose-out/

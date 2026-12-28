@@ -1,0 +1,38 @@
+# One run of `nautilus` as one pod: a keyed sum and count over 20 million rows that the pipeline makes itself. A Job and
+# not a Deployment, because a run ends. More pods would not share the work: a run uses the cores of one node.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nautilus
+  labels:
+    app.kubernetes.io/name: nautilus
+spec:
+  # No second attempt: a run starts from the beginning, and a pipeline that the engine refuses is refused again.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nautilus
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: nautilus
+          image: nautilus:latest # override to your registry via the kustomization `images:` transformer
+          # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half of
+          # the memory of the node.
+          args: ["run", "bench-keyed", "--memory", "3GB", "--show", "summary"]
+          env:
+            - name: NAUTILUS_BENCH_ROWS
+              value: "20000000"
+            - name: NAUTILUS_BENCH_KEYS
+              value: "10000"
+          resources:
+            # Guaranteed QoS (requests == limits) so CPU throttling or eviction never skews a measurement. The engine
+            # starts one thread per whole CPU of limits.cpu.
+            requests:
+              cpu: "3"
+              memory: 4Gi
+            limits:
+              cpu: "3"
+              memory: 4Gi

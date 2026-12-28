@@ -68,6 +68,17 @@ nautilus task "make this pipeline faster" --on jobs:totals
 
 Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).
 
+## Running in a container
+
+The `Dockerfile` builds an image with the engine and the `nautilus` command, and `docker-compose.yml` runs a job with it
+that makes its own input:
+
+```bash
+docker compose up --build      # builds the image, runs the job, leaves its report in .compose-out/
+```
+
+[`docs/deployment.md`](docs/deployment.md) says how to run your own pipeline in it and on Kubernetes.
+
 ## Status
 
 A prototype, being built. **This is all that a computation can consist of today:**

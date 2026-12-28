@@ -1,0 +1,19 @@
+name: compose
+
+on:
+  push:
+  pull_request:
+
+# The test of the image: builds it, runs the job of docker-compose.yml in a container with limited cores and memory,
+# and checks the report that the job leaves on the mounted volume.
+# Separate from the base CI so a Docker-less contributor's run is unaffected; the GitHub-hosted ubuntu
+# runner ships Docker and the compose plugin.
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      # nautilus itself is not installed: the test only looks at what comes out of the container.
+      - run: uv venv --python 3.14 && uv sync --locked
+      - run: uv run --no-sync pytest -m docker tests/integration -v

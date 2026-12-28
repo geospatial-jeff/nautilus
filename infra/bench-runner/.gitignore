@@ -1,0 +1,12 @@
+# State contains the (sensitive) registration token in plaintext, so it must never be committed.
+.terraform/
+# .terraform.lock.hcl IS committed (pins provider versions for a reproducible `terraform init`).
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+# Real var values are account-specific — keep them local; commit terraform.tfvars.example instead.
+terraform.tfvars
+*.tfvars.local
+override.tf
+override.tf.json

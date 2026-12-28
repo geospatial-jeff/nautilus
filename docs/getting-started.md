@@ -4,7 +4,16 @@ From install to a running pipeline.
 
 ## Install
 
-In a checkout of the repository, with Rust 1.101 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux:
+Each release has wheels for Python 3.14 on Linux (x86-64 and ARM) and on macOS 12 or later (Apple chips), which need no
+compiler. Take the address of the one for your system from the
+[releases page](https://github.com/geospatial-jeff/nautilus/releases):
+
+```bash
+pip install "nautilus @ https://github.com/geospatial-jeff/nautilus/releases/download/v0.2.0/nautilus-0.2.0-cp314-cp314-manylinux_2_28_x86_64.whl"
+```
+
+Until version 0.2.0 is released, and for other systems, build it. In a checkout of the repository, with Rust 1.101 or
+later and [uv](https://docs.astral.sh/uv/), on macOS or Linux:
 
 ```bash
 uv venv --python '>=3.14' && uv sync
@@ -80,7 +89,7 @@ The same pipeline runs on more or fewer threads by passing `threads` — the res
 
 Without `threads` there is one per core. All threads belong to one process and share its memory, so a script
 needs no `if __name__ == "__main__":`. The native engine does not run across several processes or machines;
-[Deployment](deployment.md) says more.
+[Deployment](deployment.md) says how to run it in a container or on Kubernetes.
 
 ## See what it did
 
@@ -124,7 +133,7 @@ meaning of every metric in it. For the rows and the report of one run call `mean
 
 ## Next
 
-- [Examples](examples.md) — aggregations, reshaping, joining results, threads.
+- [Examples](examples.md) — aggregations, reshaping, satellite images, joining results, threads.
 - [Concepts](design.md) — design.
 - [DSL reference](dsl-reference.md) — every verb.
 - [Performance](performance.md) — benchmark numbers and how to run them.
