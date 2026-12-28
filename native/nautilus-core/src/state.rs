@@ -101,6 +101,8 @@ pub enum Encoded {
         name: String,
         /// Its size.
         bytes: u64,
+        /// The cells of the result that are in it.
+        cells: u64,
     },
     /// Rows for the sink to write or to return.
     Table(RecordBatch),

@@ -1,10 +1,11 @@
 // Owner: package 2 (Python API and binding).
-//! `nautilus._native`: what Python calls. A plan goes in as a JSON document with its constants, tables and a report
-//! come out.
+//! `nautilus._native`: what Python calls. A plan goes in as a JSON document with its constants, and tables come out.
+//! What the run did is in the [`RecorderRegistry`] that goes in with it.
 //!
 //! What must hold here: **no Python code runs between the start of a plan and its result.** The interpreter lock is
 //! released for the whole run. The calling thread takes it back a few times a second only to look for Ctrl-C, which
-//! runs no Python code unless there was one.
+//! runs no Python code unless there was one. Another Python thread can take a snapshot meanwhile, for which the threads
+//! of the run do not wait.
 //!
 //! This is the only crate that knows Python, and the one that sets the allocator.
 
@@ -15,11 +16,12 @@ use arrow::compute::concat_batches;
 use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
 use nautilus_core::{Error, ErrorKind, Native, Result};
-use nautilus_engine::{Options, Report};
+use nautilus_engine::Options;
+use nautilus_engine::telemetry::{HistogramData, InstanceSnapshot, Labels as SeriesLabels, Tier, Value};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 use pyo3_arrow::PyTable;
 
 #[global_allocator]
@@ -29,30 +31,113 @@ static ALLOCATOR: nautilus_runtime::allocator::Allocator = nautilus_runtime::all
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Raster, explain, raster, run};
+    use super::{Raster, RecorderRegistry, explain, raster, run};
 }
 
-/// The table per output, and the report.
-type Outcome<'py> = (Vec<Option<PyTable>>, Bound<'py, PyDict>);
-
-/// Runs a plan and returns when its outputs are complete.
+/// Runs a plan and returns when its outputs are complete, with the table of each output that is collected.
 #[pyfunction]
-#[pyo3(signature = (document, constants, threads, memory))]
-fn run<'py>(
-    py: Python<'py>,
+#[pyo3(signature = (document, constants, threads, memory, registry))]
+fn run(
+    py: Python<'_>,
     document: &str,
-    constants: Vec<Bound<'py, PyAny>>,
+    constants: Vec<Bound<'_, PyAny>>,
     threads: Option<usize>,
     memory: Option<u64>,
-) -> PyResult<Outcome<'py>> {
+    registry: &Bound<'_, RecorderRegistry>,
+) -> PyResult<Vec<Option<PyTable>>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let options = Options { threads, memory };
-    let report = without_lock(py, |cancel| nautilus_engine::run(document, &constants, options, cancel))?;
-    let about = describe(py, &report)?;
+    let (options, registry) = (Options { threads, memory }, &registry.get().0);
+    let tables = without_lock(py, |cancel| nautilus_engine::run(document, &constants, options, registry, cancel))?;
     let table = |table: Option<RecordBatch>| {
         table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
     };
-    Ok((report.tables.into_iter().map(table).collect::<PyResult<_>>()?, about))
+    tables.into_iter().map(table).collect()
+}
+
+/// What a run records. `src/nautilus/_native.pyi` has the contract.
+#[pyclass(frozen, module = "nautilus._native")]
+struct RecorderRegistry(Arc<nautilus_engine::RecorderRegistry>);
+
+#[pymethods]
+impl RecorderRegistry {
+    #[new]
+    #[pyo3(signature = (tier = Tier::Counters as u8, event_log_capacity = nautilus_engine::EVENT_LOG_CAPACITY))]
+    fn new(tier: u8, event_log_capacity: usize) -> PyResult<Self> {
+        let known = Tier::from_number(tier);
+        let tier = known.ok_or_else(|| PyValueError::new_err(format!("tier: expected 0 to 3, not {tier}")))?;
+        Ok(RecorderRegistry(nautilus_engine::RecorderRegistry::new(tier, event_log_capacity)))
+    }
+
+    fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let snapshot = py.detach(|| self.0.snapshot());
+        let about = PyDict::new(py);
+        about.set_item("status", snapshot.status.name())?;
+        about.set_item("started_at_micros", snapshot.started_at_micros)?;
+        about.set_item("wall_micros", snapshot.wall_micros)?;
+        about.set_item("threads", snapshot.threads)?;
+        about.set_item("cores", snapshot.cores)?;
+        about.set_item("memory_limit_bytes", snapshot.memory_limit_bytes)?;
+        about.set_item("outputs", snapshot.outputs)?;
+        about.set_item("plan", snapshot.plan)?;
+        let instances = snapshot.instances.iter().map(|instance| describe(py, instance));
+        about.set_item("instances", instances.collect::<PyResult<Vec<_>>>()?)?;
+        let events = snapshot.events.into_iter().map(|event| {
+            let fields = PyDict::new(py);
+            for (name, value) in event.fields {
+                match value {
+                    Value::Number(number) => fields.set_item(name, number)?,
+                    Value::Text(text) => fields.set_item(name, text)?,
+                }
+            }
+            let about = PyDict::new(py);
+            about.set_item("seq", event.seq)?;
+            about.set_item("at_micros", event.at_micros)?;
+            about.set_item("operator_id", event.operator_id)?;
+            about.set_item("name", event.name)?;
+            about.set_item("fields", fields)?;
+            Ok(about)
+        });
+        about.set_item("events", events.collect::<PyResult<Vec<_>>>()?)?;
+        about.set_item("events_dropped", snapshot.events_dropped)?;
+        Ok(about)
+    }
+}
+
+/// The recorder of one instance, in the form of `nautilus.telemetry.model.InstanceSnapshot`.
+fn describe<'py>(py: Python<'py>, instance: &InstanceSnapshot) -> PyResult<Bound<'py, PyDict>> {
+    let key = |name: &'static str, labels: &SeriesLabels| (name, PyTuple::new(py, labels)?).into_pyobject(py);
+    let (counters, gauges, histograms) = (PyDict::new(py), PyDict::new(py), PyDict::new(py));
+    for (name, labels, value) in &instance.counters {
+        counters.set_item(key(name, labels)?, value)?;
+    }
+    for (name, labels, of) in &instance.gauges {
+        gauges.set_item(key(name, labels)?, (of.last, of.min, of.max))?;
+    }
+    for (name, labels, of) in &instance.histograms {
+        histograms.set_item(key(name, labels)?, distribution(py, of)?)?;
+    }
+    let about = PyDict::new(py);
+    about.set_item("operator_id", instance.operator_id)?;
+    about.set_item("op_class", instance.op_class)?;
+    about.set_item("kind", instance.kind)?;
+    about.set_item("subtask_index", instance.subtask_index)?;
+    // The engine runs in one process, whose name this is on `main` too.
+    about.set_item("node", "local")?;
+    about.set_item("counters", counters)?;
+    about.set_item("gauges", gauges)?;
+    about.set_item("histograms", histograms)?;
+    Ok(about)
+}
+
+fn distribution<'py>(py: Python<'py>, of: &HistogramData) -> PyResult<Bound<'py, PyDict>> {
+    let about = PyDict::new(py);
+    about.set_item("boundaries", PyTuple::new(py, of.boundaries)?)?;
+    about.set_item("buckets", PyTuple::new(py, &of.buckets)?)?;
+    about.set_item("count", of.count)?;
+    about.set_item("sum", of.sum)?;
+    about.set_item("min", of.min)?;
+    about.set_item("max", of.max)?;
+    Ok(about)
 }
 
 /// What the planner decides for a plan.
@@ -144,33 +229,6 @@ fn without_lock<T: Send>(
         return Err(raised);
     }
     outcome.map_err(exception)
-}
-
-fn describe<'py>(py: Python<'py>, report: &Report) -> PyResult<Bound<'py, PyDict>> {
-    let about = PyDict::new(py);
-    about.set_item("seconds", report.seconds)?;
-    about.set_item("threads", report.threads)?;
-    about.set_item("reading_seconds", report.reading_seconds)?;
-    about.set_item("splits", report.splits)?;
-    about.set_item("advances", report.advances)?;
-    about.set_item("waited_for_memory_seconds", report.waited_for_memory_seconds)?;
-    about.set_item("requests", report.requests)?;
-    about.set_item("bytes_read", report.bytes_read)?;
-    about.set_item("peak_paid_bytes", report.peak_paid_bytes)?;
-    about.set_item("peak_live_bytes", report.peak_live_bytes)?;
-    about.set_item("peak_resident_bytes", report.peak_resident_bytes)?;
-    about.set_item("unreturned_bytes", report.unreturned_bytes)?;
-    let stages = PyDict::new(py);
-    for stage in &report.stages {
-        let of_stage = PyDict::new(py);
-        of_stage.set_item("instances", stage.instances)?;
-        of_stage.set_item("calls", stage.calls)?;
-        of_stage.set_item("busy_seconds", stage.busy_seconds)?;
-        of_stage.set_item("busiest_seconds", stage.busiest_seconds)?;
-        stages.set_item(stage.name, of_stage)?;
-    }
-    about.set_item("stages", stages)?;
-    Ok(about)
 }
 
 fn exception(error: Error) -> PyErr {

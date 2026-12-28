@@ -1,0 +1,133 @@
+"""Hardware sampling flows through the existing seam and degrades gracefully."""
+
+import sys
+import time
+
+import pytest
+
+from nautilus.telemetry.system import SystemSampler
+
+
+class _FakeMem:
+    rss = 123_456
+
+
+class _FakeProc:
+    def memory_info(self) -> _FakeMem:
+        return _FakeMem()
+
+    def num_threads(self) -> int:
+        return 7
+
+    def num_fds(self) -> int:
+        return 11
+
+    def cpu_percent(self, interval: float | None) -> float:
+        return 42.0
+
+
+class _FakeVM:
+    percent = 55.5
+
+
+class _FakeNetIO:
+    def __init__(self, sent: int, recv: int) -> None:
+        self.bytes_sent = sent
+        self.bytes_recv = recv
+
+
+class _FakePsutil:
+    """Stands in for the psutil module for host sampling: cpu_percent, virtual_memory, net counters."""
+
+    def __init__(self) -> None:
+        self._net_calls = 0
+
+    def cpu_percent(self, interval: float | None) -> float:
+        return 88.0
+
+    def virtual_memory(self) -> _FakeVM:
+        return _FakeVM()
+
+    def net_io_counters(self) -> _FakeNetIO:
+        # rising cumulative counters, so the second sample yields a positive delta
+        self._net_calls += 1
+        return _FakeNetIO(1000 * self._net_calls, 400 * self._net_calls)
+
+
+def _gauges(sampler: SystemSampler) -> dict[str, float]:
+    snapshot = sampler.snapshot()
+    return {} if snapshot is None else {name: last for (name, _), (last, _, _) in snapshot.gauges.items()}  # fmt: skip
+
+
+def test_sample_once_writes_process_and_host_gauges() -> None:
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil())
+    sampler.sample_once()
+    gauges = _gauges(sampler)
+    assert gauges["process.rss_bytes"] == 123_456.0
+    assert gauges["process.num_threads"] == 7.0
+    assert gauges["process.num_fds"] == 11.0
+    assert gauges["process.cpu_percent"] == 42.0
+    assert gauges["host.cpu_percent"] == 88.0
+    assert gauges["host.mem_percent"] == 55.5
+
+
+def test_without_psutil_there_is_no_row_and_no_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "psutil", None)  # makes `import psutil` raise
+    sampler = SystemSampler()
+    sampler.start()
+    assert sampler._thread is None
+    sampler.stop()
+    assert sampler.snapshot() is None
+
+
+def test_denied_readings_are_omitted_not_fatal() -> None:
+    class _Denied(_FakeProc):
+        def memory_info(self) -> _FakeMem:
+            raise PermissionError("denied")
+
+        def num_fds(self) -> int:
+            raise PermissionError("denied")
+
+    sampler = SystemSampler(proc=_Denied())
+    sampler.sample_once()  # must not raise
+    assert set(_gauges(sampler)) == {"process.num_threads", "process.cpu_percent"}
+
+
+def test_a_last_sample_leaves_out_what_covers_an_interval() -> None:
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil())
+    sampler.sample_once(sample_cpu=False)
+    gauges = _gauges(sampler)
+    assert gauges["host.mem_percent"] == 55.5 and gauges["process.rss_bytes"] == 123_456.0
+    assert "host.cpu_percent" not in gauges and "process.cpu_percent" not in gauges
+    assert "host.net_bytes_sent" not in gauges
+
+
+def test_net_delta_recorded_across_two_samples() -> None:
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil())
+    sampler.sample_once()  # primes the baseline (net_io_counters call #1)
+    assert "host.net_bytes_sent" not in _gauges(sampler)
+    sampler.sample_once()  # call #2 → the delta since the baseline is emitted
+    gauges = _gauges(sampler)
+    assert gauges["host.net_bytes_sent"] == 1000.0
+    assert gauges["host.net_bytes_recv"] == 400.0
+
+
+def test_a_run_shorter_than_an_interval_still_has_its_cpu_reading() -> None:
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil(), interval_micros=60_000_000)
+    sampler.start()
+    sampler.stop()
+    assert _gauges(sampler)["process.cpu_percent"] == 42.0
+
+
+def test_samples_are_taken_while_the_thread_runs_and_not_after() -> None:
+    fake = _FakePsutil()
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=fake, interval_micros=1_000)
+    sampler.start()
+    deadline = time.monotonic() + 5
+    while fake._net_calls < 3 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    sampler.stop()
+    calls = fake._net_calls
+    assert calls >= 3
+    time.sleep(0.02)
+    assert fake._net_calls == calls

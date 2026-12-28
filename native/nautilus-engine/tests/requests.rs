@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use common::{Files, document, plan, season, tiff_header, tile_ranges, weather};
+use common::{Files, document, plan, registry, season, tiff_header, tile_ranges, weather};
 use nautilus_core::physical::PhysicalPlan;
 use nautilus_core::plan::{Constant, Literal};
 use nautilus_engine::{Options, run};
@@ -98,8 +98,8 @@ fn items_whose_key_is_missing_are_not_read() {
     std::fs::write(&path, &files.files["http://server/a.tif"]).unwrap();
     let none = scenes(path.to_str().unwrap(), vec![None, None]);
     let options = Options { threads: Some(2), memory: None };
-    let report = run(&document.to_string(), &none, options, &mut || false).unwrap();
-    assert_eq!(report.tables[0].as_ref().unwrap().num_rows(), 0);
+    let tables = run(&document.to_string(), &none, options, &registry(), &mut || false).unwrap();
+    assert_eq!(tables[0].as_ref().unwrap().num_rows(), 0);
 }
 
 /// The user may write the same input twice, also with a `missing` that does not equal itself.

@@ -55,7 +55,8 @@ pub fn result_type(function: Function, value: Option<ValueType>) -> Result<Value
 pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Result<Box<dyn Reduction>> {
     let layout = Layout::new(spec, place)?;
     let groups = (0..spec.groups).map(|_| None).collect();
-    Ok(Box::new(Fold { spec: spec.clone(), place, layout, closes, groups, buffers: Buffers::default() }))
+    let buffers = Buffers::default();
+    Ok(Box::new(Fold { spec: spec.clone(), place, layout, closes, groups, open: 0, buffers }))
 }
 
 /// Bytes that one group takes at a place, from its first strip until its result is written: its state, and for a
@@ -255,6 +256,8 @@ struct Fold {
     closes: Arc<[Rank]>,
     /// The parts of each group that is open and has been seen.
     groups: Vec<Option<Vec<Values<'static>>>>,
+    /// How many of them that is.
+    open: u64,
     buffers: Buffers,
 }
 
@@ -460,7 +463,10 @@ impl Reduction for Fold {
         let marked = self.layout.parts.iter().any(marks_rows);
 
         let group = self.spec.group_of_item[strip.chunk.item as usize] as usize;
-        let state = self.groups[group].get_or_insert_with(|| self.layout.empty());
+        let state = self.groups[group].get_or_insert_with(|| {
+            self.open += 1;
+            self.layout.empty()
+        });
         let mut parts = self.layout.parts.iter().zip(state).enumerate().peekable();
         while let Some((at, (part, state))) = parts.next() {
             let column = part.column.map(|column| (&strip.columns[column], &masks[column]));
@@ -508,6 +514,7 @@ impl Reduction for Fold {
         let group = self.check_state(&state)?;
         let Some(parts) = &mut self.groups[group] else {
             self.groups[group] = Some(state.columns);
+            self.open += 1;
             return Ok(());
         };
         for (at, ((part, into), from)) in self.layout.parts.iter().zip(parts).zip(&state.columns).enumerate() {
@@ -534,7 +541,9 @@ impl Reduction for Fold {
         let states = closing.filter_map(|(group, (parts, _))| {
             parts.take().map(|columns| State { group: group as u32, block, columns, lease: Lease::none() })
         });
-        Ok(states.collect())
+        let states: Vec<_> = states.collect();
+        self.open -= states.len() as u64;
+        Ok(states)
     }
 
     fn finish(&self, state: State) -> Result<ResultPart> {
@@ -549,7 +558,9 @@ impl Reduction for Fold {
     }
 
     fn state_bytes(&self) -> u64 {
-        self.groups.iter().flatten().flatten().map(Values::bytes).sum()
+        // All groups take the same.
+        let per_slot: usize = self.layout.parts.iter().map(|part| part.value_type.size()).sum();
+        self.open * (self.layout.slots * per_slot) as u64
     }
 }
 

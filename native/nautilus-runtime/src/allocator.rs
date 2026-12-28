@@ -38,7 +38,12 @@ static PEAK: AtomicI64 = AtomicI64::new(0);
 /// Declare it with `#[global_allocator]`; only a binary or `nautilus-py` can.
 pub struct Allocator;
 
-/// The most bytes that were allocated at one time since [`reset_peak`], in blocks of 64 KiB and more.
+/// Bytes that are allocated now, in blocks of 64 KiB and more; 0 unless [`Allocator`] is the allocator of the process.
+pub fn live() -> u64 {
+    LIVE.load(Relaxed).max(0) as u64
+}
+
+/// The most of [`live`] since [`reset_peak`].
 pub fn peak() -> u64 {
     PEAK.load(Relaxed).max(0) as u64
 }

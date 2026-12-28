@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
-use common::{Files, tiff_header, zarr};
+use common::{Files, registry, tiff_header, zarr};
 use nautilus_core::plan::Constant;
 use nautilus_core::{Error, ErrorKind};
 use nautilus_engine::{Options, explain_with_cancel, run};
@@ -103,7 +103,8 @@ impl Inputs {
     fn refused(&self, nodes: Vec<Value>, outputs: Vec<Value>, memory: Option<u64>) -> Error {
         let document = json!({"version": 1, "nodes": nodes, "outputs": outputs}).to_string();
         let options = Options { threads: Some(2), memory };
-        let error = run(&document, &self.constants, options, &mut || false).expect_err("the planner refuses this");
+        let error =
+            run(&document, &self.constants, options, &registry(), &mut || false).expect_err("the planner refuses this");
         println!("{:?}: {}", error.kind, error.message);
         assert_eq!(fs::read_dir(self.at("out")).unwrap().count(), 0, "{}: left something", error.message);
         error

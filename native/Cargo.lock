@@ -1249,6 +1249,7 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
+ "libc",
  "serde",
  "serde_json",
 ]

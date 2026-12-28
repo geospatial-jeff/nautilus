@@ -97,9 +97,9 @@ memory is free. A month of scenes can close like this while the next is still be
 
 ## Telemetry
 
-Every run records measurements about itself — calls and time spent per stage, bytes read, how long reading
-waited for memory, and how much memory was used at most. `nt.run` returns them as its report. Reading them
-shows where a pipeline spends its time and where it stalls: the stage with the highest busy time is where the
+Every run records measurements about itself — rows in and out, time spent per stage, bytes read, how long
+reading waited for memory, and how much memory was used at most — and returns them alongside your results
+(`result.telemetry`). Reading them shows where a pipeline spends its time and where it stalls: the stage with the highest busy time is where the
 work is, and if one of its instances was busy for nearly the whole run, more threads can't make it faster. The
 [telemetry reference](telemetry-reference.md) lists every metric. `nt.explain` shows the other half, what the
 planner decided, before the run.
@@ -122,7 +122,7 @@ flowchart TB
         W1 --> W2["encode<br/>compress"] --> W3["sink<br/>write"]
     end
     RUN -->|"raw measurements"| DRV
-    DRV --> REP["Report — telemetry report"]
+    DRV --> REP["RunResult — telemetry report"]
 ```
 
 These four stages are the same for every computation; what differs is what the plan has them do. The plan

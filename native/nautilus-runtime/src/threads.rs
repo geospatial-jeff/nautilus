@@ -2,21 +2,23 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use nautilus_core::physical::StateCost;
+use nautilus_core::telemetry::{InstanceRecorder, RunRecorder, Tier};
 use nautilus_core::{Error, FetchedSplit, Lease, Operator, Out, Payload, Rank, Result, Split, To};
-use nautilus_store::{Store, Traffic};
+use nautilus_store::Store;
 
 use crate::budget::{Budget, Credit};
+use crate::registry::Place;
 use crate::track::{Cause, Track};
-use crate::{Graph, Limits, Report, StageReport};
+use crate::{Graph, Limits, RecorderRegistry};
 
 /// Frames that an instance with a key handles before others get the thread. Its frames are short, and changing the
 /// instance costs the cells it has in the cache.
@@ -72,7 +74,9 @@ impl Awaited {
                 let payload = Payload::Split(FetchedSplit { split, bytes });
                 self.shared.deliver(rank, Work::Data { output: 0, payload }, credit);
             }
-            Err(error) => self.shared.fail(error),
+            Err(error) => {
+                self.shared.fail_at(Place { phase: "read", split: Some(rank), ..Place::default() }, error);
+            }
         }
     }
 }
@@ -89,8 +93,6 @@ struct Instance {
     /// Set while the instance is in `ready` or has the thread.
     scheduled: AtomicBool,
     operator: Mutex<Box<dyn Operator>>,
-    calls: AtomicU64,
-    busy: AtomicU64,
 }
 
 struct StageQueues {
@@ -107,10 +109,10 @@ struct Shared {
     stages: Vec<StageQueues>,
     ready: Sender<Turn>,
     track: Mutex<Track>,
-    advances: AtomicU64,
-    /// Nanoseconds that compute threads have spent in `Store::read_local`.
-    reading: AtomicU64,
     budget: Arc<Budget>,
+    /// `None` if the run records nothing.
+    recorder: Option<Arc<RunRecorder>>,
+    registry: Arc<RecorderRegistry>,
     failed: AtomicBool,
     error: Mutex<Option<Error>>,
     over: Sender<()>,
@@ -121,7 +123,17 @@ impl Shared {
     /// Must be called before the ticket of what failed is dropped. Only the first error is kept: the others are
     /// often its consequence.
     fn fail(&self, error: Error) {
-        lock(&self.error).get_or_insert(error);
+        self.fail_at(Place::default(), error);
+    }
+
+    fn fail_at(&self, place: Place, error: Error) {
+        let mut first = lock(&self.error);
+        if first.is_none() {
+            // Behind the lock, so that the record names the error that the run returns.
+            self.registry.failed(place, &error);
+            *first = Some(error);
+        }
+        drop(first);
         self.failed.store(true, SeqCst);
         self.budget.close();
         let _ = self.over.send(());
@@ -145,6 +157,7 @@ impl Shared {
 
     fn put(&self, stage: usize, instance: usize, frame: Frame) {
         let to = &self.stages[stage].instances[instance];
+        self.waits(stage);
         lock(&to.inbox).push_back(frame);
         self.schedule(stage, instance);
     }
@@ -157,7 +170,15 @@ impl Shared {
         first
     }
 
+    /// Counts a frame that is about to wait for a stage. Before it is in the queue, because it may be taken out at once.
+    fn waits(&self, stage: usize) {
+        if let Some(recorder) = &self.recorder {
+            recorder.stages[stage].queue_depth.add(1);
+        }
+    }
+
     fn put_any(&self, stage: usize, queue: &Mutex<VecDeque<Frame>>, frame: Frame) {
+        self.waits(stage);
         lock(queue).push_back(frame);
         // If all instances are at work, the frame is not lost: each looks at the queue again after its turn.
         let _ = (0..self.stages[stage].instances.len()).any(|at| self.schedule(stage, at));
@@ -172,7 +193,13 @@ impl Shared {
     }
 
     fn finished(self: &Arc<Self>, cause: Cause) {
-        self.progress(|track| track.finished(cause));
+        self.progress(|track| {
+            track.finished(cause);
+            if let (Cause::Split(rank), Some(recorder)) = (cause, &self.recorder) {
+                recorder.splits_done.add(1);
+                recorder.event(Tier::Full, "split.finished", || vec![("split", rank.into())]);
+            }
+        });
     }
 
     /// Changes what is known about the run, and tells the stages what they are ready for because of it.
@@ -186,7 +213,9 @@ impl Shared {
         let (waves, over) = (track.waves(), track.is_over());
         drop(track);
         for (stage, mark) in waves {
-            self.advances.fetch_add(1, Relaxed);
+            if let Some(recorder) = &self.recorder {
+                recorder.advances.add(1);
+            }
             let ticket = self.ticket(Cause::Advance { stage, mark }, None);
             for instance in 0..self.stages[stage].instances.len() {
                 self.put(stage, instance, Frame { work: Work::Advance(mark), ticket: ticket.clone() });
@@ -206,33 +235,53 @@ impl Shared {
         let stage = &self.stages[stage_number];
         let instance = &stage.instances[number];
         let mut operator = lock(&instance.operator);
+        let of_stage = self.recorder.as_ref().map(|recorder| &recorder.stages[stage_number]);
+        let recorder = of_stage.map(|stage| &stage.instances[number]);
         for _ in 0..if stage.shared.is_some() { 1 } else { FRAMES_PER_TURN } {
             let Some(Frame { work, ticket }) = self.next(stage, instance) else { break };
+            if let Some(of_stage) = of_stage {
+                of_stage.queue_depth.sub(1);
+            }
             if self.has_failed() {
                 break;
             }
-            let out = Call { shared: self, ticket: &ticket, stage: stage_number };
-            let mut start = Instant::now();
+            let out = Call { shared: self, ticket: &ticket, stage: stage_number, instance: number, recorder };
+            let is_advance = matches!(work, Work::Advance(_));
+            let mut timer = recorder.map(InstanceRecorder::start);
             let handled = catch_unwind(AssertUnwindSafe(|| match work {
-                Work::Data { output, payload } => operator.on_data(output, payload, &out),
+                Work::Data { output, payload } => {
+                    out.received(&payload);
+                    operator.on_data(output, payload, &out)
+                }
                 Work::ReadLocal(split) => {
                     let bytes = store.read_local(&split.reads);
-                    self.reading.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-                    start = Instant::now();
-                    operator.on_data(0, Payload::Split(FetchedSplit { split, bytes: bytes? }), &out)
+                    if let Some(timer) = &mut timer {
+                        timer.has_read();
+                    }
+                    let payload = Payload::Split(FetchedSplit { split, bytes: bytes? });
+                    out.received(&payload);
+                    operator.on_data(0, payload, &out)
                 }
                 Work::Advance(mark) => operator.on_advance(mark, &out),
             }));
-            instance.busy.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-            instance.calls.fetch_add(1, Relaxed);
-            match handled {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => self.fail(error),
+            let rows = timer.map(|timer| timer.end(is_advance));
+            let error = match handled {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
                 Err(panic) => {
                     let text = panic.downcast_ref::<String>().map(String::as_str);
                     let text = text.or(panic.downcast_ref::<&str>().copied()).unwrap_or("no message");
-                    self.fail(Error::internal(format!("panic in stage {}: {text}", stage.name)));
+                    Some(Error::internal(format!("panic in stage {}: {text}", stage.name)))
                 }
+            };
+            if let Some(error) = error {
+                let place = Place {
+                    instance: Some((stage_number, number)),
+                    phase: if is_advance { "on_advance" } else { "process" },
+                    split: if let Cause::Split(rank) = ticket.cause { Some(rank) } else { None },
+                    rows: rows.filter(|_| !is_advance),
+                };
+                self.fail_at(place, error);
             }
             // The ticket goes only now: the run is marked as failed if it has to be, and all that was sent has its own.
             drop(ticket);
@@ -252,12 +301,17 @@ impl Shared {
         let mut state = state.into_iter().peekable();
         for (rank, split) in splits.into_iter().enumerate() {
             let rank = rank as Rank;
-            let mut opened = 0;
+            let (mut opened, mut groups) = (0, 0);
             while let Some(cost) = state.next_if(|s| s.opens == rank) {
                 opened += cost.bytes;
+                groups += 1;
             }
             let is_idle = || lock(&self.track).is_idle(rank);
-            let Some(credit) = self.budget.pay(split.cost(), opened, is_idle)? else { return Ok(()) };
+            let Some(credit) = self.budget.pay(rank, split.cost(), opened, is_idle)? else { return Ok(()) };
+            if let Some(recorder) = &self.recorder {
+                recorder.splits_admitted.add(1);
+                recorder.groups_open.add(groups);
+            }
             if split.reads.iter().all(|r| Store::is_local(&r.object)) {
                 self.deliver(rank, Work::ReadLocal(Arc::new(split)), credit);
                 continue;
@@ -275,6 +329,30 @@ struct Call<'a> {
     shared: &'a Arc<Shared>,
     ticket: &'a Arc<Ticket>,
     stage: usize,
+    instance: usize,
+    recorder: Option<&'a InstanceRecorder>,
+}
+
+impl Call<'_> {
+    fn received(&self, payload: &Payload) {
+        if let Some(recorder) = self.recorder {
+            recorder.batches_in.add(1);
+            recorder.rows_in.add(payload.rows());
+            if recorder.counts_bytes() {
+                recorder.bytes_in.add(payload.bytes());
+            }
+        }
+    }
+
+    fn sends(&self, payload: &Payload) {
+        if let Some(recorder) = self.recorder {
+            recorder.batches_out.add(1);
+            recorder.rows_out.add(payload.rows());
+            if recorder.counts_bytes() {
+                recorder.bytes_out.add(payload.bytes());
+            }
+        }
+    }
 }
 
 impl Out for Call<'_> {
@@ -286,28 +364,36 @@ impl Out for Call<'_> {
         let (To::Instance { stage, .. } | To::Any { stage }) = to;
         let wrong = || Error::internal(format!("stage {} cannot send to {to:?}", self.shared.stages[self.stage].name));
         let target = self.shared.stages.get(stage).filter(|_| stage > self.stage).ok_or_else(wrong)?;
+        let is_there = match to {
+            To::Any { .. } => target.shared.is_some(),
+            To::Instance { instance, .. } => target.shared.is_none() && instance < target.instances.len(),
+        };
+        if !is_there {
+            return Err(wrong());
+        }
+        self.sends(&payload);
         let frame = Frame { work: Work::Data { output, payload }, ticket: self.ticket.clone() };
         match (to, &target.shared) {
+            (To::Instance { instance, .. }, _) => self.shared.put(stage, instance, frame),
             (To::Any { .. }, Some(queue)) => self.shared.put_any(stage, queue, frame),
-            (To::Instance { instance, .. }, None) if instance < target.instances.len() => {
-                self.shared.put(stage, instance, frame);
-            }
-            _ => {
-                // The frame's ticket must outlive the failure, see `Shared::fail`; the caller's ticket does.
-                return Err(wrong());
-            }
+            (To::Any { .. }, None) => unreachable!("it was looked for above"),
         }
         Ok(())
     }
     fn lease(&self, bytes: u64) -> Lease {
         self.shared.budget.lease(bytes).unwrap_or_else(|| {
             let stage = self.shared.stages[self.stage].name;
-            self.shared.fail(Error::internal(format!("stage {stage} takes over {bytes} bytes; fewer were paid for")));
+            let error = Error::internal(format!("stage {stage} takes over {bytes} bytes; fewer were paid for"));
+            let instance = Some((self.stage, self.instance));
+            self.shared.fail_at(Place { instance, phase: "on_advance", ..Place::default() }, error);
             Lease::none()
         })
     }
     fn publish(&self, output: usize, table: RecordBatch) {
         lock(&self.shared.tables)[output] = Some(table);
+    }
+    fn recorder(&self) -> Option<&InstanceRecorder> {
+        self.recorder
     }
 }
 
@@ -330,7 +416,8 @@ pub(crate) struct Threads {
 }
 
 impl Threads {
-    pub(crate) fn start(graph: Graph, limits: Limits) -> Threads {
+    pub(crate) fn start(graph: Graph, limits: Limits, registry: &Arc<RecorderRegistry>) -> Threads {
+        let recorder = registry.start(&graph);
         let (ready, turns) = unbounded::<Turn>();
         let (over, is_over) = unbounded();
         let count = graph.stages.len();
@@ -344,8 +431,6 @@ impl Threads {
                     inbox: Mutex::default(),
                     scheduled: AtomicBool::new(false),
                     operator: Mutex::new(operator),
-                    calls: AtomicU64::new(0),
-                    busy: AtomicU64::new(0),
                 })
                 .collect(),
         });
@@ -353,13 +438,13 @@ impl Threads {
             stages: stages.collect(),
             ready,
             track: Mutex::new(Track::new(graph.splits.len() as Rank, graph.closes, count)),
-            advances: AtomicU64::new(0),
-            reading: AtomicU64::new(0),
-            budget: Budget::new(limits.memory, graph.fixed_bytes),
+            budget: Budget::new(limits.memory, graph.fixed_bytes, recorder.clone()),
+            recorder,
+            registry: registry.clone(),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             over,
-            tables: Mutex::new((0..graph.outputs).map(|_| None).collect()),
+            tables: Mutex::new(graph.outputs.iter().map(|_| None).collect()),
         });
         let store = Arc::new(graph.store);
         let mut threads = Threads {
@@ -416,7 +501,7 @@ impl Threads {
     }
 
     /// Ends all threads, those of the store too, and drops every frame and every request.
-    fn end(&mut self) -> Traffic {
+    fn end(&mut self) {
         for _ in &self.workers {
             let _ = self.shared.ready.send(None);
         }
@@ -425,50 +510,28 @@ impl Threads {
                 self.shared.fail(Error::internal("a thread of the runtime panicked"));
             }
         }
-        let store = self.store.take();
-        let traffic = store.as_ref().map(|store| store.traffic()).unwrap_or_default();
         // The last owner: this ends the io threads, and with them the requests that are still open.
-        drop(store);
+        drop(self.store.take());
         // After a failure frames are left, whose tickets hold `shared`. They are taken out first, so that no lock is
         // held while they are dropped.
         for stage in &self.shared.stages {
             let left = stage.instances.iter().map(|i| &i.inbox).chain(&stage.shared);
             drop(left.map(|queue| std::mem::take(&mut *lock(queue))).collect::<Vec<_>>());
         }
-        traffic
     }
 
-    /// Ends all threads and frees everything the run holds, then returns its error or its report.
-    pub(crate) fn finish(mut self) -> Result<Report> {
-        let traffic = self.end();
+    /// Ends all threads and frees everything the run holds, then returns its error or its tables.
+    pub(crate) fn finish(mut self) -> Result<Vec<Option<RecordBatch>>> {
+        self.end();
         let shared = &self.shared;
         debug_assert_eq!(Arc::strong_count(shared), 1, "a frame, a request or a thread is left");
         let budget = shared.budget.clone();
-        let stage = |stage: &StageQueues| {
-            let busy = || stage.instances.iter().map(|instance| instance.busy.load(Relaxed));
-            StageReport {
-                name: stage.name,
-                instances: stage.instances.len(),
-                calls: stage.instances.iter().map(|instance| instance.calls.load(Relaxed)).sum(),
-                busy_seconds: busy().sum::<u64>() as f64 / 1e9,
-                busiest_seconds: busy().max().unwrap_or(0) as f64 / 1e9,
-            }
-        };
+        if let Some(recorder) = &shared.recorder {
+            recorder.unreturned_bytes.set(budget.outstanding().0);
+        }
         let result = match lock(&shared.error).take() {
             Some(error) => Err(error),
-            None => Ok(Report {
-                tables: std::mem::take(&mut *lock(&shared.tables)),
-                stages: shared.stages.iter().map(stage).collect(),
-                advances: shared.advances.load(Relaxed),
-                reading_seconds: shared.reading.load(Relaxed) as f64 / 1e9,
-                waited_for_memory_seconds: budget.waited_seconds(),
-                requests: traffic.requests,
-                repeated_requests: traffic.repeated,
-                bytes_read: traffic.bytes,
-                peak_paid_bytes: budget.peak(),
-                unreturned_bytes: budget.outstanding().0,
-                ..Report::default()
-            }),
+            None => Ok(std::mem::take(&mut *lock(&shared.tables))),
         };
         // The operators go with the last owner, and with them the leases they hold.
         drop(self);
@@ -482,8 +545,10 @@ impl Drop for Threads {
     fn drop(&mut self) {
         // Not after `finish`: this is for a panic of the caller, who then no longer waits for the run.
         if self.store.is_some() {
-            self.shared.fail(Error::cancelled("the caller has panicked"));
+            let error = Error::cancelled("the caller has panicked");
+            self.shared.fail(error.clone());
             self.end();
+            self.shared.registry.finish(Some(&error));
         }
     }
 }
