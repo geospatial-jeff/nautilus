@@ -10,6 +10,7 @@
 //! This is the only crate that knows Python, and the one that sets the allocator.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
@@ -46,8 +47,11 @@ fn run(
     registry: &Bound<'_, RecorderRegistry>,
 ) -> PyResult<Vec<Option<PyTable>>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let (options, registry) = (Options { threads, memory }, &registry.get().0);
-    let tables = without_lock(py, |cancel| nautilus_engine::run(document, &constants, options, registry, cancel))?;
+    let (options, RecorderRegistry { recorders, cancelled }) = (Options { threads, memory }, registry.get());
+    let tables = without_lock(py, |signalled| {
+        let mut cancel = || cancelled.load(Relaxed) || signalled();
+        nautilus_engine::run(document, &constants, options, recorders, &mut cancel)
+    })?;
     let table = |table: Option<RecordBatch>| {
         table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
     };
@@ -56,7 +60,11 @@ fn run(
 
 /// What a run records. `src/nautilus/_native.pyi` has the contract.
 #[pyclass(frozen, module = "nautilus._native")]
-struct RecorderRegistry(Arc<nautilus_engine::RecorderRegistry>);
+struct RecorderRegistry {
+    recorders: Arc<nautilus_engine::RecorderRegistry>,
+    /// Kept beside the recorders, because the engine never reads those to decide something.
+    cancelled: AtomicBool,
+}
 
 #[pymethods]
 impl RecorderRegistry {
@@ -65,11 +73,16 @@ impl RecorderRegistry {
     fn new(tier: u8, event_log_capacity: usize) -> PyResult<Self> {
         let known = Tier::from_number(tier);
         let tier = known.ok_or_else(|| PyValueError::new_err(format!("tier: expected 0 to 3, not {tier}")))?;
-        Ok(RecorderRegistry(nautilus_engine::RecorderRegistry::new(tier, event_log_capacity)))
+        let recorders = nautilus_engine::RecorderRegistry::new(tier, event_log_capacity);
+        Ok(RecorderRegistry { recorders, cancelled: AtomicBool::new(false) })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
     }
 
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let snapshot = py.detach(|| self.0.snapshot());
+        let snapshot = py.detach(|| self.recorders.snapshot());
         let about = PyDict::new(py);
         about.set_item("status", snapshot.status.name())?;
         about.set_item("started_at_micros", snapshot.started_at_micros)?;

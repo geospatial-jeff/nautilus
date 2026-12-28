@@ -78,6 +78,13 @@ class RecorderRegistry:
         as kept. Those of a run that is over belong together.
         """
 
+    def cancel(self) -> None:
+        """Ends the run as Ctrl-C does, from any thread. :func:`run` then raises ``RuntimeError``.
+
+        The run looks a few times a second. One that begins later ends as soon as it looks; one that is over, or is
+        making its outputs visible, is not affected.
+        """
+
 class Raster:
     """Labels of the cells of a window. Holds no reference to the array it was made from."""
 

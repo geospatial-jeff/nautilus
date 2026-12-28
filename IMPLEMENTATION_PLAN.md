@@ -63,11 +63,11 @@ the engine forces a change. Its page returns with it.
 
 **Next,** in this order. Whatever a package above leaves out joins this list.
 
-1. **Dashboard:** the live page with progress and the plan, the same data over HTTP with a health probe, a saved
-   report in the page (`nautilus serve`), the options for host, port and time. It must not open a browser unless
-   asked.
-2. **Security, in the same change as the dashboard:** its token, and the refusal to listen beyond the local machine
-   without one. The token must not reveal the cluster secret, which on `main` it did.
+1. **Dashboard:** written and not yet run: `live.py`, which serves a run or a saved report, its page with progress and
+   the plan, and `RecorderRegistry.cancel`, which ends a run from another thread. Left: a new picture of the page for
+   `docs/dashboard.md`; the one in `docs/img` shows the page of `main`.
+2. **Security of the dashboard:** written and not yet run: its token, and the refusal to listen beyond the local machine
+   without one. The token has a setting of its own. On `main` it was the cluster secret if none was set, and showed it.
 3. **Deployment:** written and not yet run: the Docker image with a compose file and its test, a Kubernetes Job, the
    deployment guide, and `wheels.yml`, which builds and tests the wheels and attaches them to a release when a tag is
    pushed. Left: without `memory=` the engine takes half of the machine's memory also in a container that has less; and

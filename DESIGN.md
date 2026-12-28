@@ -253,6 +253,14 @@ numbers of a snapshot can be a frame apart. Halting the threads to make them fit
 are out of date a moment later. The hardware figures come from a Python thread that reads them twice a second beside the
 run and sees no data.
 
+**The live dashboard is one more reader,** in the process of the run. It serves the report of the moment as JSON, and the
+page draws only that, so a script can have every number that the page shows, and a saved report opens in the same page.
+
+**What listens beyond the local machine refuses to start without a secret,** so that nobody gets an open port by leaving
+something out. The address it listens on cannot be the protection: in a container a server has to listen on all
+interfaces, because it does not know the address at which others reach it. The dashboard is the only thing that listens
+today.
+
 **What happens at one moment is an event,** such as a group that closes or a request that is sent again. The log of
 events has a fixed size and counts what it drops, because a run can have more groups than anybody reads, and its record
 must not grow with them. An event for every frame, from which a trace could be drawn, was left out for the same reason.

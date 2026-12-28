@@ -195,7 +195,7 @@ the full catalog of metrics is in [`telemetry-reference.md`](telemetry-reference
 
 - **Recorder registry** — What the engine writes the metrics and events of one run to
   (`nautilus.RecorderRegistry`). Pass one to `nt.run` as `registry` and another thread can ask it for the
-  report while the run is under way.
+  report while the run is under way, or end the run.
 - **Metric** — A measured number: a counter (running total), gauge (latest value), or histogram
   (bucketed distribution). Each metric is described in the catalog with its unit, labels, and
   meaning.

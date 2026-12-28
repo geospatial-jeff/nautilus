@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nautilus telemetry</title>
+<style>
+  :root { --fg:#e6e6e6; --dim:#8a8f98; --bg:#0e1116; --panel:#171b22; --line:#262b33;
+          --live:#3fb950; --done:#8a8f98; --accent:#58a6ff; --stale:#d29922; --failed:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex;
+           align-items:center; gap:14px; flex-wrap:wrap; }
+  h1 { font-size:15px; margin:0; font-weight:600; }
+  .badge { padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600; }
+  .badge.live { background:rgba(63,185,80,.15); color:var(--live); }
+  .badge.completed { background:rgba(88,166,255,.18); color:var(--accent); }
+  .badge.failed { background:rgba(248,81,73,.16); color:var(--failed); }
+  .badge .dot, .statusbar .dot { width:8px; height:8px; border-radius:50%; background:currentColor;
+          display:inline-block; margin-right:6px; vertical-align:middle; }
+  .badge.live .dot, .statusbar.live .dot { animation:pulse 1.15s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.25; } }
+  .statusbar { padding:11px 18px; font-size:13px; font-weight:600; letter-spacing:.02em;
+          border-bottom:1px solid var(--line); display:flex; align-items:center; }
+  .statusbar.live { background:rgba(63,185,80,.10); color:var(--live); }
+  .statusbar.completed { background:rgba(88,166,255,.16); color:var(--accent); }
+  .statusbar.failed { background:rgba(248,81,73,.16); color:var(--failed); }
+  .statusbar.stale { background:rgba(210,153,34,.16); color:var(--stale); }
+  .meta { color:var(--dim); }
+  main { padding:18px; display:grid; gap:18px; max-width:1500px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  .panel h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim);
+              margin:0 0 10px; font-weight:600; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:right; padding:5px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th.l, td.l { text-align:left; }
+  th { color:var(--dim); font-weight:600; cursor:help; }
+  td.dim { color:var(--dim); }
+  .hw { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+  .hw .card { border:1px solid var(--line); border-radius:6px; padding:10px 12px; }
+  .hw .num { font-size:20px; font-weight:600; }
+  .hw .lbl { color:var(--dim); font-size:11px; }
+  .flow { overflow-x:auto; }
+  .flow svg { width:100%; height:auto; min-width:460px; }
+  .flow .edge { fill:none; stroke:var(--accent); stroke-linecap:round; }
+  .flow .parts circle { pointer-events:none; }
+  .flow .elabel { fill:var(--dim); font-size:10px; }
+  .flow .fnode rect { fill:#1f2630; stroke:var(--line); stroke-width:1.4; }
+  .flow .fnode.src rect { stroke:var(--live); }
+  .flow .fnode.snk rect { stroke:var(--accent); }
+  .flow .fnode .nid { fill:var(--fg); font-weight:600; font-size:12px; }
+  .flow .fnode .ncls { fill:var(--dim); font-size:10px; }
+  .flow .fnode .nrate { fill:var(--accent); font-size:11px; }
+  .flow .dcol { fill:var(--dim); font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .flowbar { display:flex; gap:8px; margin-bottom:10px; }
+  .ftog { color:var(--dim); font-size:11px; cursor:pointer; padding:2px 9px; border:1px solid var(--line);
+          border-radius:10px; }
+  .ftog.on { color:var(--fg); border-color:var(--accent); }
+  .flegend { color:var(--dim); font-size:11px; margin-top:10px; line-height:1.6; }
+  .act { display:grid; gap:9px; }
+  .actrow { display:grid; grid-template-columns:minmax(110px,170px) 1fr 44px; align-items:center; gap:10px; }
+  .actrow .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .actrow .name .cls { color:var(--dim); }
+  .actbar { display:flex; height:14px; border-radius:4px; overflow:hidden; background:var(--line); }
+  .actseg { height:100%; min-width:1px; }
+  .actrow .busy { text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .actlegend { color:var(--dim); font-size:11px; margin-top:11px; display:flex; flex-wrap:wrap; gap:6px 14px; }
+  .actlegend span { display:inline-flex; align-items:center; gap:5px; }
+  .actlegend i { width:10px; height:10px; border-radius:2px; }
+  .progress { margin-bottom:14px; }
+  #plan { margin:0; overflow-x:auto; color:var(--fg); font:inherit; }
+  .errors td { color:#f0a; text-align:left; white-space:normal; }
+  svg { display:block; }
+  .foot { color:var(--dim); padding:0 18px 18px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>nautilus</h1>
+  <span id="status" class="badge live"><span class="dot"></span>live</span>
+  <span class="meta" id="run">—</span>
+  <span class="meta" id="totals"></span>
+</header>
+<div id="statusbar" class="statusbar live"><span class="dot"></span>connecting…</div>
+<main>
+  <section class="panel"><h2>progress</h2><div id="splits" class="actbar progress"></div>
+    <div id="prog" class="hw"></div></section>
+  <section class="panel"><h2>hardware</h2><div id="hw" class="hw"></div></section>
+  <section class="panel"><h2>operators</h2><table id="ops"><thead></thead><tbody></tbody></table></section>
+  <section class="panel"><h2>activity</h2><div id="act" class="act"></div>
+    <div class="actlegend" id="actlegend"></div></section>
+  <section class="panel"><h2>flow</h2><div id="flowbar" class="flowbar"></div><div id="flow" class="flow"></div>
+    <div class="flegend" id="flegend"></div></section>
+  <section class="panel" id="planpanel" style="display:none"><h2>plan</h2><pre id="plan"></pre></section>
+  <section class="panel errors" id="errpanel" style="display:none"><h2>errors</h2>
+    <table id="errs"><tbody></tbody></table></section>
+</main>
+<p class="foot">facts only — the dashboard shows numbers, not conclusions ·
+  raw data at <a href="/api/telemetry.json">/api/telemetry.json</a></p>
+
+<script>
+// Human labels live in one place so they can be checked to contain no analysis verdicts.
+const LABELS = {
+  operator:"operator", class:"class", instances:"instances", rows_in:"rows in", rows_out:"rows out",
+  busy:"busy µs", busiest:"busiest µs", io_wait:"file read µs", queue:"queue", p50:"p50 µs", p99:"p99 µs",
+  splits:"splits done", groups:"groups closed", read:"read (MB)", requests:"requests sent · repeated · failed",
+  open_requests:"requests open, of at most", state:"state of open groups (MB)",
+  reserved:"memory reserved, of the limit (MB)", resident:"memory in use, of the limit (MB)",
+  held:"splits held back for memory (ms)",
+  cpu:"CPU %", rss:"memory (RSS, MB)", fds:"open fds", threads:"threads",
+  host_cpu:"host CPU %", host_mem:"host mem %", net_sent:"net out (KB)", net_recv:"net in (KB)",
+};
+const CAP = 120;           // rolling history length per series
+const hist = new Map();    // id -> [values]
+let meanings = {};         // metric name -> catalog meaning (for header tooltips)
+let lastDoc = null;        // most recent telemetry doc, so a click handler can re-render immediately
+// Live flow graph state. `prev` holds each series' cumulative value at the last poll so a rate is the
+// delta since then; `model` caches the built SVG so a poll only updates styling, never the DOM shape.
+const flow = { sig:null, model:null, prev:new Map(), prevT:null, maxRate:1, mode:"collapsed" };  // mode: "collapsed"|"instances"
+
+function push(id, v) {
+  const a = hist.get(id) || [];
+  a.push(v); if (a.length > CAP) a.shift();
+  hist.set(id, a); return a;
+}
+function fmt(n, d=0) { return (n==null) ? "—" : Number(n).toFixed(d); }
+function gauges(op) { const m={}; (op.gauges||[]).forEach(g=>m[g.name]=g.last); return m; }
+// One distribution over all instances of a stage: they share the boundaries, so the buckets add up.
+function hgram(ops, name) {
+  const all = ops.flatMap(o=>(o.histograms||[]).filter(h=>h.name===name));
+  if (!all.length) return null;
+  return { boundaries:all[0].boundaries, count:all.reduce((t,h)=>t+h.count,0), max:Math.max(...all.map(h=>h.max||0)),
+    buckets:all[0].buckets.map((_,i)=>all.reduce((t,h)=>t+h.buckets[i],0)) };
+}
+
+function pct(h, p) {                       // percentile from fixed-bucket histogram (boundary value)
+  if (!h || !h.count) return null;
+  const target = h.count * p; let cum = 0;
+  for (let i=0;i<h.buckets.length;i++){ cum += h.buckets[i];
+    if (cum >= target) return (i < h.boundaries.length) ? h.boundaries[i] : h.max; }
+  return h.max;
+}
+// A metric can appear once per label set (groups per output, state per stage) and once per instance.
+function sumCounter(ops, name){ return ops.reduce((t,o)=>t+(o.counters||[]).reduce((n,c)=>n+(c.name===name?c.value:0),0),0); }
+function sumGauge(ops, name){ return ops.reduce((t,o)=>t+(o.gauges||[]).reduce((n,g)=>n+(g.name===name?g.last:0),0),0); }
+const mb = n => (n==null) ? null : n/1e6;
+function spark(vals, max) {                 // inline SVG sparkline, no deps
+  const w=140,hh=34,n=vals.length; if(!n) return "";
+  const top = max || Math.max(1, ...vals);
+  const pts = vals.map((v,i)=>`${(i/(Math.max(1,n-1)))*w},${hh-(v/top)*hh}`).join(" ");
+  return `<svg width="${w}" height="${hh}"><polyline fill="none" stroke="var(--accent)"
+    stroke-width="1.5" points="${pts}"/></svg>`;
+}
+
+// What the status bar says for each status of a report. The rest of the line is added in render().
+const STATES = {
+  waiting:["live","waiting for the run to begin"], planning:["live","planning — headers are read"],
+  running:["live","running — live telemetry"], completed:["completed","run complete"],
+  failed:["failed","run failed"], cancelled:["failed","run cancelled"],
+};
+const isStage = o => !["run","store","process"].includes(o.kind);
+
+function render(doc) {
+  lastDoc = doc;   // kept so a click handler (flowSetMode) can re-render at once, not on the next poll
+  meanings = {}; ((doc.catalog&&doc.catalog.metrics)||[]).forEach(m=>meanings[m.name]=m.meaning);
+  const s = doc.summary, meta = doc.meta;
+  document.getElementById("run").textContent =
+    `run ${doc.run_id} · wall ${fmt(meta.wall_micros)} µs · ${meta.threads} threads`;
+  document.getElementById("totals").textContent =
+    `${s.total_rows_in} rows in → ${s.total_rows_out} rows out · ${s.total_errors} errors`;
+  const [kind, text] = STATES[doc.status] || ["live", doc.status];
+  const splits = `${s.splits_done} of ${s.splits_total} splits done`;
+  applyState(kind, text + (doc.status==="running" ? ` · ${splits}`
+    : kind==="live" ? "" : ` · ${splits} · ${s.total_rows_out} rows out · wall ${(meta.wall_micros/1e6).toFixed(1)}s`),
+    kind==="live" ? "live" : doc.status);
+
+  renderProgress(doc);
+  renderHardware(doc);
+
+  // operators table — one row per stage, over all its instances
+  const cols = ["operator","class","instances","rows_in","rows_out","busy","busiest","io_wait","queue","p50","p99"];
+  const leftCols = new Set(["operator","class"]);
+  document.querySelector("#ops thead").innerHTML = "<tr>" + cols.map(c=>{
+    const name = headerMetric(c);
+    return `<th class="${leftCols.has(c)?'l':''}" title="${name?esc(meanings[name]||""):''}">${LABELS[c]||c}</th>`;
+  }).join("") + "</tr>";
+  document.querySelector("#ops tbody").innerHTML = (s.per_stage||[]).map(st=>{
+    const of = doc.operators.filter(o=>o.operator_id===st.operator_id);
+    const ph = hgram(of,"operator.process_micros");
+    const e = (doc.edges||[]).find(e=>e.dst_operator_id===st.operator_id);
+    const val = {
+      operator:esc(st.operator_id), class:esc(of.length?of[0].op_class:""), instances:st.num_subtasks,
+      rows_in:st.rows_in_total, rows_out:st.rows_out_total,
+      busy:st.busy_micros_total, busiest:st.busiest_micros,
+      io_wait:sumCounter(of,"io.wait_micros")||"—",   // only the scan reads files
+      queue:e?e.max_queue_depth:"—",
+      p50:fmt(pct(ph,0.5)), p99:fmt(pct(ph,0.99)),
+    };
+    return "<tr>" + cols.map(c=>{
+      const left = leftCols.has(c);
+      return `<td class="${left?'l':(val[c]==='—'?'dim':'')}">${val[c]}</td>`;
+    }).join("") + "</tr>";
+  }).join("");
+
+  renderActivity(doc);
+  renderFlow(doc);
+
+  // plan — written only when it changes, so that a selection in it survives a poll
+  const plan = document.getElementById("plan");
+  document.getElementById("planpanel").style.display = doc.plan ? "" : "none";
+  if (plan.textContent !== (doc.plan||"")) plan.textContent = doc.plan||"";
+
+  // errors
+  const errs = doc.errors||[];
+  document.getElementById("errpanel").style.display = errs.length ? "" : "none";
+  document.querySelector("#errs tbody").innerHTML = errs.map(e=>
+    `<tr><td>${esc(e.operator_id)} · ${esc(e.phase)}${e.split!=null?` · split ${esc(e.split)}`:""} · ${esc(e.exc_type)}: ${esc(e.message)}</td></tr>`).join("");
+}
+
+// --- progress ------------------------------------------------------------------------------------
+// How far the run is and what it has used: splits, groups, requests, and memory against the limit.
+function renderProgress(doc){
+  const run=doc.operators.filter(o=>o.kind==="run"), store=doc.operators.filter(o=>o.kind==="store");
+  const bar=document.getElementById("splits"), el=document.getElementById("prog"), s=doc.summary;
+  if(!run.length){ bar.innerHTML=""; el.innerHTML='<div class="meta">nothing recorded</div>'; return; }
+  const admitted=sumCounter(run,"run.splits_admitted"), under=Math.max(0,admitted-s.splits_done);
+  const seg=(n,color,lbl)=>s.splits_total ? `<div class="actseg" style="flex-basis:${(n/s.splits_total*100).toFixed(2)}%;`
+    + `background:${color}" title="${n} splits ${lbl}"></div>` : "";
+  bar.innerHTML = seg(s.splits_done,"var(--live)","done") + seg(under,"var(--accent)","under way");
+
+  const closed=sumCounter(doc.operators,"output.groups_closed"), groups=sumGauge(run,"output.groups_total");
+  const limit=mb(doc.meta.memory_limit_bytes), read=mb(sumCounter(store,"io.bytes_read"));
+  const open=sumGauge(store,"io.in_flight"), most=sumGauge(store,"io.capacity");
+  const state=mb(sumGauge(run,"state.stage_bytes")), paid=mb(sumGauge(run,"memory.paid_bytes"));
+  const resident=mb(sumGauge(run,"memory.resident_bytes")), held=sumCounter(run,"memory.wait_micros")/1000;
+  const requests=["io.requests","io.requests_repeated","io.requests_failed"].map(n=>sumCounter(store,n));
+  el.innerHTML=[
+    card(LABELS.splits, `${s.splits_done} / ${s.splits_total}`, push("splits",s.splits_done), s.splits_total),
+    card(LABELS.groups, `${closed} / ${groups}`, push("groups",closed), groups),
+    card(LABELS.read, fmt(read,1), push("read",read)),
+    card(LABELS.requests, requests.join(" · "), push("requests",requests[0])),
+    card(LABELS.open_requests, `${open} / ${most}`, push("open",open), most),
+    card(LABELS.state, fmt(state,1), push("state",state)),
+    card(LABELS.reserved, `${fmt(paid)} / ${fmt(limit)}`, push("paid",paid), limit),
+    card(LABELS.resident, `${fmt(resident)} / ${fmt(limit)}`, push("resident",resident), limit),
+    card(LABELS.held, fmt(held), push("held",held)),
+  ].join("");
+}
+
+// --- hardware ------------------------------------------------------------------------------------
+function renderHardware(doc){
+  const el=document.getElementById("hw"), proc=doc.operators.find(o=>o.kind==="process");
+  if(!proc){ el.innerHTML='<div class="meta">no hardware samples yet; they need psutil (the extra nautilus[system])</div>';
+    return; }
+  const g=gauges(proc), kb=n=>(n==null)?null:n/1024;
+  // The CPU of the process counts 100 per core, that of the host 100 for all cores together.
+  el.innerHTML=[["cpu",g["process.cpu_percent"],100*(doc.meta.cores||1)], ["rss",mb(g["process.rss_bytes"])],
+    ["fds",g["process.num_fds"]], ["threads",g["process.num_threads"]],
+    ["host_cpu",g["host.cpu_percent"],100], ["host_mem",g["host.mem_percent"],100],
+    ["net_sent",kb(g["host.net_bytes_sent"])], ["net_recv",kb(g["host.net_bytes_recv"])]]
+    .map(([id,v,max])=>card(LABELS[id], fmt(v), v==null ? hist.get("hw:"+id) : push("hw:"+id,v), max)).join("");
+}
+
+// --- activity breakdown --------------------------------------------------------------------------
+// Where each operator's share of the run wall went, as one stacked bar per operator. The segments are
+// disjoint slices the report already carries: compute is runtime.cpu_micros, off core is the rest of
+// runtime.step_micros, and io.wait_micros, which step time leaves out, is the reading of local files. A bar
+// spans (instances × wall), so each segment reads as a share of that operator's available time; 'other' is the
+// wall those slices do not cover. The last bar is all operators together and spans (threads × wall). Facts
+// only — the segments are measured microseconds, with no verdict attached.
+const ACT = [
+  {key:"compute",   lbl:"compute",    color:"#3fb950"},
+  {key:"off_core",  lbl:"off core",   color:"#d29922"},
+  {key:"src_io",    lbl:"source I/O", color:"#a371f7"},
+  {key:"other",     lbl:"other",      color:"#3d444d"},
+];
+function renderActivity(doc){
+  const el=document.getElementById("act"), leg=document.getElementById("actlegend");
+  const wall=doc.meta.wall_micros||0, ops=doc.operators.filter(isStage);
+  if(!ops.length || !wall){ el.innerHTML='<div class="meta">no activity yet</div>'; leg.innerHTML=""; return; }
+  const row=(id,cls,of,span)=>{
+    const step=sumCounter(of,"runtime.step_micros"), a={src_io:sumCounter(of,"io.wait_micros")};
+    a.compute=Math.min(step, sumCounter(of,"runtime.cpu_micros"));
+    a.off_core=step-a.compute;
+    a.other=Math.max(0, span-step-a.src_io);
+    const segs=ACT.map(c=>{ const v=a[c.key]; if(v<=0) return "";
+      const p=v/span*100;
+      return `<div class="actseg" style="flex-basis:${p.toFixed(2)}%;background:${c.color}"
+        title="${c.lbl} · ${fmt(v)} µs · ${p.toFixed(0)}%"></div>`; }).join("");
+    return `<div class="actrow"><div class="name">${esc(id)} <span class="cls">${esc(clip(cls,14))}</span></div>`
+      + `<div class="actbar">${segs}</div>`
+      + `<div class="busy">${(a.compute/span*100).toFixed(0)}%</div></div>`;
+  };
+  const threads=doc.meta.threads||1;
+  el.innerHTML=[...new Set(ops.map(o=>o.operator_id))].map(id=>{
+    const of=ops.filter(o=>o.operator_id===id); return row(id, of[0].op_class||"", of, of.length*wall);
+  }).join("") + row("all", `${threads} threads`, ops, threads*wall);
+  leg.innerHTML = ACT.map(c=>`<span><i style="background:${c.color}"></i>${c.lbl}</span>`).join("")
+    + `<span>· bar = instances × run wall, for all = threads × run wall · right column = compute share</span>`;
+}
+function headerMetric(c){return {rows_in:"operator.rows_in",rows_out:"operator.rows_out",
+  busy:"runtime.step_micros",busiest:"runtime.step_micros",io_wait:"io.wait_micros",queue:"edge.queue_depth",
+  p50:"operator.process_micros",p99:"operator.process_micros"}[c]||null;}
+function card(lbl,num,h,max){return `<div class="card"><div class="num">${num}</div>
+  <div class="lbl">${lbl}</div>${spark(h||[],max)}</div>`;}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+
+// --- live flow graph -----------------------------------------------------------------------------
+// A service-mesh-style view (in the spirit of Istio/Kiali): stages are nodes, the ways between them are edges,
+// and dots ride each edge at the rate rows are moving through it right now. Line weight encodes the
+// rows carried so far and the stroke warms toward amber as payloads wait before the next stage. All three
+// are facts already in the report — operator.rows_in, rows_received_total, edge.queue_depth — and a rate is
+// the difference between two polls. render() rebuilds the SVG only when the topology changes; each poll just
+// restyles it, and one requestAnimationFrame loop carries the dots.
+const PART_CAP=18, SPAWN_MAX=16, PART_SPEED=0.55, SVGNS="http://www.w3.org/2000/svg";
+let flowLast=null;
+
+function fmtRows(n){ n=Number(n)||0;
+  if(n>=1e6) return (n/1e6).toFixed(1)+"M";
+  if(n>=1e3) return (n/1e3).toFixed(1)+"k";
+  return String(Math.round(n)); }
+function clip(s,n){ s=String(s); return s.length>n ? s.slice(0,n-1)+"…" : s; }
+function lerpColor(t){ const a=[88,166,255], b=[210,153,34];   // accent -> amber, by waiting payloads per instance
+  t=Math.max(0,Math.min(1,t)); const c=a.map((v,i)=>Math.round(v+(b[i]-v)*t));
+  return `rgb(${c[0]},${c[1]},${c[2]})`; }
+
+function layoutFlow(nodes, edges){
+  // Layered left-to-right: a node's column is its longest hop-distance from a source, so every edge
+  // points rightward. Relaxing over all edges |nodes| times settles that longest path (the graph is a DAG).
+  const rank=new Map(); nodes.forEach(n=>rank.set(n.operator_id,0));
+  for(let it=0; it<nodes.length; it++)
+    for(const e of edges) rank.set(e.dst, Math.max(rank.get(e.dst), rank.get(e.src)+1));
+  const byRank=new Map();
+  nodes.forEach(n=>{ const r=rank.get(n.operator_id);
+    if(!byRank.has(r)) byRank.set(r,[]); byRank.get(r).push(n); });
+  // mtop reserves a band above the nodes for the edge labels (drawn there so a label longer than the
+  // node gap floats over empty space instead of cutting into a box); mbot is a small bottom margin.
+  const W=140,H=54,colGap=200,rowGap=28,mx=44,mtop=46,mbot=18;
+  let maxRank=0,maxCol=1; rank.forEach(r=>{ if(r>maxRank) maxRank=r; });
+  byRank.forEach(a=>{ if(a.length>maxCol) maxCol=a.length; });
+  const colH=maxCol*H+(maxCol-1)*rowGap, pos=new Map();
+  byRank.forEach((arr,r)=>{ const h=arr.length*H+(arr.length-1)*rowGap, y0=mtop+(colH-h)/2;
+    arr.forEach((n,i)=>pos.set(n.operator_id,{x:mx+r*colGap, y:y0+i*(H+rowGap)})); });
+  return {pos, w:mx*2+maxRank*colGap+W, h:mtop+colH+mbot, nodeW:W, nodeH:H};
+}
+
+function buildFlowSvg(nodes, edges, lay){
+  const pos=lay.pos, W=lay.nodeW, H=lay.nodeH;
+  const eSvg=edges.map(e=>{ const a=pos.get(e.src), b=pos.get(e.dst);
+    const sx=a.x+W, sy=a.y+H/2, dx=b.x, dy=b.y+H/2, mx=(sx+dx)/2;
+    return `<path class="edge" marker-end="url(#ah)" d="M${sx},${sy} C${mx},${sy} ${mx},${dy} ${dx},${dy}"/>`
+      + `<g class="parts"></g>`;
+  }).join("");
+  const nSvg=nodes.map(n=>{ const p=pos.get(n.operator_id);
+    const cls=n._source ? "src" : (n._sink ? "snk" : "");
+    return `<g class="fnode ${cls}">`
+      + `<rect x="${p.x}" y="${p.y}" width="${W}" height="${H}" rx="7"/>`
+      + `<text class="nid" x="${p.x+11}" y="${p.y+19}">${esc(n.operator_id)}</text>`
+      + `<text class="ncls" x="${p.x+11}" y="${p.y+34}">${esc(clip(n.op_class||"",18))}</text>`
+      + `<text class="nrate" x="${p.x+11}" y="${p.y+48}">—</text></g>`;
+  }).join("");
+  // Edge labels sit in the band above the nodes (mtop in layoutFlow), centred over each edge. Kept out of
+  // the row so a label wider than the node gap floats over empty panel background instead of cutting into
+  // a box; anchored to the source node's top, so a cross-row edge's label still clears both its nodes.
+  const lSvg=edges.map(e=>{ const a=pos.get(e.src), b=pos.get(e.dst);
+    const cx=(a.x+W+b.x)/2;
+    return `<text class="elabel" x="${cx}" y="${(a.y-9).toFixed(1)}" text-anchor="middle"></text>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${lay.w} ${lay.h}" width="${lay.w}" height="${lay.h}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="dataflow graph">`
+    + `<defs><marker id="ah" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">`
+    + `<path d="M0,0 L6,3 L0,6 Z" fill="var(--dim)"/></marker></defs>${eSvg}${nSvg}${lSvg}</svg>`;
+}
+
+function bindFlowModel(flowEl, nodes, edges){
+  const svg=flowEl.querySelector("svg");
+  const paths=svg.querySelectorAll(".edge"), parts=svg.querySelectorAll(".parts"),
+        labels=svg.querySelectorAll(".elabel"), nrates=svg.querySelectorAll(".nrate");
+  flow.model={ edges: edges.map((e,i)=>({ src:e.src, dst:e.dst,
+      path:paths[i], group:parts[i], label:labels[i], len:paths[i].getTotalLength(),
+      particles:[], spawnAcc:0, rate:0, total:0, qfrac:0, color:"rgb(88,166,255)" })),
+    nodeById:new Map() };
+  nodes.forEach((n,i)=>flow.model.nodeById.set(n.operator_id, nrates[i]));
+  flow.prev.clear(); flow.prevT=null;   // a structural rebuild is a fresh run: drop stale cumulatives
+}
+
+function renderFlow(doc){
+  const flowEl=document.getElementById("flow"), flegend=document.getElementById("flegend");
+  if(!doc.topology || !doc.topology.nodes.length){
+    flowEl.innerHTML='<div class="meta">no topology yet</div>'; flow.sig=null; flow.model=null;
+    flegend.innerHTML=""; document.getElementById("flowbar").innerHTML=""; return; }
+  const now=(window.performance&&performance.now)?performance.now():Date.now();
+  const dt=flow.prevT!=null ? Math.max(1e-3,(now-flow.prevT)/1000) : null; flow.prevT=now;
+  const rate=(key,cur)=>{ const prev=flow.prev.get(key); flow.prev.set(key,cur);
+    return (dt!=null && prev!=null) ? Math.max(0,(cur-prev)/dt) : 0; };
+
+  // The topology has the stages. The first edge begins at the reader, which hands out the splits and is none.
+  const edges=(doc.edges||[]).map(e=>({src:e.src_operator_id, dst:e.dst_operator_id, rows:e.rows_received_total}));
+  const dsts=new Set(edges.map(e=>e.dst)), srcs=new Set(edges.map(e=>e.src));
+  const stages=doc.topology.nodes, known=new Set(stages.map(n=>n.operator_id));
+  const nodes=[...srcs].filter(id=>!known.has(id)).map(id=>({operator_id:id, op_class:"", num_subtasks:1}))
+    .concat(stages);
+  nodes.forEach(n=>{ n._source=!dsts.has(n.operator_id); n._sink=!srcs.has(n.operator_id); });
+  const instOf=new Map(stages.map(n=>[n.operator_id, doc.operators.filter(o=>o.operator_id===n.operator_id)]));
+  const admitted=sumCounter(doc.operators,"run.splits_admitted");
+
+  renderFlowToggle(flow.mode);
+  flegend.innerHTML = flow.mode==="instances"
+    ? "every operator is expanded to its instances · any instance can send to any instance of the next stage · "
+      + "each box shows that instance's live rate, so uneven work shows as one instance outpacing its siblings"
+    : "dots trace rows moving to each stage right now · line weight = rows carried so far · "
+      + "stroke is amber when a payload waits for every instance of the next stage";
+  if(flow.mode==="instances"){ flow.sig=null; flow.model=null;
+    renderInstFlow(nodes, instOf, edges, admitted, rate); return; }
+
+  // Collapsed view: one node per operator.
+  const sig=nodes.map(n=>n.operator_id).join(",")+"|"+edges.map(e=>e.src+">"+e.dst).join(",");
+  if(sig!==flow.sig){ flow.sig=sig;
+    flowEl.innerHTML=buildFlowSvg(nodes,edges,layoutFlow(nodes,edges)); bindFlowModel(flowEl,nodes,edges); }
+
+  const waiting=new Map();      // payloads before each stage right now
+  doc.operators.forEach(o=>(o.gauges||[]).forEach(g=>{
+    if(g.name==="edge.queue_depth") waiting.set(g.labels.edge_dst, g.last); }));
+  const width=new Map(nodes.map(n=>[n.operator_id, n.num_subtasks||1]));
+
+  let maxTotal=1, maxRate=1;
+  flow.model.edges.forEach((m,i)=>{ m.total=edges[i].rows||0; m.rate=rate("e:"+m.src+">"+m.dst,m.total);
+    m.queue=waiting.get(m.dst)||0; m.qfrac=Math.min(1,m.queue/width.get(m.dst));
+    if(m.total>maxTotal) maxTotal=m.total; if(m.rate>maxRate) maxRate=m.rate; });
+  flow.maxRate=maxRate;
+  flow.model.edges.forEach(m=>{ const relT=m.total/maxTotal; m.color=lerpColor(m.qfrac);
+    m.path.setAttribute("stroke",m.color);
+    m.path.setAttribute("stroke-width",(1.5+5*relT).toFixed(2));
+    m.path.setAttribute("stroke-opacity",(0.22+0.5*relT).toFixed(2));
+    m.label.textContent=fmtRows(m.total)+(m.queue?` · ${m.queue} waiting`:""); });
+  // Each node's number is the rows it takes in — its processing load — summed over its instances. The reader
+  // takes in none, so it shows the splits it has begun to read.
+  flow.model.nodeById.forEach((el,id)=>{ const of=instOf.get(id), unit=of?"rows":"splits";
+    const cur=of ? sumCounter(of,"operator.rows_in") : admitted, rt=rate("o:"+id, cur);
+    el.textContent = rt>0 ? `${fmtRows(rt)} ${unit}/s` : `${fmtRows(cur)} ${unit}`; });
+}
+
+// The flow panel has two views. Switching forces a rebuild (they share the #flow element but not their DOM shape).
+function renderFlowToggle(mode){
+  const btn=(m,l)=>`<span class="ftog${m===mode?" on":""}" onclick="flowSetMode('${m}')">${l}</span>`;
+  document.getElementById("flowbar").innerHTML = btn("collapsed","collapsed")+btn("instances","instances");
+}
+function flowSetMode(m){ flow.mode=m; flow.sig=null; flow.model=null; flow.prev.clear(); if(lastDoc) render(lastDoc); }
+
+// Per-instance flow: every operator expanded into its instances, edges drawn as an all-to-all mesh. Redrawn
+// whole each poll (no cached model or animated dots), since it is a full rebuild; each box shows that
+// instance's live rate, so an owner of much state shows as one box outpacing its siblings.
+const MESH_MAX=400;     // more lines than this between two stages become one, for machines with many cores
+function renderInstFlow(nodes, instOf, edges, admitted, rate){
+  const order=nodes.map(n=>n.operator_id);     // the report has them in the order in which data passes
+  const counts=nodes.map(n=>Math.max(1,(instOf.get(n.operator_id)||[]).length));
+  const W=124,H=40,vg=14,mx=44,mtop=54,mbot=20,colGap=230;
+  const maxN=Math.max(1,...counts), colH=maxN*H+(maxN-1)*vg;
+  const colX=i=>mx+i*colGap, w=mx*2+(nodes.length-1)*colGap+W, h=mtop+colH+mbot;
+  const iy=(n,i)=>{ const sh=n*H+(n-1)*vg, y0=mtop+(colH-sh)/2; return y0+i*(H+vg); };
+  let eSvg="", boxSvg="", labSvg="";
+  nodes.forEach((n,ci)=>{
+    const id=n.operator_id, of=instOf.get(id), nn=counts[ci], x=colX(ci), cls=n._source?"src":(n._sink?"snk":"");
+    labSvg+=`<text class="dcol" x="${x+W/2}" y="${mtop-32}" text-anchor="middle">`
+      + `${esc(id)}${nn>1?" · ×"+nn:""}</text>`;
+    for(let i=0;i<nn;i++){
+      const y=iy(nn,i), cur=of ? sumCounter([of[i]],"operator.rows_in") : admitted, rt=rate("i:"+id+":"+i, cur);
+      const lbl=nn>1 ? "#"+of[i].subtask_index : esc(clip(n.op_class||id,15));
+      boxSvg+=`<g class="fnode ${cls}"><rect x="${x}" y="${y}" width="${W}" height="${H}" rx="6"/>`
+        + `<text class="nid" x="${x+10}" y="${y+16}">${lbl}</text>`
+        + `<text class="nrate" x="${x+10}" y="${y+31}">${rt>0?fmtRows(rt)+"/s":fmtRows(cur)}</text></g>`;
+    }
+  });
+  edges.forEach(e=>{
+    const a=order.indexOf(e.src), b=order.indexOf(e.dst), na=counts[a], nb=counts[b];
+    const x1=colX(a)+W, x2=colX(b), mxp=(x1+x2)/2, mesh=na>1&&nb>1;
+    labSvg+=`<text class="elabel" x="${mxp}" y="${mtop-10}" text-anchor="middle">${fmtRows(e.rows)}</text>`;
+    const style=mesh?"stroke-opacity:.16;stroke-width:1.4":"stroke-opacity:.42;stroke-width:2.4";
+    const line=(y1,y2)=>`<path class="edge" style="${style}" d="M${x1},${y1} C${mxp},${y1} ${mxp},${y2} ${x2},${y2}"/>`;
+    if(na*nb>MESH_MAX){ eSvg+=line(mtop+colH/2, mtop+colH/2); return; }
+    for(let i=0;i<na;i++) for(let j=0;j<nb;j++) eSvg+=line(iy(na,i)+H/2, iy(nb,j)+H/2);
+  });
+  document.getElementById("flow").innerHTML=`<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" `
+    + `preserveAspectRatio="xMinYMin meet" role="img" aria-label="dataflow of the instances">${eSvg}${boxSvg}${labSvg}</svg>`;
+}
+
+function animateFlow(ts){
+  if(flow.model){
+    const dt = flowLast!=null ? Math.min(0.1,(ts-flowLast)/1000) : 0;
+    for(const m of flow.model.edges){
+      if(m.len>0 && m.rate>0 && flow.maxRate>0){
+        m.spawnAcc += SPAWN_MAX*(m.rate/flow.maxRate)*dt;   // busier edge spawns more dots per second
+        while(m.spawnAcc>=1){ m.spawnAcc-=1;
+          if(m.particles.length>=PART_CAP){ m.spawnAcc=0; break; }   // cap: never burst when it frees up
+          const c=document.createElementNS(SVGNS,"circle"); c.setAttribute("r","2.6");
+          m.group.appendChild(c); m.particles.push({t:0,el:c}); }
+      }
+      for(let i=m.particles.length-1;i>=0;i--){ const p=m.particles[i]; p.t+=PART_SPEED*dt;
+        if(p.t>=1){ p.el.remove(); m.particles.splice(i,1); continue; }
+        const pt=m.path.getPointAtLength(p.t*m.len);
+        p.el.setAttribute("cx",pt.x.toFixed(1)); p.el.setAttribute("cy",pt.y.toFixed(1));
+        p.el.setAttribute("fill",m.color); }
+    }
+  }
+  flowLast=ts; requestAnimationFrame(animateFlow);
+}
+// Respect prefers-reduced-motion: skip the dots entirely; edge weight, color, and labels still convey it.
+if(!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches))
+  requestAnimationFrame(animateFlow);
+
+let over = false;        // sticky once the run reports its end, so a later poll miss does not replace it
+let fails = 0;           // consecutive failed polls → the run's process went away
+
+function applyState(kind, text, status) {
+  const bar = document.getElementById("statusbar");
+  bar.className = "statusbar " + kind;
+  bar.innerHTML = (kind==="live" ? '<span class="dot"></span>' : kind==="completed" ? "✓ " : "⚠ ") + esc(text);
+  const badge = document.getElementById("status");
+  badge.className = "badge " + (kind==="stale" ? "completed" : kind);
+  badge.innerHTML = (kind==="live" ? '<span class="dot"></span>' : "") + esc(status);
+  document.title = (kind==="live" ? "● live" : kind==="completed" ? "✓ complete" : "⚠ "+(kind==="stale" ? "offline" : status)) + " · nautilus";
+  if (kind==="completed" || kind==="failed") over = true;
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/telemetry.json", {cache:"no-store"});
+    if (!r.ok) throw new Error("http " + r.status);
+    fails = 0;
+    render(await r.json());
+  } catch (e) {
+    // The server is gone or unreachable. Once the run is over we keep showing how it ended; before
+    // that, a few misses in a row means it stopped mid-run — say so rather than freezing on stale numbers.
+    if (!over && ++fails >= 4) applyState("stale", "disconnected — the run's process has stopped", "disconnected");
+  }
+}
+tick(); setInterval(tick, 750);
+</script>
+</body>
+</html>

@@ -1,18 +1,107 @@
 # The live dashboard
 
-The native engine has no dashboard: it serves nothing over HTTP.
-The live dashboard is part of the Python engine, on the branch `main`.
+`nautilus dashboard <pipeline>` runs a pipeline and serves a live telemetry dashboard over HTTP: one page
+that refreshes as the run proceeds. Point it at a job to answer one question while it is still running —
+**where is the time going?** For the command's options (`--port`, `--host`, telemetry tier), see the
+[CLI reference](cli-reference.md#dashboard).
 
-What answers its question — **where is the time going?** — is the report of a run, `result.telemetry`. A
-`nautilus.RecorderRegistry` gives it from another thread while the run is still under way:
+The dashboard reports measured numbers and stops there — it never labels a stage "slow" or a run
+"healthy." Reading the panels is the analysis, and that part is yours. Here is what each one is telling you.
+Each underlying metric is defined in the [telemetry reference](telemetry-reference.md).
 
-- **Hardware** — `report.operator("process")`, with the CPU, memory, threads and network of the process and
-  the host.
-- **Operators and activity** — `report.summary.per_stage`, with the rows and the busy time of each stage and
-  the busy time of its busiest instance.
-- **Flow** — `report.edges`, with what went into each stage and the most that waited before it, and
-  `report.plan`, the text of `nt.explain`.
-- **Errors** — `report.errors`. The exception that `nt.run` raises has its report as `.telemetry`.
+## Progress
 
-Like the dashboard, the report gives measured numbers and stops there. Each field is defined in the
-[telemetry reference](telemetry-reference.md).
+How far the run is, and what it has used. The bar shows the **splits**, the pieces in which the input is read:
+those that every stage has finished, and those under way.
+
+- **groups closed** counts the groups whose state has become a result, of all groups that close at a split known
+  beforehand.
+- **read** and **requests** are what was fetched. Requests are zero for local files. Beside the requests sent are
+  those that were sent again and those that failed.
+- **requests open, of at most** compares the requests under way with the most that the engine sends at once. At that
+  most while threads have nothing to do, the store or the network sets the pace.
+- **memory reserved** is what the engine has set aside under the limit: a split is read only if it fits. **memory in
+  use** is what the operating system counts for the whole process.
+- **splits held back for memory** is how long the next split had to wait for that. If it grows while threads
+  have nothing to do, the memory limit sets the pace.
+
+## Hardware
+
+What the process uses — CPU%, resident memory, open files and threads — and the CPU, memory and network of its host,
+each with a rolling sparkline. The process counts 100% per core, the host 100% for all cores together. This panel needs
+`psutil`, which the extra `nautilus[system]` installs.
+
+## Operators
+
+One row per stage of the engine, over all its instances. Read a row across:
+
+- **rows in → rows out** shows where the data shrinks: at the scan by a filter, or by sums that it holds itself.
+- **busy µs vs busiest µs** compares the time of all instances together with that of the one that worked
+  most. A busiest instance near the wall time of the run gates its stage: more threads cannot make that
+  stage faster.
+- **file read µs** is the time the scan read local files, which is not in its busy time.
+- **queue** is the most that ever waited before the stage. The queues have no limit; follow a long one to the
+  stage behind it.
+- **p50 / p99 µs** are processing times per payload; a wide gap is a few slow payloads, not a uniformly slow
+  stage.
+
+## Activity
+
+Each operator's share of the run's wall, split into where that time went: **compute**, **off core** (inside a call,
+but without a core, because other threads had them or the operating system was at work), a source's **I/O** on local
+files, and **other**, when the instance had nothing to do. The last bar takes all stages together against the time
+that the threads had. If most of that is *other*, the threads waited for input or for memory, and the progress panel
+says which.
+
+## Flow
+
+The way of the data, live, from the reader through the stages: dots trace rows on their way to each stage, a line
+thickens with the rows it has carried, and its stroke turns amber as payloads wait before the next stage. A
+**toggle** changes the view:
+
+- **collapsed** — one node per stage.
+- **instances** — every stage expanded into its instances. Each box carries that instance's live rate, so uneven
+  work reads at a glance as one box outpacing its siblings.
+
+## Plan
+
+What the planner decided: the text of `nt.explain` for this run.
+
+## Errors
+
+Hidden until a run has failed, then it names the stage, the phase, the split and the exception. The command itself ends
+with a run that fails and prints the error, so you find this panel in a saved report.
+
+## A saved report
+
+`nautilus serve --report PATH` shows the report of a finished run in the same page, without running
+anything. `nautilus run --save PATH` writes one. A run that failed has its report on the exception:
+
+```
+except Exception as error:
+    pathlib.Path("report.json").write_text(error.telemetry.to_json())
+```
+
+## For scripts and probes
+
+`/api/telemetry.json` is the report of this moment, as the page reads it. Its `status` is `waiting`, `planning`,
+`running`, `completed`, `failed` or `cancelled`. `/healthz` answers `ok` as long as the process serves.
+
+## Beyond the local machine
+
+The report shows the plan with its paths and addresses, so the dashboard listens only to the local machine unless you
+say otherwise. With `--host 0.0.0.0`, or any other address that a network can reach, it refuses to start without a token:
+
+```
+export NAUTILUS_DASHBOARD_TOKEN=$(openssl rand -hex 32)
+nautilus dashboard jobs:totals --host 0.0.0.0
+```
+
+`NAUTILUS_DASHBOARD_TOKEN=@/path/to/file` reads the token from a file. Once a token is set, every request but
+`/healthz` needs it, also on the local machine:
+
+- A browser asks for a user name and a password. The password is the token, and the name can be anything.
+- A script sends the header `Authorization: Bearer <token>`.
+
+The connection is not encrypted, so whoever can read the traffic can read the token. On a network you do not trust,
+leave the dashboard on the local machine and reach it through an SSH tunnel.
