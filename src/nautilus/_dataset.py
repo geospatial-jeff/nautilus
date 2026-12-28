@@ -150,8 +150,10 @@ class Dataset:
         """Write a Zarr group, which must not exist yet, with one array per aggregate. Nothing happens before
         :func:`run`.
 
-        The keys must hold every dimension of the source over which the aggregates vary, as in
-        ``group_by("month", "y", "x")``. The arrays then have the dimensions month, y and x.
+        The keys must hold every dimension of the source except the one along which it is read, such as the time of a
+        Zarr array. Further keys, as month in ``group_by("month", "y", "x")``, make one more dimension in front, with a
+        place per group in rising order. Their values are attributes of the Zarr group: ``{"month": ["2023-05"]}``.
+        A missing value is written as NaN, and is an error in an array of integers.
         """
         with _naming("write_zarr"):
             if self._verb != "group_by":
