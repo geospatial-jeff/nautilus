@@ -137,7 +137,14 @@ impl Stack {
     }
 
     fn add_column(&mut self, name: &str, data_type: DataType, varies: Varies, values: Option<ArrayRef>) {
-        self.schema.columns.push(SchemaColumn { name: name.into(), data_type, varies, values, range: None });
+        self.schema.columns.push(SchemaColumn {
+            name: name.into(),
+            data_type,
+            varies,
+            values,
+            range: None,
+            missing: false,
+        });
     }
 
     fn wanted(&self, wanted: &Wanted) -> Result<Vec<&Band>> {

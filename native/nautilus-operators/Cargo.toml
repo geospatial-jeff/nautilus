@@ -15,3 +15,7 @@ nautilus-core.workspace = true
 nautilus-expr.workspace = true
 nautilus-reduce.workspace = true
 arrow.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+proptest.workspace = true

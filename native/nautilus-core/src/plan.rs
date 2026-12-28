@@ -232,14 +232,52 @@ pub enum BinaryOp {
     Or,
 }
 
-/// A number or a bool written into the plan. JSON has no NaN and no infinity, so neither can be written.
+/// A number or a bool written into the plan. JSON has no NaN and no infinity, so these are the texts `"NaN"`,
+/// `"Infinity"` and `"-Infinity"`. A whole number that does not fit into 64 bits with a sign is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 #[allow(missing_docs)]
 pub enum Literal {
     Bool(bool),
     Int(i64),
-    Float(f64),
+    Float(#[serde(with = "float")] f64),
+}
+
+mod float {
+    use std::fmt;
+
+    use serde::de::{Error, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    const NAMES: [(&str, f64); 3] = [("NaN", f64::NAN), ("Infinity", f64::INFINITY), ("-Infinity", f64::NEG_INFINITY)];
+
+    pub fn serialize<S: Serializer>(number: &f64, to: S) -> Result<S::Ok, S::Error> {
+        match NAMES.iter().find(|(_, special)| number.total_cmp(special).is_eq() || number.is_nan()) {
+            Some((name, _)) => to.serialize_str(name),
+            None => to.serialize_f64(*number),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+        from.deserialize_any(Float)
+    }
+
+    /// Takes no whole numbers: one that `Literal::Int` could not take would be rounded here without an error.
+    struct Float;
+
+    impl Visitor<'_> for Float {
+        type Value = f64;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a number with a fraction, NaN, Infinity or -Infinity")
+        }
+        fn visit_f64<E: Error>(self, number: f64) -> Result<f64, E> {
+            Ok(number)
+        }
+        fn visit_str<E: Error>(self, text: &str) -> Result<f64, E> {
+            let known = NAMES.iter().find(|(name, _)| *name == text);
+            known.map(|(_, number)| *number).ok_or_else(|| E::custom(format!("{text} is no number")))
+        }
+    }
 }
 
 /// Data that a plan refers to by its place in the list. It is handed over by pointer, so it is not copied and does not

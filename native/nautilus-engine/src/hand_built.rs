@@ -18,7 +18,7 @@ use nautilus_parquet::FileWriter;
 use nautilus_zarr::{Group, GroupWriter};
 use serde_json::Value;
 
-use crate::order::{self, Groups};
+use crate::old_order::{self as order, Groups};
 
 /// Builds the plan of `season` or `zarr`. `arguments` is a JSON object:
 ///
@@ -79,6 +79,7 @@ fn zarr(path: &str, fetch: &dyn Fetch, instances: usize) -> Result<PhysicalPlan>
         group_of_item: of_item,
         group_keys: vec![],
         groups: 1,
+        columns: vec![ValueType::Float32],
         keys: vec![("latitude".into(), KeyLayout::Axis { dimension: 1, group, values: latitude })],
         aggregates: vec![aggregate("mean", Function::Mean, ValueType::Float64)],
         grid: Arc::new(source.grid().clone()),
@@ -150,6 +151,7 @@ fn season(
         group_of_item: months.of_item,
         group_keys: months.keys,
         groups: months.count,
+        columns: vec![ValueType::Float32],
         keys: cells.map(|(dimension, name)| (name.to_string(), KeyLayout::Cell { dimension })).collect(),
         aggregates: vec![
             aggregate("ndvi_max", Function::Max, ValueType::Float32),
@@ -173,6 +175,7 @@ fn season(
         group_of_item: weeks.of_item,
         group_keys: weeks.keys,
         groups: weeks.count,
+        columns: vec![ValueType::Float32],
         keys: vec![("field_id".into(), KeyLayout::Raster(fields.clone()))],
         aggregates: vec![
             aggregate("mean_ndvi", Function::Mean, ValueType::Float64),
