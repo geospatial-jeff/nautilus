@@ -8,6 +8,7 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use common::{Files, document, plan, season, tiff_header, tile_ranges, weather};
 use nautilus_core::physical::PhysicalPlan;
 use nautilus_core::plan::{Constant, Literal};
+use nautilus_engine::{Options, run};
 use nautilus_store::requests;
 use serde_json::json;
 
@@ -66,6 +67,39 @@ fn both_outputs_of_the_season_share_one_scan() {
     assert_eq!((both.outputs.len(), one.outputs.len()), (2, 1));
     assert_eq!(both.splits, one.splits, "the second output reads nothing more");
     assert_eq!(both.outputs[0].columns, both.outputs[1].columns, "and computes nothing more");
+}
+
+/// Scenes of no month add to no group. If there is no other scene, the run reads nothing and the table has no rows.
+#[test]
+fn items_whose_key_is_missing_are_not_read() {
+    let mut files = Files::default();
+    files.files.insert("http://server/a.tif".into(), tiff_header([64; 2], 64, 2, &[1000]));
+    let window = json!({"row": 0, "column": 0, "height": 64, "width": 64});
+    let document = json!({
+        "version": 1,
+        "nodes": [
+            {"read_cog": {"items": 0, "bands": ["a"], "window": window, "align_to": "a"}},
+            {"group_by": {"input": 0, "keys": ["month"], "aggregates": [
+                {"name": "mean", "function": "mean", "value": {"column": "a"}}]}}
+        ],
+        "outputs": [{"input": 1, "sink": "collect"}]
+    });
+    let scenes = |address: &str, months: Vec<Option<&str>>| {
+        let addresses: ArrayRef = Arc::new(StringArray::from(vec![address; months.len()]));
+        let table: Vec<(&str, ArrayRef)> = vec![("month", Arc::new(StringArray::from(months))), ("a", addresses)];
+        [Constant::Table(RecordBatch::try_from_iter(table).unwrap())]
+    };
+    let some = scenes("http://server/a.tif", vec![None, Some("2023-05"), None, Some("2023-06")]);
+    let found = plan(&document, &some, &files, 4).unwrap();
+    assert_eq!(found.splits.iter().map(|split| split.item).collect::<Vec<_>>(), [1, 3]);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a.tif");
+    std::fs::write(&path, &files.files["http://server/a.tif"]).unwrap();
+    let none = scenes(path.to_str().unwrap(), vec![None, None]);
+    let options = Options { threads: Some(2), memory: None };
+    let report = run(&document.to_string(), &none, options, &mut || false).unwrap();
+    assert_eq!(report.tables[0].as_ref().unwrap().num_rows(), 0);
 }
 
 /// The user may write the same input twice, also with a `missing` that does not equal itself.

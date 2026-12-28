@@ -81,9 +81,9 @@ fn timed(work: impl FnOnce()) -> f64 {
     thread_time() - start
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
+/// The smallest is what the work takes when other programs do not push it to a slow core or out of the cache.
+fn smallest(values: Vec<f64>) -> f64 {
+    values.into_iter().fold(f64::INFINITY, f64::min)
 }
 
 fn main() {
@@ -97,7 +97,7 @@ fn main() {
     let names = ["red", "nir", "scl"].map(String::from);
     // The mirror holds these tiles of every scene.
     let window = Window { row: 4096, column: 4096, height: 2048, width: 4096 };
-    let (mut ratios, mut nanoseconds) = (vec![], vec![]);
+    let mut total = (0., 0.);
     for scene in manifest["scenes"].as_array().unwrap().iter().step_by(4) {
         let column = |band: &String| {
             let path = folder.join("mirror").join(scene["bands"][band]["key"].as_str().unwrap());
@@ -140,7 +140,7 @@ fn main() {
                 a.push(timed(&mut ours));
             }
         }
-        let (a, b) = (median(a), median(b));
+        let (a, b) = (smallest(a), smallest(b));
         let cells = (window.height * window.width) as f64;
         println!(
             "{}: decoder {:.2} ns a cell, probe {:.2}, ratio {:.3}",
@@ -149,8 +149,7 @@ fn main() {
             b / cells * 1e9,
             a / b
         );
-        ratios.push(a / b);
-        nanoseconds.push(a / cells * 1e9);
+        total = (total.0 + a, total.1 + b);
     }
-    println!("median: {:.2} ns a cell, {:.3} times the probe; may be 1.05", median(nanoseconds), median(ratios));
+    println!("all scenes: {:.3} times the probe; may be 1.05", total.0 / total.1);
 }

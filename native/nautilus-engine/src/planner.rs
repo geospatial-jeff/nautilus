@@ -118,9 +118,9 @@ fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch)
 fn check_targets(plan: &Plan) -> Result<()> {
     let target = |output: &Output| match &output.sink {
         SinkCall::Collect => None,
-        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path } => Some(Path::new(path).to_owned()),
+        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path } => Some(std::path::absolute(path)),
     };
-    let targets: Vec<_> = plan.outputs.iter().filter_map(target).collect();
+    let targets = plan.outputs.iter().filter_map(target).collect::<std::io::Result<Vec<_>>>()?;
     match targets.iter().enumerate().find(|(at, path)| targets[..*at].contains(path)) {
         Some((_, path)) => Err(Error::invalid(format!("two outputs are written to {}", path.display()))),
         None => Ok(()),
