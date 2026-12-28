@@ -5,20 +5,19 @@
 //! compares what they need, instead of guessing from the shape of the plan.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::compute::{cast, take};
 use arrow::datatypes::DataType;
 use nautilus_core::physical::{HeldBy, KeyLayout, NEVER, PhysicalOutput, StateCost};
 use nautilus_core::{BlockGrid, Rank, Result, Split};
+use nautilus_store::JOIN_GAP;
 
 /// The most that one split may cost when it is joined from several. A split is read and paid for as a whole, so larger
 /// ones would leave threads without work at a small limit. At 64 MiB a request already takes far longer than the wait
 /// for its first byte. The largest split of the season costs 50 MB.
 const JOINED_BYTES: u64 = 64 << 20;
-
-/// Bytes between two ranges that the store still joins to one request.
-const GAP: u64 = 4096;
 
 /// The distinct rows of some keys.
 pub struct Groups {
@@ -77,8 +76,11 @@ fn follows(last: &Split, next: &Split, grid: &BlockGrid) -> bool {
     };
     let touch = |at: usize| {
         let (one, two) = (&last.reads[last.reads_of(last.blocks.len() - 1).start + at], &next.reads[at]);
-        let ranges = one.range.as_ref().zip(two.range.as_ref());
-        one.object == two.object && ranges.is_some_and(|(a, b)| (a.end..=a.end + GAP).contains(&b.start))
+        // The bytes of a tile that was never written are none, and lie nowhere.
+        let near = |a: &Range<u64>, b: &Range<u64>| {
+            a.is_empty() || b.is_empty() || (a.end..=a.end + JOIN_GAP).contains(&b.start)
+        };
+        one.object == two.object && one.range.as_ref().zip(two.range.as_ref()).is_some_and(|(a, b)| near(a, b))
     };
     last.item == next.item && to == from + 1 && row(from) == row(to) && next.reads_of(0).all(touch)
 }

@@ -17,7 +17,7 @@ use nautilus_cog::Stack;
 use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
-use nautilus_core::plan::{Constant, Expr, Node, Output, Plan, SinkCall, Window};
+use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
 use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files};
@@ -46,8 +46,8 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
         return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
     }
     check_targets(plan)?;
-    let source = open(node, &names::used(plan), constants, fetch)?;
-    let planner = Planner { names: Names::new(plan, constants, &*source), constants, source: &*source, node };
+    let Opened { source, window } = open(node, &names::used(plan), constants, fetch)?;
+    let planner = Planner { names: Names::new(plan, constants, &*source), constants, source: &*source, window };
     let grid = Arc::new(source.grid().clone());
 
     let mut drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -70,7 +70,7 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
     splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
     let mut splits = order::join(splits, &grid);
 
-    let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft, instances));
+    let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
     let mut outputs = outputs.collect::<Result<Vec<_>>>()?;
     let leader = order::arrange(&mut splits, &mut outputs, grid.blocks(), instances)?;
     let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
@@ -81,17 +81,27 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
     Ok(Planned { physical, leader })
 }
 
-fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Arc<dyn Source>> {
+/// A source, and what only the planner asks of one kind.
+struct Opened {
+    source: Arc<dyn Source>,
+    /// The first cell of the window in the images, and the cells of a block that nothing cuts.
+    window: Option<([u64; 2], [u64; 2])>,
+}
+
+fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Opened> {
+    let whole = |source: Arc<dyn Source>| Opened { source, window: None };
     Ok(match node {
-        Node::ReadParquet { path } => Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?),
+        Node::ReadParquet { path } => whole(Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?)),
         Node::ReadZarr { path, missing } => {
-            Arc::new(crate::until::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?)
+            whole(Arc::new(crate::until::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?))
         }
         Node::ReadCog { items, bands, window, align_to } => {
             let Some(Constant::Table(items)) = constants.get(*items) else {
                 return Err(Error::invalid(format!("read_cog: the constant {items} is no table")));
             };
-            Arc::new(Stack::open(fetch, items, bands, *window, align_to).map_err(|e| e.at("read_cog"))?)
+            let stack = Stack::open(fetch, items, bands, *window, align_to).map_err(|e| e.at("read_cog"))?;
+            let window = Some(([window.row, window.column], stack.tile()));
+            Opened { source: Arc::new(stack), window }
         }
         Node::Filter { .. } | Node::Select { .. } | Node::GroupBy { .. } => {
             return Err(Error::internal("a verb with an input is no source"));
@@ -153,7 +163,7 @@ struct Planner<'a> {
     names: Names<'a>,
     constants: &'a [Constant],
     source: &'a dyn Source,
-    node: &'a Node,
+    window: Option<([u64; 2], [u64; 2])>,
 }
 
 impl Planner<'_> {
@@ -191,7 +201,7 @@ impl Planner<'_> {
             planned.push((call, column));
         }
         let results = self.names.results(&columns).map_err(|e| e.at("group_by"))?;
-        let aggregate = |(call, column): (&nautilus_core::plan::AggregateCall, Option<usize>)| {
+        let aggregate = |(call, column): (&AggregateCall, Option<usize>)| {
             let value_type = column.map(|at| results[at].value_type);
             let natural = crate::until::result_type(call.function, value_type);
             let natural = natural.map_err(|e| e.at(format!("group_by: {}", call.name)))?;
@@ -291,7 +301,7 @@ impl Planner<'_> {
         })
     }
 
-    fn output(&self, output: &Output, draft: Draft, instances: usize) -> Result<PhysicalOutput> {
+    fn output(&self, output: &Output, draft: Draft) -> Result<PhysicalOutput> {
         let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, types, grid, .. } = draft;
         let reduction = ReductionSpec {
             group_of_item: group_of_item.into(),
@@ -327,7 +337,7 @@ impl Planner<'_> {
                         dimensions.join(", ")
                     )));
                 }
-                self.check_corner().map_err(|e| e.at("write_zarr"))?;
+                self.check_chunks().map_err(|e| e.at("write_zarr"))?;
                 let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
                 let writer = GroupWriter::new(
                     Path::new(path),
@@ -340,15 +350,41 @@ impl Planner<'_> {
                 (path.clone(), Box::new(writer.map_err(|e| e.at("write_zarr"))?))
             }
         };
-        let _ = instances;
         Ok(PhysicalOutput { name, columns, reduction: Arc::new(reduction), held, sink })
     }
 
-    /// Refuses a window whose first blocks are cut, because the chunks of an array begin at its first cell.
-    fn check_corner(&self) -> Result<()> {
-        let Node::ReadCog { window, .. } = self.node else { return Ok(()) };
-        let _: &Window = window;
-        Ok(())
+    /// Refuses blocks that cannot be the chunks of an array. Those begin at its first cell and have one size, and only
+    /// the last along a dimension may be cut. Each other chunk would have to be glued from up to four blocks.
+    fn check_chunks(&self) -> Result<()> {
+        let grid = self.source.grid();
+        let fits = |axis: usize| {
+            let sizes: Vec<_> = grid.axes[axis].starts.windows(2).map(|ends| ends[1] - ends[0]).collect();
+            Some(axis) == grid.item_axis
+                || sizes
+                    .split_last()
+                    .is_none_or(|(last, whole)| whole.iter().all(|s| *s == sizes[0]) && *last <= sizes[0])
+        };
+        if (0..grid.axes.len()).all(fits) {
+            return Ok(());
+        }
+        let Some((first, block)) = self.window else {
+            return Err(Error::unsupported("an array from blocks that differ in size"));
+        };
+        let nearest = |axis: usize| {
+            let (at, size) = (first[axis], block[axis]);
+            if fits(axis) { at } else { (at + size / 2) / size * size }
+        };
+        Err(Error::unsupported(format!(
+            "the window begins at row {}, column {}, inside a block of {} x {} cells, and an array would need chunks \
+             glued from several blocks; the nearest corner of a block is at row {}, column {}. A table can be made \
+             from any window",
+            first[0],
+            first[1],
+            block[0],
+            block[1],
+            nearest(0),
+            nearest(1),
+        )))
     }
 }
 
