@@ -67,11 +67,8 @@ pub fn run(
 
 /// What [`run`] would do with the same arguments, as text. Reads headers and footers but no data, and creates no
 /// output. A limit that is too small is no error here, because the text says what the run needs.
-pub fn explain(document: &str, constants: &[Constant], options: Options) -> Result<String> {
-    explain_with_cancel(document, constants, options, &mut || false)
-}
-
-/// As [`explain`], with `cancel` as in [`run`].
+///
+/// `cancel` works as in [`run`].
 pub fn explain_with_cancel(
     document: &str,
     constants: &[Constant],
