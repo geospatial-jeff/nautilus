@@ -1,17 +1,24 @@
 //! The memory limit in bytes. The reader pays before it reads; leases and tickets give back.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use nautilus_core::{Account, Error, Result};
+use nautilus_core::{Account, Error, Lease, Result};
 
 use crate::Graph;
 
+/// How often a reader that waits for bytes looks whether any can still come back.
+const LOOK: Duration = Duration::from_millis(50);
+
 /// Counts what is paid for. Nothing here measures memory: what an operator allocates beyond what was paid for it
 /// exceeds the limit unseen.
-pub struct Budget {
+///
+/// All bytes are in one of three places: the fixed ones, which stay; those of a split, which its [`Credit`] gives
+/// back; and those for state, which wait here until leases take them over and give them back.
+pub(crate) struct Budget {
     limit: u64,
+    fixed: u64,
     paid: Mutex<Paid>,
     freed: Condvar,
     waited: AtomicU64,
@@ -20,10 +27,12 @@ pub struct Budget {
 struct Paid {
     now: u64,
     peak: u64,
+    /// The part of `now` that was paid for state and that no lease has taken over.
+    state: u64,
     closed: bool,
 }
 
-/// Bytes of a split, given back when its last ticket is gone.
+/// Bytes of a split, given back when this is dropped.
 pub(crate) struct Credit(Arc<Budget>, u64);
 
 impl Drop for Credit {
@@ -33,39 +42,77 @@ impl Drop for Credit {
 }
 
 impl Budget {
-    /// `fixed` is paid for from the start and never given back.
     pub(crate) fn new(limit: u64, fixed: u64) -> Arc<Budget> {
-        let paid = Mutex::new(Paid { now: fixed, peak: fixed, closed: false });
-        Arc::new(Budget { limit, paid, freed: Condvar::new(), waited: AtomicU64::new(0) })
+        let paid = Mutex::new(Paid { now: fixed, peak: fixed, state: 0, closed: false });
+        Arc::new(Budget { limit, fixed, paid, freed: Condvar::new(), waited: AtomicU64::new(0) })
     }
 
-    /// Waits until `bytes` more fit, and takes them. Returns false if the run has failed. [`check`] has made sure
-    /// that they fit once everything admitted before is done, so this does not wait for ever.
-    pub(crate) fn pay(&self, bytes: u64) -> bool {
-        let start = Instant::now();
-        let paid = self.paid.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = |p: &mut Paid| !p.closed && p.now + bytes > self.limit;
-        let mut paid = self.freed.wait_while(paid, full).unwrap_or_else(PoisonError::into_inner);
-        self.waited.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-        paid.now += bytes;
+    fn lock(&self) -> MutexGuard<'_, Paid> {
+        self.paid.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until a split of `split` bytes and the `state` that it opens fit, and takes them. `None` if the run has
+    /// failed.
+    ///
+    /// [`check`] has made sure that they fit once everything admitted before is done, which `is_idle` tells. If they
+    /// do not fit even then, nothing is left that could give bytes back, so this is an error and no wait without end.
+    pub(crate) fn pay(self: &Arc<Self>, split: u64, state: u64, is_idle: impl Fn() -> bool) -> Result<Option<Credit>> {
+        let fits = |paid: &Paid| paid.closed || paid.now + split + state <= self.limit;
+        let mut paid = self.lock();
+        if !fits(&paid) {
+            let start = Instant::now();
+            while !fits(&paid) {
+                let (woken, look) = self.freed.wait_timeout(paid, LOOK).unwrap_or_else(PoisonError::into_inner);
+                paid = woken;
+                if look.timed_out() && !fits(&paid) {
+                    drop(paid);
+                    let is_idle = is_idle();
+                    // The last bytes may have come back before the answer, so it counts only if they still do not fit.
+                    paid = self.lock();
+                    if is_idle && !fits(&paid) {
+                        return Err(Error::internal(format!(
+                            "the reader waits for {} bytes, but all groups that could give them back have closed: an \
+                             operator took over less than was paid for them, or has kept a lease",
+                            paid.now + split + state - self.limit
+                        )));
+                    }
+                }
+            }
+            self.waited.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        }
+        if paid.closed {
+            return Ok(None);
+        }
+        paid.now += split + state;
+        paid.state += state;
         paid.peak = paid.peak.max(paid.now);
-        !paid.closed
+        drop(paid);
+        Ok(Some(Credit(self.clone(), split)))
     }
 
-    pub(crate) fn credit(self: &Arc<Self>, bytes: u64) -> Credit {
-        Credit(self.clone(), bytes)
+    /// A lease of bytes that were paid for state. `None` if fewer are left: whoever asks takes the bytes of others.
+    pub(crate) fn lease(self: &Arc<Self>, bytes: u64) -> Option<Lease> {
+        let mut paid = self.lock();
+        paid.state = paid.state.checked_sub(bytes)?;
+        drop(paid);
+        Some(Lease::new(bytes, self.clone()))
     }
 
     /// Lets the reader go when the run has failed.
     pub(crate) fn close(&self) {
-        self.paid.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.lock().closed = true;
         self.freed.notify_all();
     }
 
-    /// Bytes paid for now, and the most there ever were.
-    pub(crate) fn paid(&self) -> (u64, u64) {
-        let paid = self.paid.lock().unwrap_or_else(PoisonError::into_inner);
-        (paid.now, paid.peak)
+    /// Bytes paid for beside the fixed ones: all of them, and those for state that no lease has taken over.
+    pub(crate) fn outstanding(&self) -> (u64, u64) {
+        let paid = self.lock();
+        (paid.now - self.fixed, paid.state)
+    }
+
+    /// The most that was paid for at one time, the fixed bytes included.
+    pub(crate) fn peak(&self) -> u64 {
+        self.lock().peak
     }
 
     pub(crate) fn waited_seconds(&self) -> f64 {
@@ -74,11 +121,9 @@ impl Budget {
 }
 
 impl Account for Budget {
+    /// Only credits and leases call this, once each with the bytes that they took.
     fn give_back(&self, bytes: u64) {
-        let mut paid = self.paid.lock().unwrap_or_else(PoisonError::into_inner);
-        // Saturating, because this runs in `drop`. An operator that gives back too much shows in the report.
-        paid.now = paid.now.saturating_sub(bytes);
-        drop(paid);
+        self.lock().now -= bytes;
         self.freed.notify_all();
     }
 }
@@ -92,6 +137,9 @@ pub(crate) fn check(graph: &Graph, limit: u64) -> Result<()> {
     for state in &graph.state {
         if state.opens >= state.closes || state.closes > ranks as u64 {
             return Err(Error::internal(format!("state is open from rank {} to {}", state.opens, state.closes)));
+        }
+        if state.closes != ranks as u64 && !graph.closes.contains(&state.closes) {
+            return Err(Error::internal(format!("state closes at rank {}, where no group does", state.closes)));
         }
         change[state.opens as usize] += state.bytes as i64;
         change[state.closes as usize] -= state.bytes as i64;
