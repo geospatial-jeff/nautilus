@@ -203,7 +203,7 @@ impl Planner<'_> {
         let results = self.names.results(&columns).map_err(|e| e.at("group_by"))?;
         let aggregate = |(call, column): (&AggregateCall, Option<usize>)| {
             let value_type = column.map(|at| results[at].value_type);
-            let natural = crate::until::result_type(call.function, value_type);
+            let natural = nautilus_reduce::result_type(call.function, value_type);
             let natural = natural.map_err(|e| e.at(format!("group_by: {}", call.name)))?;
             let result = call.cast.unwrap_or(natural);
             Ok(Aggregate { name: call.name.clone(), function: call.function, column, result })
