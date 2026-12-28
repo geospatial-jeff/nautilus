@@ -25,6 +25,7 @@ from nautilus._dataset import (
 from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster, raster
 from nautilus._report import Report
+from nautilus._version import __version__
 
 __all__ = [
     "Aggregate",
@@ -35,6 +36,7 @@ __all__ = [
     "Raster",
     "Report",
     "Window",
+    "__version__",
     "col",
     "count",
     "explain",
