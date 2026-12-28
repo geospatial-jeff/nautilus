@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::{Buf, Bytes};
 use nautilus_core::{
     Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Error, Fetch, ReadRange, Result, SchemaColumn, Shape,
@@ -11,6 +11,7 @@ use nautilus_core::{
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
@@ -30,6 +31,8 @@ pub struct Files {
     files: Arc<Vec<Footer>>,
     /// Per item the file and its row group.
     items: Arc<Vec<(usize, usize)>>,
+    /// Per column the number of its column chunk in a row group; `None` for a nested one, which has several.
+    leaves: Vec<Option<usize>>,
 }
 
 struct Footer {
@@ -64,7 +67,7 @@ impl Files {
             let metadata = footer(fetch, &tail.object, *size, bytes).map_err(|e| e.at(&tail.object))?;
             let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default()).map_err(data)?;
             if let Some(first) = files.first()
-                && first.metadata.schema().fields() != metadata.schema().fields()
+                && !same_columns(first.metadata.schema(), metadata.schema())
             {
                 return Err(Error::unsupported(format!(
                     "{} and {} differ in their columns",
@@ -84,29 +87,35 @@ impl Files {
             Some(*rows)
         }));
         let arrow_schema: SchemaRef = files[0].metadata.schema().clone();
-        // From here on the number of a field is that of its column chunk, which holds only for flat columns.
-        if let Some(nested) = arrow_schema.fields().iter().find(|field| field.data_type().is_nested()) {
-            return Err(Error::unsupported(format!("{path}: the nested column {}", nested.name())));
-        }
-        let column = |(leaf, field): (usize, &Arc<arrow::datatypes::Field>)| SchemaColumn {
+        let descriptor = files[0].metadata.metadata().file_metadata().schema_descr();
+        let roots: Vec<_> = (0..descriptor.num_columns()).map(|leaf| descriptor.get_column_root_idx(leaf)).collect();
+        let leaf = |(at, field): (usize, &Arc<Field>)| {
+            (!field.data_type().is_nested()).then(|| roots.iter().position(|root| *root == at)).flatten()
+        };
+        let leaves: Vec<_> = arrow_schema.fields().iter().enumerate().map(leaf).collect();
+        let column = |(field, &leaf): (&Arc<Field>, &Option<usize>)| SchemaColumn {
             name: field.name().clone(),
             data_type: field.data_type().clone(),
             varies: Varies::Cells(vec![0]),
             values: None,
-            range: field.data_type().is_integer().then(|| range(&row_groups, leaf)).flatten(),
-            missing: false,
+            range: leaf.and_then(|leaf| range(&row_groups, leaf, field.data_type())),
+            missing: field.is_nullable()
+                && leaf.is_none_or(|leaf| row_groups.iter().any(|group| nulls(group, leaf) != Some(0))),
         };
-        let columns: Vec<_> = arrow_schema.fields().iter().enumerate().map(column).collect();
+        let columns: Vec<_> = arrow_schema.fields().iter().zip(&leaves).map(column).collect();
         let schema = DatasetSchema { dimensions: vec!["row".into()], items: items.len(), columns };
         let grid = BlockGrid { axes: vec![Axis { starts }], item_axis: Some(0) };
-        Ok(Files { path: path.to_string(), schema, grid, files: Arc::new(files), items: Arc::new(items) })
+        Ok(Files { path: path.to_string(), schema, grid, files: Arc::new(files), items: Arc::new(items), leaves })
     }
 
     /// The places of the columns in the files.
     fn leaves(&self, wanted: &Wanted) -> Result<Vec<usize>> {
-        let find = |name: &String| self.schema.columns.iter().position(|column| column.name == *name);
-        let missing = |name: &String| Error::invalid(format!("{} has no column {name}", self.path));
-        wanted.columns.iter().map(|name| find(name).ok_or_else(|| missing(name))).collect()
+        let find = |name: &String| {
+            let at = self.schema.columns.iter().position(|column| column.name == *name);
+            let at = at.ok_or_else(|| Error::invalid(format!("{} has no column {name}", self.path)))?;
+            self.leaves[at].ok_or_else(|| Error::unsupported(format!("{}: the nested column {name}", self.path)))
+        };
+        wanted.columns.iter().map(find).collect()
     }
 }
 
@@ -133,14 +142,43 @@ fn footer(fetch: &dyn Fetch, object: &Arc<str>, size: u64, mut tail: Bytes) -> R
     reader.finish().map_err(data)
 }
 
-/// The smallest and largest value over all row groups, if each of them states both.
-fn range(groups: &[&RowGroupMetaData], leaf: usize) -> Option<(i64, i64)> {
-    let of_group = |group: &&RowGroupMetaData| match group.column(leaf).statistics()? {
-        Statistics::Int32(s) => Some((*s.min_opt()? as i64, *s.max_opt()? as i64)),
-        Statistics::Int64(s) => Some((*s.min_opt()?, *s.max_opt()?)),
-        _ => None,
+/// Whether two files have columns of the same names and types in the same order. Whether one can have nulls and what
+/// its writer noted beside it makes no difference.
+fn same_columns(a: &Schema, b: &Schema) -> bool {
+    let column = |field: &Arc<Field>| (field.name().clone(), field.data_type().clone());
+    a.fields().iter().map(column).eq(b.fields().iter().map(column))
+}
+
+/// The number of nulls, if the file states it.
+fn nulls(group: &RowGroupMetaData, leaf: usize) -> Option<u64> {
+    group.column(leaf).statistics()?.null_count_opt()
+}
+
+/// The smallest and largest value of an integer column over all row groups, if each that has a value states both.
+fn range(groups: &[&RowGroupMetaData], leaf: usize, data_type: &DataType) -> Option<(i64, i64)> {
+    if !data_type.is_integer() {
+        return None;
+    }
+    let of_group = |group: &&RowGroupMetaData| {
+        let statistics = group.column(leaf).statistics()?;
+        // Old writers compared unsigned numbers as if they were signed.
+        if data_type.is_unsigned_integer() && statistics.is_min_max_deprecated() {
+            return None;
+        }
+        let (low, high) = match statistics {
+            Statistics::Int32(s) => (*s.min_opt()? as i64, *s.max_opt()? as i64),
+            Statistics::Int64(s) => (*s.min_opt()?, *s.max_opt()?),
+            _ => return None,
+        };
+        // Parquet stores the bits of an unsigned number as a signed one.
+        match data_type {
+            DataType::UInt32 => Some((low as u32 as i64, high as u32 as i64)),
+            DataType::UInt64 if low < 0 || high < 0 => None,
+            _ => Some((low, high)),
+        }
     };
-    let all: Option<Vec<_>> = groups.iter().map(of_group).collect();
+    let has_values = |group: &&&RowGroupMetaData| nulls(group, leaf) != Some(group.num_rows() as u64);
+    let all: Option<Vec<_>> = groups.iter().filter(has_values).map(of_group).collect();
     all?.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
@@ -155,21 +193,33 @@ impl Source for Files {
 
     fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>> {
         let leaves = self.leaves(wanted)?;
+        let types: Vec<_> = wanted.columns.iter().filter_map(|name| self.schema.column(name)).collect();
+        let cell = |column: &&SchemaColumn| {
+            ValueType::from_arrow(&column.data_type).map_or(0, |of| of.size()) as u64 + column.missing as u64
+        };
+        let bytes_per_row: u64 = types.iter().map(cell).sum();
         let split = |(item, &(file, group)): (usize, &(usize, usize))| {
             let (file, group) = (&self.files[file], self.files[file].row_group(group));
             let chunk = |&leaf: &usize| {
-                let (start, length) = group.column(leaf).byte_range();
-                ReadRange::part(file.object.clone(), start..start + length)
+                let column = group.column(leaf);
+                if !matches!(
+                    column.compression(),
+                    Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
+                ) {
+                    let what = format!("{}: the compression {}", file.object, column.compression());
+                    return Err(Error::unsupported(format!("{what} of the column {}", column.column_path())));
+                }
+                let (start, length) = column.byte_range();
+                Ok(ReadRange::part(file.object.clone(), start..start + length))
             };
-            let bytes = |&leaf: &usize| group.column(leaf).uncompressed_size() as u64;
-            Split {
+            Ok(Split {
                 item: item as u32,
                 blocks: vec![0],
-                reads: leaves.iter().map(chunk).collect(),
-                decoded_bytes: leaves.iter().map(bytes).sum(),
-            }
+                reads: leaves.iter().map(chunk).collect::<Result<_>>()?,
+                decoded_bytes: bytes_per_row * group.num_rows() as u64,
+            })
         };
-        Ok(self.items.iter().enumerate().map(split).collect())
+        self.items.iter().enumerate().map(split).collect()
     }
 
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>> {
