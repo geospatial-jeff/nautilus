@@ -228,7 +228,7 @@ impl Steps {
         }
         let logic = matches!(op, And | Or);
         if logic != (a == ValueType::Bool) && !compares {
-            let needs = if logic { "bools" } else { "numbers; cast the bool" };
+            let needs = if logic { "bools" } else { "numbers" };
             return Err(Error::invalid(format!("{} of {}; it needs {needs}", name(op), a.name())));
         }
         let (left, right) =

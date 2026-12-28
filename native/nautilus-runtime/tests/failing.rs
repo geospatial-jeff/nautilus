@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{Fault, How, Job, Order, Output, Visit, jobs, lock, server};
+use common::{Fault, How, Job, Order, Output, Visit, jobs, lock, operator, server};
 use nautilus_core::physical::StateCost;
-use nautilus_core::{Error, ErrorKind, Operator, Out, Payload, Rank, ReadRange, Result, Split, Stage, To};
+use nautilus_core::{Error, ErrorKind, Operator, Out, Payload, ReadRange, Split, Stage, To};
 use nautilus_runtime::{Graph, Limits, run};
 use nautilus_store::Store;
 use proptest::prelude::*;
@@ -144,28 +144,6 @@ fn a_request_to_stop_ends_the_run_at_any_moment() {
             assert_eq!(error.kind, ErrorKind::Cancelled);
         }
     }
-}
-
-/// An operator made of two functions.
-struct Calls<D, A>(D, A);
-impl<D, A> Operator for Calls<D, A>
-where
-    D: FnMut(Payload, &dyn Out) -> Result<()> + Send,
-    A: FnMut(Rank, &dyn Out) -> Result<()> + Send,
-{
-    fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
-        self.0(payload, out)
-    }
-    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        self.1(mark, out)
-    }
-}
-
-fn operator(
-    on_data: impl FnMut(Payload, &dyn Out) -> Result<()> + Send + 'static,
-    on_advance: impl FnMut(Rank, &dyn Out) -> Result<()> + Send + 'static,
-) -> Box<dyn Operator> {
-    Box::new(Calls(on_data, on_advance))
 }
 
 /// A scan, and sinks if there are any, over splits that read `reads`.

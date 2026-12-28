@@ -110,6 +110,9 @@ impl Inputs {
     }
 }
 
+/// What is wrong, the nodes and the outputs of the plan, and the kind of the error with parts of its message.
+type Case = (&'static str, Vec<Value>, Vec<Value>, ErrorKind, &'static [&'static str]);
+
 /// A window of one block, and one of two blocks side by side.
 const ONE: [usize; 4] = [0, 0, TILE, TILE];
 const TWO: [usize; 4] = [0, 0, TILE, 2 * TILE];
@@ -142,7 +145,7 @@ fn every_refusal_names_what_is_wrong() {
     let field = |constant: usize| json!([{"name": "field", "constant": constant}]);
     let images = |bands: &[&str], window| inputs.images(bands, window);
 
-    let cases: Vec<(&str, Vec<Value>, Vec<Value>, ErrorKind, &[&str])> = vec![
+    let cases: Vec<Case> = vec![
         // Keys.
         (
             "a wide range",
