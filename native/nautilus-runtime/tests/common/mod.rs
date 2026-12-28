@@ -252,6 +252,24 @@ pub fn operator(
     Box::new(Calls(on_data, on_advance))
 }
 
+/// A scan, and sinks if there are any, over splits that read `reads`.
+pub fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sinks: Vec<Box<dyn Operator>>) -> Graph {
+    let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: reads.clone(), decoded_bytes: 100 };
+    let mut stages = vec![Stage { name: "scan", instances: vec![scan], keyed: false }];
+    if !sinks.is_empty() {
+        stages.push(Stage { name: "sink", instances: sinks, keyed: true });
+    }
+    Graph {
+        splits: (0..splits).map(split).collect(),
+        stages,
+        closes: Default::default(),
+        state: vec![],
+        fixed_bytes: 0,
+        outputs: 0,
+        store: Store::new(4),
+    }
+}
+
 /// What a payload goes back to, as its ticket should have it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
@@ -273,6 +291,8 @@ pub struct Ledger {
     pub commits: usize,
     /// When the fault of the job happened.
     pub failed: Option<Instant>,
+    /// Whether the instance in which it happened was called once more.
+    pub called_again: bool,
 }
 
 pub fn lock(ledger: &Mutex<Ledger>) -> MutexGuard<'_, Ledger> {
@@ -334,6 +354,9 @@ impl Node {
     fn maybe_fail(&mut self) -> Result<()> {
         self.calls += 1;
         let Some(Fault { stage, instance, after, how }) = self.job.fault else { return Ok(()) };
+        if (stage, instance) == (self.stage, self.number) && self.calls - 1 > after {
+            lock(&self.ledger).called_again = true;
+        }
         if (stage, instance, after) != (self.stage, self.number, self.calls - 1) {
             return Ok(());
         }

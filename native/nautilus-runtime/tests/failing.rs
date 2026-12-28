@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{Fault, How, Job, Order, Output, Visit, jobs, lock, operator, server};
+use common::{Fault, How, Job, Order, Output, Visit, graph, jobs, lock, operator, server};
 use nautilus_core::physical::StateCost;
-use nautilus_core::{Error, ErrorKind, Operator, Out, Payload, ReadRange, Split, Stage, To};
+use nautilus_core::{Error, ErrorKind, Out, Payload, ReadRange, To};
 use nautilus_runtime::{Graph, Limits, run};
-use nautilus_store::Store;
 use proptest::prelude::*;
 
 /// The tests of this file count the threads of the process, so they take turns.
@@ -62,11 +61,14 @@ fn assert_no_thread() {
 /// Runs a job in which something goes wrong, by itself or because `cancel` says so, and returns how it ended.
 fn check(job: &Job, cancel: &mut dyn FnMut() -> bool) -> Option<Error> {
     let ((graph, ledger), start) = (job.graph(), Instant::now());
-    let result = run(graph, Limits { threads: job.threads, memory: 1 << 30 }, cancel);
+    // A run that hangs ends as cancelled, which is not the error that the caller expects.
+    let mut cancel = || cancel() || start.elapsed() > Duration::from_secs(10);
+    let result = run(graph, Limits { threads: job.threads, memory: 1 << 30 }, &mut cancel);
     let failed = lock(&ledger).failed.unwrap_or(start);
     assert!(failed.elapsed() < Duration::from_secs(1), "ended {:?} after the fault", failed.elapsed());
     assert_no_thread();
     assert_eq!(Arc::strong_count(&ledger), 1, "an operator is left");
+    assert!(!lock(&ledger).called_again);
     match result {
         Ok(report) => {
             job.check(&report, &ledger);
@@ -143,24 +145,6 @@ fn a_request_to_stop_ends_the_run_at_any_moment() {
             let error = check(&Job { delay_us, remote, threads: 2, ..job() }, &mut cancel).expect("an error");
             assert_eq!(error.kind, ErrorKind::Cancelled);
         }
-    }
-}
-
-/// A scan, and sinks if there are any, over splits that read `reads`.
-fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sinks: Vec<Box<dyn Operator>>) -> Graph {
-    let split = |rank| Split { item: rank as u32, blocks: vec![0], reads: reads.clone(), decoded_bytes: 100 };
-    let mut stages = vec![Stage { name: "scan", instances: vec![scan], keyed: false }];
-    if !sinks.is_empty() {
-        stages.push(Stage { name: "sink", instances: sinks, keyed: true });
-    }
-    Graph {
-        splits: (0..splits).map(split).collect(),
-        stages,
-        closes: Default::default(),
-        state: vec![],
-        fixed_bytes: 0,
-        outputs: 0,
-        store: Store::new(4),
     }
 }
 
