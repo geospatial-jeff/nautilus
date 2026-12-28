@@ -69,8 +69,11 @@ What the planner decided: the text of `nt.explain` for this run.
 
 ## Errors
 
-Hidden until a run has failed, then it names the stage, the phase, the split and the exception. The command itself ends
-with a run that fails and prints the error, so you find this panel in a saved report.
+Hidden until a run fails, then it stands at the top of the page and names the stage, the phase, the split and the
+exception. The command prints the error at once and keeps serving the final report, so that the other panels show how
+far the run came; Ctrl-C ends it. With `--no-linger` it ends with the run. The exit code is not zero in either case.
+
+With `--telemetry off` nothing is recorded that the page could show, so the command prints the error and ends.
 
 ## A saved report
 

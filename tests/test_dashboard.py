@@ -44,6 +44,8 @@ def test_dashboard_html_renders_its_panels() -> None:
         assert f"<h2>{panel}</h2>" in html
     for card in ("open fds", "threads", "host CPU %", "host mem %", "net out (KB)", "net in (KB)"):
         assert card in html
+    # A run that fails must not be missed below a long plan.
+    assert html.index("<h2>errors</h2>") < html.index("<h2>progress</h2>")
     # Dots ride each edge (getPointAtLength along the path), and the motion yields to reduced-motion.
     for anim in ("requestAnimationFrame", "getPointAtLength", "prefers-reduced-motion"):
         assert anim in html

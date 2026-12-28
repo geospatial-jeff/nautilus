@@ -85,6 +85,8 @@
 </header>
 <div id="statusbar" class="statusbar live"><span class="dot"></span>connecting…</div>
 <main>
+  <section class="panel errors" id="errpanel" style="display:none"><h2>errors</h2>
+    <table id="errs"><tbody></tbody></table></section>
   <section class="panel"><h2>progress</h2><div id="splits" class="actbar progress"></div>
     <div id="prog" class="hw"></div></section>
   <section class="panel"><h2>hardware</h2><div id="hw" class="hw"></div></section>
@@ -94,8 +96,6 @@
   <section class="panel"><h2>flow</h2><div id="flowbar" class="flowbar"></div><div id="flow" class="flow"></div>
     <div class="flegend" id="flegend"></div></section>
   <section class="panel" id="planpanel" style="display:none"><h2>plan</h2><pre id="plan"></pre></section>
-  <section class="panel errors" id="errpanel" style="display:none"><h2>errors</h2>
-    <table id="errs"><tbody></tbody></table></section>
 </main>
 <p class="foot">facts only — the dashboard shows numbers, not conclusions ·
   raw data at <a href="/api/telemetry.json">/api/telemetry.json</a></p>

@@ -145,13 +145,54 @@ def test_what_ends_the_session_ends_the_run(gate: Gate, tmp_path: pathlib.Path) 
     assert set(tmp_path.iterdir()) == before, "a run that was given up leaves no output"
 
 
-def test_a_run_that_fails_does_not_linger(tmp_path: pathlib.Path) -> None:
+@pytest.fixture
+def refused(tmp_path: pathlib.Path) -> nt.Dataset:
+    """A dataset with a mistake that the planner finds."""
     source = tmp_path / "rows.parquet"
     pq.write_table(pa.table({"key": [1]}), source)
-    refused = nt.read_parquet(source).group_by("kye").agg(n=nt.count())
-    with pytest.raises(ValueError, match="kye") as caught:
-        asyncio.run(asyncio.wait_for(serve_graph(refused, port=0), PATIENCE))
-    assert caught.value.telemetry.status == "failed"  # type: ignore[attr-defined]
+    return nt.read_parquet(source).group_by("kye").agg(n=nt.count())
+
+
+def test_a_run_that_fails_stays_visible(refused: nt.Dataset) -> None:
+    told: list[tuple[Exception, str]] = []
+
+    async def watch() -> str:
+        task, url = await _serve(refused, on_failed=lambda *what: told.append(what))
+        doc = await _until(url, lambda doc: doc["status"] == "failed" and bool(told))
+        (error,) = doc["errors"]
+        assert error["exc_type"] == "ValueError" and "kye" in error["message"]
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(ValueError, match="kye") as caught:  # and not CancelledError
+            await asyncio.wait_for(task, PATIENCE)
+        assert told == [(caught.value, url)]
+        assert caught.value.telemetry.status == "failed"  # type: ignore[attr-defined]
+        return url
+
+    url = asyncio.run(watch())
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(url, timeout=5)
+
+
+def test_a_failure_is_printed_if_nobody_asks_for_it(
+    refused: nt.Dataset, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(ValueError, match="kye"):
+        asyncio.run(asyncio.wait_for(serve_graph(refused, port=0, max_seconds=1), PATIENCE))
+    error, *_, stays = capsys.readouterr().err.splitlines()
+    assert error.startswith("ValueError: ") and "kye" in error
+    assert "stays up at http://127.0.0.1:" in stays and "Ctrl-C" in stays
+
+
+@pytest.mark.parametrize("options", [{"linger": False}, {"telemetry": TelemetryConfig(Tier.OFF)}])
+def test_a_failure_ends_the_session_if_it_is_not_to_be_shown(
+    refused: nt.Dataset, options: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(ValueError, match="kye"):
+        asyncio.run(asyncio.wait_for(serve_graph(refused, port=0, **options), PATIENCE))
+    with pytest.raises(ValueError, match="at least one output"):  # refused before the run began
+        asyncio.run(asyncio.wait_for(serve_graph([], port=0), PATIENCE))
+    assert capsys.readouterr().err == ""
 
 
 def test_another_thread_can_cancel_a_run(gate: Gate) -> None:

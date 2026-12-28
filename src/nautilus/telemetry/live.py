@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import sys
 import threading
 import time
 import webbrowser
@@ -191,6 +192,14 @@ class LiveServer:
         self._thread.join(timeout=2.0)
 
 
+def _print_failure(error: Exception, url: str) -> None:
+    print(
+        f"{type(error).__name__}: {error}\n"
+        f"the dashboard stays up at {url} to show the error; press Ctrl-C to stop",
+        file=sys.stderr,
+    )
+
+
 async def serve_graph(
     graph: Dataset | Sequence[Output],
     *,
@@ -203,16 +212,21 @@ async def serve_graph(
     max_seconds: float | None = None,
     open_browser: bool = False,
     on_ready: Callable[[str], None] | None = None,
+    on_failed: Callable[[Exception, str], None] = _print_failure,
 ) -> None:
     """Serve a live dashboard while running ``graph``: the outputs that :func:`nautilus.run` takes, or a
     :class:`nautilus.Dataset`, whose rows are computed and dropped. ``threads``, ``memory`` and ``telemetry`` are those
     of :func:`nautilus.run`.
 
-    A run that completes then (with ``linger``) keeps serving the final report until cancelled. ``max_seconds`` caps
+    When the run is over this keeps serving the final report (with ``linger``) until cancelled. ``max_seconds`` caps
     the whole session, the run included. Cancellation (Ctrl-C from the CLI) and ``max_seconds`` end a run that is
     under way, which then leaves no output, and free the port.
 
-    A run that fails raises what :func:`nautilus.run` raises, with its report as ``.telemetry``, and does not linger.
+    If the run fails, this raises at its end what :func:`nautilus.run` raised, with the report as ``.telemetry``, also
+    when it is cancelled then. If it lingers, ``on_failed`` is called at once with that error and the URL; the default
+    prints both to stderr. It does not linger if the report has no error to show: nothing is recorded at ``Tier.OFF``, or
+    an argument was refused before the run began.
+
     Before the run begins this raises what :class:`LiveServer` raises.
     """
     registry = RecorderRegistry()
@@ -230,12 +244,20 @@ async def serve_graph(
             run(graph, threads=threads, memory=memory, telemetry=telemetry, registry=registry)
 
     run_task = asyncio.create_task(asyncio.to_thread(compute))
+    failure: Exception | None = None
 
     async def drive() -> None:
+        nonlocal failure
         # Not `await run_task`: a cancellation would pass on to it, and it would seem to be over while its thread
         # computes on.
         await asyncio.wait({run_task})
-        run_task.result()
+        try:
+            run_task.result()
+        except Exception as error:
+            failure = error
+            if not linger or not registry.report().errors:
+                return
+            on_failed(error, server.url)
         if linger:
             await asyncio.Event().wait()  # serve the final report until cancelled
 
@@ -246,12 +268,17 @@ async def serve_graph(
                 await asyncio.wait_for(drive_task, timeout=max_seconds)
         else:
             await drive_task
+    except asyncio.CancelledError:
+        if failure is None:
+            raise
     finally:
         registry.cancel()
         drive_task.cancel()
         with contextlib.suppress(BaseException):
             await asyncio.gather(drive_task, run_task, return_exceptions=True)
         server.stop()
+    if failure is not None:
+        raise failure
 
 
 async def serve_report(
