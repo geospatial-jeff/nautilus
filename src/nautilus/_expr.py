@@ -2,7 +2,7 @@
 """Expressions: a value per cell, or an aggregate over a group, as the plan document writes them.
 
 An expression holds its part of the document (``nautilus_core::plan::Expr``) and nothing else, so it knows neither the
-dataset it will be used on nor its own type. A verb that takes an expression calls :func:`type_of`, which finds what is
+dataset it will be used on nor its own type. A verb that takes an expression calls ``type_of``, which finds what is
 wrong with it as far as the types of the columns are known. The planner checks the same rules again with the types that
 only the files have. A rule that is stricter here than there would refuse a computation that can run, so what is not
 known here is ``None`` and passes.
@@ -29,17 +29,18 @@ _ARITHMETIC = ("add", "subtract", "multiply", "divide")
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Expr:
-    """A value per cell. :func:`col` makes one; operators and methods make others from it.
+    """A value per cell. ``col`` makes one; operators and methods make others from it.
 
     ``+ - * /``, the comparisons, ``&``, ``|`` and ``~`` compute what numpy computes cell by cell, with these rules:
 
-    - Two operands must have the same type. Nothing is converted unless :meth:`cast` says so. A number takes the type of
-      the other operand, so ``col("a") * 0.5`` needs ``a`` to be a float.
+    - Two operands must have the same type. Nothing is converted unless ``cast`` says so. A number takes the type of
+      the other operand, so ``col("a") * 0.5`` needs ``a`` to be a float. Only a comparison takes any number.
     - ``/`` of integers gives float64. The other operations on integers wrap around where the type ends.
     - A missing operand gives a missing result, except that ``&`` and ``|`` are decided by one operand where they can
       be: false ``&`` missing is false. NaN is a value like any other.
 
-    Write ``&``, ``|`` and ``~`` and not ``and``, ``or`` and ``not``, with each comparison in parentheses.
+    Write ``&``, ``|`` and ``~`` and not ``and``, ``or`` and ``not``, with each comparison in parentheses. There are no
+    other operators or functions, not even ``-a``, ``a ** 2`` and ``abs(a)``; write ``0 - a`` and ``a * a``.
     """
 
     document: Document
@@ -112,23 +113,28 @@ class Expr:
         )
 
     def is_in(self, values: Iterable[Number]) -> Expr:
-        """Whether the value is one of these numbers."""
+        """Whether the value is one of these numbers; missing if the value is."""
         return Expr(
             {"is_in": {"value": self.document, "values": [literal(value) for value in values]}}
         )
 
     def cast(self, type: str) -> Expr:
-        """The value in another type, named as in numpy: ``"float32"``. It converts as ``numpy.ndarray.astype``, so a value
-        that does not fit is no error."""
+        """The value in another type, named as in numpy: ``"float32"``.
+
+        It converts as ``numpy.ndarray.astype``, so a value that does not fit is no error.
+        """
         return Expr({"cast": {"value": self.document, "to": _value_type(type)}})
 
     def sum(self) -> Aggregate:
-        """The sum of the values that are not missing: of integers as int64, of unsigned ones and
-        bools as uint64, of floats as float64."""
+        """The sum of the values that are not missing.
+
+        It is int64 for integers, uint64 for unsigned ones and bools, and float64 for floats. A sum that does not fit is
+        an error.
+        """
         return Aggregate("sum", self)
 
     def count(self) -> Aggregate:
-        """The number of values that are not missing, as int64. :func:`nautilus.count` counts rows."""
+        """The number of values that are not missing, as int64. ``nautilus.count()`` counts rows."""
         return Aggregate("count", self)
 
     def min(self) -> Aggregate:
@@ -146,7 +152,7 @@ class Expr:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Aggregate:
-    """A value per group, for :meth:`nautilus.Grouped.agg`."""
+    """A value per group, for ``Grouped.agg``. ``count`` and the methods of ``Expr`` make one."""
 
     function: Function
     #: ``None`` only for a count of rows.
@@ -156,7 +162,8 @@ class Aggregate:
     def cast(self, type: str) -> Aggregate:
         """The aggregate in another type, named as in numpy: ``"uint16"``.
 
-        A count keeps its state in this type, so a narrow one saves memory. A result that does not fit is an error.
+        A count keeps its state in this type, so a narrow one saves memory. Every other aggregate is converted when it
+        is finished, which cuts off fractions. A result that does not fit is an error.
         """
         return dataclasses.replace(self, type=_value_type(type))
 
@@ -172,7 +179,13 @@ class Aggregate:
 
 
 def col(name: str) -> Expr:
-    """The column or dimension of this name."""
+    """The column of this name.
+
+    An expression computes with columns that have a value per cell: those of a Parquet file, the arrays of a Zarr group
+    and the bands of images. A dimension, a coordinate such as ``latitude``, a raster, and a column of the table that
+    ``read_cog`` was given can only be keys of ``group_by``. In ``select``, ``new=col("old")`` renames them too; any other
+    use raises ``ValueError`` for a raster, and for the others ``NotImplementedError`` when the plan is run.
+    """
     if not isinstance(name, str):
         raise TypeError(f"col takes the name of a column, not {name!r}")
     return Expr({"column": name})
@@ -237,7 +250,7 @@ def _type_of_binary(part: Document, column: Callable[[str], str | None]) -> str 
 
 
 def type_of_aggregate(aggregate: Aggregate, column: Callable[[str], str | None]) -> str | None:
-    """The type of an aggregate's result, as :func:`type_of`."""
+    """The type of an aggregate's result, as ``type_of``."""
     value = None if aggregate.value is None else type_of(aggregate.value.document, column)
     if aggregate.type is not None:
         return aggregate.type

@@ -154,7 +154,8 @@ fn nulls(group: &RowGroupMetaData, leaf: usize) -> Option<u64> {
     group.column(leaf).statistics()?.null_count_opt()
 }
 
-/// The smallest and largest value of an integer column over all row groups, if each that has a value states both.
+/// The smallest and largest value of an integer column over all row groups, if each that has a value states both. Any
+/// range is true of a column without values, and 0 to 0 is the smallest: a key without a range would be refused.
 fn range(groups: &[&RowGroupMetaData], leaf: usize, data_type: &DataType) -> Option<(i64, i64)> {
     if !data_type.is_integer() {
         return None;
@@ -177,9 +178,11 @@ fn range(groups: &[&RowGroupMetaData], leaf: usize, data_type: &DataType) -> Opt
             _ => Some((low, high)),
         }
     };
-    let has_values = |group: &&&RowGroupMetaData| nulls(group, leaf) != Some(group.num_rows() as u64);
+    // A row group without rows need not state how many nulls it has.
+    let has_values =
+        |group: &&&RowGroupMetaData| group.num_rows() > 0 && nulls(group, leaf) != Some(group.num_rows() as u64);
     let all: Option<Vec<_>> = groups.iter().filter(has_values).map(of_group).collect();
-    all?.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    Some(all?.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((0, 0)))
 }
 
 impl Source for Files {

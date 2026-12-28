@@ -14,6 +14,10 @@
 //! - What this crate cannot read it refuses by name when it opens the stack, or when it lists the splits if only a tile
 //!   is at fault. It reads little-endian classic TIFF with square tiles, one sample per pixel of type uint8 or uint16,
 //!   deflate with predictor 1 or 2, and bands whose tiles cover the same ground.
+//! - A window is counted in pixels, so images that lie at different places are refused: their pixels would be taken for
+//!   the same ground. An image that does not say where it lies is taken to lie where the others do.
+//! - A mask in a file beside an image (`x.tif.msk`) is refused where the store can list, which is for local files. Over
+//!   HTTP it would cost a request per image to look for one, so there it is not noticed.
 
 mod tiff;
 
@@ -30,7 +34,7 @@ use nautilus_core::{
     SchemaColumn, Shape, Source, Split, ValueType, Values, Varies, Wanted,
 };
 
-use tiff::{HEADER_BYTES, Image, inflate, undo_differences};
+use tiff::{HEADER_BYTES, Image, Place, inflate, undo_differences};
 
 /// An opened stack of images.
 pub struct Stack {
@@ -111,7 +115,7 @@ impl std::fmt::Debug for Stack {
 impl Stack {
     /// Reads the headers of all images. `items` has a row per item; `bands` are its columns that hold addresses, and
     /// the others become columns that vary by item. `window` counts pixels of the band `align_to` from the corner of each
-    /// image, whatever ground that image shows; a band of a lower resolution is repeated onto it.
+    /// image; a band of a lower resolution is repeated onto it.
     pub fn open(
         fetch: &dyn Fetch,
         items: &RecordBatch,
@@ -137,6 +141,13 @@ impl Stack {
             let image = |object: Arc<str>| {
                 let header = headers.next().ok_or_else(|| Error::internal("a header is missing"))?;
                 let image = Image::parse(header).map_err(|e| e.at(&object))?;
+                let mask = format!("{object}.msk");
+                if fetch.list(&mask).is_ok() {
+                    return Err(Error::unsupported(format!(
+                        "{object}: its mask is in the file {mask}, and only a nodata value can mark missing pixels; write \
+                         the image again with one, or move the mask away if all pixels count"
+                    )));
+                }
                 Ok((object, image))
             };
             parsed.push(addresses.into_iter().map(image).collect::<Result<Vec<_>>>()?);
@@ -169,6 +180,8 @@ impl Stack {
                 });
             }
         }
+        // The first image that says where it lies.
+        let mut known: Option<(Arc<str>, Place, u64)> = None;
         for (name, images) in bands.iter().zip(parsed) {
             let repeat = width / images[0].1.width.max(1);
             for (object, image) in &images {
@@ -186,6 +199,14 @@ impl Stack {
                     )));
                 }
                 check_window(&window, [image.height * repeat, width]).map_err(|e| e.at(object))?;
+                let Some(place) = image.place else { continue };
+                let (first, there, there_repeat) = known.get_or_insert_with(|| (object.clone(), place, repeat));
+                if !there.is_that_of(*there_repeat, &place, repeat, width) {
+                    return Err(Error::unsupported(format!(
+                        "{object} begins at {place}, and {first} at {there}; a window is counted in pixels, so all images \
+                         must show the same ground: give the scenes of each place a read_cog and a run of their own"
+                    )));
+                }
             }
             stack.schema.columns.push(SchemaColumn {
                 name: name.clone(),
