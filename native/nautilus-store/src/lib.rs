@@ -43,8 +43,8 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 
 /// Two ranges of an object with at most this many bytes between them are one request. The tiles of a COG have 8 bytes
-/// between them.
-const JOIN_GAP: u64 = 4096;
+/// between them. Whoever joins blocks to a split so that they are one request uses the same number.
+pub const JOIN_GAP: u64 = 4096;
 const IO_THREADS: usize = 2;
 
 /// How long an open request may bring nothing, neither the head of the answer nor more of its body. Object stores
@@ -254,6 +254,10 @@ impl Remote {
         let (scheme, rest) = object.split_once("://").unwrap_or(("", object));
         if !matches!(scheme, "http" | "https") {
             return Err(Error::unsupported(format!("{object}: only http, https and local files can be read")));
+        }
+        // It would become a part of the name, and a chunk of that name is absent, which reads as cells without data.
+        if rest.contains(['?', '#']) {
+            return Err(Error::unsupported(format!("{object}: an address with a query, such as a signed one")));
         }
         let (host, name) = rest.split_once('/').unwrap_or((rest, ""));
         let server = format!("{scheme}://{host}");
@@ -633,6 +637,15 @@ mod tests {
             store.read(&[server.part(99_990..200_000), server.part(300_000..300_010), server.part(5..5)]).unwrap();
         assert_eq!((&found[0][..], found[1].len(), found[2].len()), (&body()[99_990..], 0, 0));
         assert_eq!(server.requests.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn an_address_that_would_name_another_object_is_refused() {
+        let whole = |object: &str| ReadRange { object: object.into(), range: None, size: 1 };
+        for address in ["http://127.0.0.1:1/a.tif?key=1", "s3://bucket/a.tif"] {
+            let error = Store::new(1).read(&[whole(address)]).unwrap_err();
+            assert_eq!(error.kind, nautilus_core::ErrorKind::Unsupported, "{error}");
+        }
     }
 
     #[test]
