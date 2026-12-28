@@ -5,7 +5,7 @@
 //! there, before the first split is read and before an output is created. What comes after it only carries out the
 //! [`PhysicalPlan`](nautilus_core::physical::PhysicalPlan). [`explain`] prints the same plan and stops there.
 
-mod explain;
+pub mod explain;
 mod memory;
 mod names;
 pub mod order;

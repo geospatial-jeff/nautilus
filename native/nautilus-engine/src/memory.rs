@@ -58,7 +58,7 @@ impl Need {
 
     /// The state per output, in brackets.
     pub fn shares(&self) -> String {
-        let shares: Vec<_> = self.state.iter().map(|(name, bytes)| format!("{name} {}", mb(*bytes))).collect();
+        let shares: Vec<_> = self.state.iter().map(|(name, bytes)| format!("{} {}", short(name), mb(*bytes))).collect();
         format!(" ({})", shares.join(", "))
     }
 
@@ -81,6 +81,11 @@ impl Need {
             mb(self.largest.split),
         )))
     }
+}
+
+/// The last part of the path of an output.
+pub fn short(name: &str) -> &str {
+    name.trim_end_matches('/').rsplit('/').next().unwrap_or(name)
 }
 
 /// Bytes for a reader: in MB, with a decimal below 10.
