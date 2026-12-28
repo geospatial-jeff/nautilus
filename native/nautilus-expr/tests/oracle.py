@@ -52,7 +52,11 @@ def cast(values, to):
     by_way_of = np.dtype("int32") if to.itemsize < 4 else to
     limits = np.iinfo(by_way_of)
     result = [
-        0 if math.isnan(v) else limits.min if v <= limits.min else limits.max if v >= limits.max else int(v)
+        (
+            0
+            if math.isnan(v)
+            else limits.min if v <= limits.min else limits.max if v >= limits.max else int(v)
+        )
         for v in values.tolist()
     ]
     result = np.array(result, by_way_of).astype(to)
@@ -66,18 +70,26 @@ def cast(values, to):
 def compare(op, left, right):
     """`left op right`; one of them may be a number."""
     by_numpy, by_arrow = COMPARISONS[op]
-    values = by_numpy(left[0] if isinstance(left, tuple) else left, right[0] if isinstance(right, tuple) else right)
+    values = by_numpy(
+        left[0] if isinstance(left, tuple) else left,
+        right[0] if isinstance(right, tuple) else right,
+    )
     cells = left if isinstance(left, tuple) else right
     kind = cells[0].dtype
 
     def operand(side):
         if isinstance(side, tuple):
             return pc.cast(side[1], pa.float64(), safe=False) if as_float else side[1]
-        return pa.scalar(kind.type(side) if kind.kind == "f" else side, pa.float64() if as_float else cells[1].type)
+        return pa.scalar(
+            kind.type(side) if kind.kind == "f" else side,
+            pa.float64() if as_float else cells[1].type,
+        )
 
     numbers = [side for side in (left, right) if not isinstance(side, tuple)]
     as_float = kind.kind in "iu" and any(isinstance(n, float) for n in numbers)
-    if kind.kind in "iu" and any(type(n) is int and not np.iinfo(kind).min <= n <= np.iinfo(kind).max for n in numbers):
+    if kind.kind in "iu" and any(
+        type(n) is int and not np.iinfo(kind).min <= n <= np.iinfo(kind).max for n in numbers
+    ):
         return values, arrow(values, valid(cells[1]))  # pyarrow has no such scalar
     return values, by_arrow(operand(left), operand(right))
 
@@ -95,11 +107,17 @@ def binary(op, left, right):
     if op == "divide" and kind.kind in "iu":
         kind = np.dtype("float64")
         left, right = (
-            (side[0], pc.cast(side[1], pa.float64(), safe=False)) if isinstance(side, tuple) else float(side)
+            (
+                (side[0], pc.cast(side[1], pa.float64(), safe=False))
+                if isinstance(side, tuple)
+                else float(side)
+            )
             for side in (left, right)
         )
     operands = [side[0] if isinstance(side, tuple) else side for side in (left, right)]
-    arrays = [side[1] if isinstance(side, tuple) else pa.scalar(kind.type(side)) for side in (left, right)]
+    arrays = [
+        side[1] if isinstance(side, tuple) else pa.scalar(kind.type(side)) for side in (left, right)
+    ]
     return by_numpy(*operands), by_arrow(*arrays)
 
 
@@ -135,21 +153,23 @@ def evaluate(expr, columns):
     return result, pc.cast(array, pa.from_numpy_dtype(result.dtype), safe=False)
 
 
+def read_cells(stream, dtype, shape, repeat):
+    """One value per cell, of a column that is sent with one per `repeat` cells."""
+    stored = [-(-cells // each) for cells, each in zip(shape, repeat, strict=True)]
+    values = np.frombuffer(stream.read(math.prod(stored) * np.dtype(dtype).itemsize), dtype)
+    values = values.reshape(stored)
+    for axis, each in enumerate(repeat):
+        values = values.repeat(each, axis).take(range(shape[axis]), axis)
+    return values.ravel()
+
+
 def read_columns(request, stream):
-    shape = request["shape"]
-    columns = {}
+    shape, columns = request["shape"], {}
     for column in request["columns"]:
-        stored = [-(-cells // each) for cells, each in zip(shape, column["repeat"])]
-
-        def cells(dtype):
-            count = math.prod(stored)
-            values = np.frombuffer(stream.read(count * np.dtype(dtype).itemsize), dtype).reshape(stored)
-            for axis, each in enumerate(column["repeat"]):
-                values = values.repeat(each, axis).take(range(shape[axis]), axis)
-            return values.ravel()
-
-        values = cells(column["type"])
-        mask = cells("bool") if column["mask"] else np.ones(CELLS, bool)
+        values = read_cells(stream, column["type"], shape, column["repeat"])
+        mask = np.ones(CELLS, bool)
+        if column["mask"]:
+            mask = read_cells(stream, "bool", shape, column["repeat"])
         columns[column["name"]] = (values, arrow(values, mask))
     return columns
 

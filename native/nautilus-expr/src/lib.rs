@@ -85,3 +85,103 @@ pub fn result_columns(
     };
     Ok(list.outputs[0].columns.iter().map(describe).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_core::plan::{BinaryOp, Expr, Literal, Node, Plan};
+
+    const TYPES: [(&str, ValueType); 5] = [
+        ("red", ValueType::UInt16),
+        ("nir", ValueType::UInt16),
+        ("scl", ValueType::UInt8),
+        ("height", ValueType::Float32),
+        ("clear", ValueType::Bool),
+    ];
+
+    fn columns() -> Vec<(String, ValueType)> {
+        TYPES.map(|(name, of)| (name.to_string(), of)).to_vec()
+    }
+
+    fn output(filter: Option<Expr>, column: Expr) -> OutputColumns {
+        OutputColumns { filter, columns: vec![column] }
+    }
+
+    /// The filter and the NDVI of the plan that Python writes.
+    fn season() -> OutputColumns {
+        let plan = Plan::from_json(include_str!("../../nautilus-core/tests/plans/season.json")).unwrap();
+        let (Node::Filter { condition, .. }, Node::Select { columns, .. }) = (&plan.nodes[1], &plan.nodes[2]) else {
+            panic!("another plan")
+        };
+        let ndvi = columns.iter().find(|column| column.name == "ndvi").unwrap();
+        output(Some(condition.clone()), ndvi.value.clone())
+    }
+
+    /// A run goes through the list once per strip, so what is in it once is computed once.
+    #[test]
+    fn what_two_outputs_use_is_in_the_list_once() {
+        let one = compile::steps(&columns(), &[season()]).unwrap();
+        // red, nir, scl; two casts, -, +, /; the 0, two times !=, is_in, two times &.
+        assert_eq!(one.steps.len(), 14, "{:?}", one.steps);
+        let two = compile::steps(&columns(), &[season(), season()]).unwrap();
+        assert_eq!((two.steps, two.masks, two.filters), (one.steps, one.masks, one.filters));
+
+        // A part of an expression, in another output with another filter and with the number on the other side.
+        let sum = season().columns.remove(0);
+        let Expr::Binary { right: sum, .. } = sum else { panic!("no division") };
+        let zero = || Expr::Literal(Literal::Int(0));
+        let other = output(Some(Expr::binary(BinaryOp::NotEqual, zero(), Expr::column("red"))), *sum);
+        let more = compile::steps(&columns(), &[season(), other]).unwrap();
+        assert_eq!(more.steps.len(), 14, "{:?}", more.steps);
+
+        // Zeros of both signs are equal, but dividing by them is not the same.
+        let by = |zero| Expr::binary(BinaryOp::Divide, Expr::column("height"), Expr::Literal(Literal::Float(zero)));
+        let both = OutputColumns { filter: None, columns: vec![by(0.0), by(-0.0)] };
+        let found = compile::steps(&columns(), &[both]).unwrap();
+        assert_ne!(found.outputs[0].columns[0], found.outputs[0].columns[1]);
+    }
+
+    #[test]
+    fn a_result_that_the_filter_makes_certain_has_no_mask() {
+        let missing = |filter, column| {
+            let results = result_columns(&columns(), &[true; 5], &output(filter, column)).unwrap();
+            (results[0].value_type, results[0].missing)
+        };
+        let season = season();
+        assert_eq!(missing(season.filter.clone(), season.columns[0].clone()), (ValueType::Float32, false));
+        assert_eq!(missing(None, season.columns[0].clone()), (ValueType::Float32, true));
+        assert_eq!(missing(season.filter, Expr::column("height")), (ValueType::Float32, true));
+        let present = result_columns(&columns(), &[false; 5], &output(None, Expr::column("height"))).unwrap();
+        assert!(!present[0].missing);
+    }
+
+    #[test]
+    fn what_it_cannot_compute_is_refused_before_the_run() {
+        use BinaryOp::*;
+        let column = Expr::column;
+        let number = |n| Expr::Literal(Literal::Int(n));
+        let float = |n| Expr::Literal(Literal::Float(n));
+        let is_in = |name, value| Expr::IsIn { value: Box::new(column(name)), values: vec![value] };
+        let cases = [
+            (column("sck"), "there is no column sck; the columns are red, nir, scl, height, clear"),
+            (Expr::binary(Add, column("red"), column("height")), "add of uint16 and float32; cast one of them"),
+            (Expr::binary(Less, column("red"), column("scl")), "less of uint16 and uint8; cast one of them"),
+            (Expr::binary(Add, column("scl"), number(300)), "add: 300 is no uint8; cast the other operand"),
+            (Expr::binary(Multiply, float(0.5), column("red")), "multiply: 0.5 is no uint16; cast the other operand"),
+            (Expr::binary(Equal, column("clear"), number(1)), "equal: 1 is no bool; cast the other operand"),
+            (Expr::binary(Add, column("clear"), column("clear")), "add of bool; it needs numbers"),
+            (Expr::binary(And, column("red"), column("nir")), "and of uint16; it needs bools"),
+            (Expr::Not(Box::new(column("scl"))), "not of uint8; it needs a bool"),
+            (is_in("clear", Literal::Int(1)), "is_in: 1 is no bool"),
+            (is_in("scl", Literal::Bool(true)), "is_in: true is no uint8"),
+        ];
+        for (expr, message) in cases {
+            let wrong = output(None, expr);
+            let refused = compile(&columns(), std::slice::from_ref(&wrong)).err().unwrap();
+            assert_eq!((refused.kind, &refused.message[..]), (nautilus_core::ErrorKind::Invalid, message));
+            assert_eq!(result_columns(&columns(), &[false; 5], &wrong).unwrap_err().message, message);
+        }
+        let refused = compile(&columns(), &[output(Some(column("scl")), column("red"))]).err().unwrap();
+        assert_eq!(refused.message, "the condition must be bool, not uint8");
+    }
+}
