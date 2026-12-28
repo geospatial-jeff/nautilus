@@ -85,7 +85,7 @@ pub enum ResultData {
         group: u32,
         /// Where the cells lie.
         block: BlockId,
-        /// Cells along each dimension, clipped as the grid clips the block.
+        /// Cells along each dimension, clipped as the grid clips the block, and 1 along the items' own.
         shape: Shape,
         /// One per aggregate, in the order of the reduction.
         columns: Vec<Column<'static>>,

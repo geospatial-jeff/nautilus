@@ -1285,9 +1285,11 @@ name = "nautilus-operators"
 version = "0.2.0"
 dependencies = [
  "arrow",
+ "bytes",
  "nautilus-core",
  "nautilus-expr",
  "nautilus-reduce",
+ "proptest",
 ]
 
 [[package]]

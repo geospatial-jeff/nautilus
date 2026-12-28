@@ -125,6 +125,8 @@ struct Draft {
     groups: u32,
     keys: Vec<(String, KeyLayout)>,
     aggregates: Vec<Aggregate>,
+    /// The types of `columns`.
+    types: Vec<ValueType>,
     grid: Arc<BlockGrid>,
     /// Bytes per cell that go to the owners; 0 if the scan holds the state.
     sent_bytes: u64,
@@ -197,6 +199,7 @@ impl Planner<'_> {
             groups: groups.count,
             keys: within,
             aggregates,
+            types: results.iter().map(|column| column.value_type).collect(),
             grid: grid.clone(),
         })
     }
@@ -279,9 +282,16 @@ impl Planner<'_> {
     }
 
     fn output(&self, output: &Output, draft: Draft, instances: usize) -> Result<PhysicalOutput> {
-        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, grid, .. } = draft;
-        let reduction =
-            ReductionSpec { group_of_item: group_of_item.into(), group_keys, groups, keys, aggregates, grid };
+        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, types, grid, .. } = draft;
+        let reduction = ReductionSpec {
+            group_of_item: group_of_item.into(),
+            group_keys,
+            groups,
+            keys,
+            columns: types,
+            aggregates,
+            grid,
+        };
         let names = |keys: &[(String, KeyLayout)]| keys.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
         let has_cells = reduction.table_schema().is_none();
         let place = if has_cells { Place::Block(0) } else { Place::Whole };

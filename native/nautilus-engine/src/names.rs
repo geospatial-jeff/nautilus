@@ -6,10 +6,10 @@
 
 use std::collections::HashSet;
 
+use crate::until::ResultColumn;
 use nautilus_core::physical::OutputColumns;
 use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, Node, Plan};
 use nautilus_core::{Error, Result, SchemaColumn, Source, ValueType, Varies};
-use crate::until::ResultColumn;
 
 /// What a name stands for.
 #[derive(Clone, Debug, PartialEq)]
