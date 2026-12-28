@@ -7,7 +7,7 @@ tickets, state and memory.
 
 The native engine runs the three jobs of `benchmarks/targets/` from Python, inside its memory limit and faster than the
 short programs that a user could write instead. It has few of the features around the engine that `main` has:
-monitoring, the command line, the dashboard, security, deployment, most examples. The owner's rule decides what comes
+monitoring, the dashboard, security, deployment, most examples. The owner's rule decides what comes
 back: query patterns that the new engine makes impossible may go, and nothing else.
 
 | Line | Needed | Engine |
@@ -58,7 +58,7 @@ the engine forces a change. Its page returns with it.
 |---|---|
 | What the engine records | Rows, batches, time and state per instance; frames that wait, waits for memory and for requests; distributions of these times; events and errors with their place. All readable while a run is under way |
 | The report | `RunResult` and `RunReport` with the questions to ask of it, as JSON and as text for an agent; the metric catalog and the reference page made from it; levels, hardware figures, facts about the run; a receiver of your own; the report of a failed run |
-| The `nautilus` command | `run` on a function of yours, with a summary and the first rows; `explain`, `catalog`, `task`, `examples`, `version` |
+| The `nautilus` command | `run` on a function of yours, with a summary and the first rows; `explain`, `catalog`, `task`, `reference`, `version` |
 | What step 2 still owed | The four inputs with wrong values; an empty Parquet file among others; the performance changelog; the pages for the API and the DSL; this file and `DESIGN.md` |
 
 **Next,** in this order. Whatever a package above leaves out joins this list.
