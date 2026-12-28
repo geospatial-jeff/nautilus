@@ -30,7 +30,8 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 
-use crate::{Chunk, Encoded, Error, Lease, Rank, Result, ResultPart, Split, State, Strip};
+use crate::telemetry::InstanceRecorder;
+use crate::{Chunk, Column, Encoded, Error, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip};
 
 /// The compiled expressions of all outputs of a plan. One per instance of the scan, so it may keep its temporaries.
 /// `nautilus-expr` implements it.
@@ -64,7 +65,7 @@ pub trait Reduction: Send {
     fn close(&mut self, mark: Rank) -> Result<Vec<State>>;
     /// Turns a closed state into a result. Only owners and mergers call this, after everything has been merged.
     fn finish(&self, state: State) -> Result<ResultPart>;
-    /// Bytes held now, for the report.
+    /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
     /// See [`Operator::save`].
     fn save(&self, _out: &mut dyn Write) -> Result<()> {
@@ -98,6 +99,11 @@ pub trait Sink: Debug + Send {
     /// that has the columns and no rows. If it is one value per cell, the chunks of a group and a block without a split
     /// have never arrived, and a reader must find their cells missing.
     fn commit(&mut self) -> Result<Option<RecordBatch>>;
+    /// Bytes that this sink itself has written to files so far, for telemetry. What an encoder has written, it says in
+    /// [`Encoded::Written`].
+    fn bytes_written(&self) -> u64 {
+        0
+    }
     /// See [`Operator::save`].
     fn save(&self, _out: &mut dyn Write) -> Result<()> {
         Err(Error::cannot_save())
@@ -129,10 +135,52 @@ pub struct FetchedSplit {
 #[allow(missing_docs)]
 pub enum Payload {
     Split(FetchedSplit),
-    Chunk(Chunk<'static>),
+    Chunk {
+        chunk: Chunk<'static>,
+        /// Cells that the filter keeps, which the scan has counted; 0 if the run records nothing.
+        rows: u64,
+    },
     State(State),
     Result(ResultPart),
     Encoded(Encoded),
+}
+
+impl Payload {
+    /// The rows that telemetry counts, without a look at the cells. What a row is changes on the way: a cell that the
+    /// filter keeps, then an entry of the array of partial results, whether it holds anything or not, and last a row
+    /// of the result, or a cell if the result is an array. Those of a split are 0, because nobody knows them before it
+    /// is decoded.
+    pub fn rows(&self) -> u64 {
+        match self {
+            Payload::Split(_) => 0,
+            Payload::Chunk { rows, .. } => *rows,
+            Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
+            Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
+            Payload::Encoded(Encoded::Written { cells, .. }) => *cells,
+            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
+            | Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
+        }
+    }
+
+    /// The bytes that its cells take, compressed for a split and for a part that is written.
+    pub fn bytes(&self) -> u64 {
+        let of_column =
+            |column: &Column<'_>| column.values.bytes() + column.valid.as_ref().map_or(0, |valid| valid.len() as u64);
+        match self {
+            Payload::Split(fetched) => fetched.bytes.iter().map(|bytes| bytes.len() as u64).sum(),
+            Payload::Chunk { chunk, .. } => {
+                let selected = chunk.selected.as_ref().map_or(0, |selected| selected.len() as u64);
+                selected + chunk.columns.iter().map(of_column).sum::<u64>()
+            }
+            Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
+            Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
+                columns.iter().map(of_column).sum()
+            }
+            Payload::Encoded(Encoded::Written { bytes, .. }) => *bytes,
+            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
+            | Payload::Encoded(Encoded::Table(table)) => table.get_array_memory_size() as u64,
+        }
+    }
 }
 
 /// Who gets a payload. Stages are counted from 0, the scan, and a payload may only go to a later one: the end of a
@@ -186,12 +234,20 @@ pub trait Out {
     fn lease(&self, bytes: u64) -> Lease;
     /// The table that `collect` returns for this output.
     fn publish(&self, output: usize, table: RecordBatch);
+    /// Where the instance records what the runtime cannot see from its payloads: the cells of a split, what a filter
+    /// keeps, the state it holds, the groups it closes and what it writes. The runtime does the rest. `None` if the run
+    /// records nothing.
+    fn recorder(&self) -> Option<&InstanceRecorder> {
+        None
+    }
 }
 
 /// The instances of one stage.
 pub struct Stage {
-    /// For errors, the report and `explain`.
+    /// For errors, telemetry and `explain`.
     pub name: &'static str,
+    /// The type of its operators, for telemetry.
+    pub op_class: &'static str,
     /// What does the work.
     pub instances: Vec<Box<dyn Operator>>,
     /// Whether payloads are sent to a certain instance ([`To::Instance`]) or to any ([`To::Any`]).

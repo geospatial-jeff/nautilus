@@ -18,6 +18,8 @@ pub struct FileWriter {
     is_open: bool,
     /// Made with the first part, which brings the schema. A result without rows is a part without rows.
     writer: Option<ArrowWriter<BufWriter<File>>>,
+    /// The size of the file once the writer is gone.
+    written: u64,
 }
 
 impl std::fmt::Debug for FileWriter {
@@ -31,7 +33,7 @@ impl FileWriter {
     pub fn new(target: &Path) -> FileWriter {
         let mut staged = target.as_os_str().to_owned();
         staged.push(".partial");
-        FileWriter { target: target.to_owned(), staged: staged.into(), is_open: false, writer: None }
+        FileWriter { target: target.to_owned(), staged: staged.into(), is_open: false, writer: None, written: 0 }
     }
 
     fn failed(&self, error: impl std::fmt::Display) -> Error {
@@ -79,10 +81,15 @@ impl Sink for FileWriter {
         // Not `close`, which would hide an error of the last write of the buffer.
         writer.finish().map_err(|e| self.failed(e))?;
         std::io::Write::flush(writer.inner_mut()).map_err(|e| self.failed(e))?;
+        self.written = writer.bytes_written() as u64;
         drop(writer);
         fs::rename(&self.staged, &self.target).map_err(|e| self.failed(e))?;
         self.is_open = false;
         Ok(None)
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.writer.as_ref().map_or(self.written, |writer| writer.bytes_written() as u64)
     }
 }
 

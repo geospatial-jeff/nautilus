@@ -241,7 +241,7 @@ impl Encoder for Chunks {
             fs::write(&path, &self.buffer[..bytes]).map_err(failed)?;
             written += bytes as u64;
         }
-        Ok(Encoded::Written { name, bytes: written })
+        Ok(Encoded::Written { name, bytes: written, cells: shape.cells() as u64 })
     }
 }
 

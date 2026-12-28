@@ -10,10 +10,15 @@ use bytes::Bytes;
 use nautilus_core::physical::{HeldBy, KeyLayout, Labels, PhysicalPlan};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{Error, Fetch, ReadRange, Result};
-use nautilus_engine::planner;
+use nautilus_engine::{RecorderRegistry, planner};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
+
+/// A registry for a run, whose record a test may look at.
+pub fn registry() -> Arc<RecorderRegistry> {
+    RecorderRegistry::new(Default::default(), 10)
+}
 
 /// Numbers that look random and are the same in every run.
 pub struct Random(pub u64);
