@@ -243,9 +243,9 @@ fn zarr(data: &Path, _: &Path) -> PhysicalPlan {
     plan
 }
 
-/// One row of tiles of every scene, with fields of about 50 x 50 pixels. All scenes, because clouds differ so much between
-/// them: they hide 23% of these pieces and 26% in the whole job, but 5% in the first six scenes.
-/// Those six alone are the harder case, with a ratio of 1.05.
+/// One row of tiles of every scene, with fields of about 50 x 50 pixels. All scenes, because clouds differ so much
+/// between them: they hide 23% of these pieces and 26% in the whole job, but 5% in the first six scenes. Those six
+/// alone are the harder case, with a ratio of 1.05.
 fn season(data: &Path, out: &Path) -> PhysicalPlan {
     let manifest: Value = serde_json::from_slice(&std::fs::read(data.join("s2/manifest-S.json")).unwrap()).unwrap();
     let scenes = manifest["scenes"].as_array().unwrap();
