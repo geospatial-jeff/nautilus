@@ -23,6 +23,9 @@ dev = [
     "rasterio>=1.5",
     "zarr>=3.2",
 ]
+# The documentation site (docs/, built with `mkdocs build`): Material theme, plus mkdocstrings to pull the
+# API reference from source docstrings. mkdocs-material vendors the pymdown-extensions the config relies on.
+docs = ["mkdocs-material>=9.5", "mkdocstrings[python]>=0.24", "black>=24"]
 
 [tool.uv]
 # `uv run` and `uv sync` would build the engine again. `maturin develop` builds it.
