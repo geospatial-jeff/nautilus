@@ -16,7 +16,7 @@ pub struct FileWriter {
     target: PathBuf,
     staged: PathBuf,
     is_open: bool,
-    /// Made with the first rows, which bring the schema.
+    /// Made with the first part, which brings the schema. A result without rows is a part without rows.
     writer: Option<ArrowWriter<BufWriter<File>>>,
 }
 
@@ -41,6 +41,9 @@ impl FileWriter {
 
 impl Sink for FileWriter {
     fn open(&mut self) -> Result<()> {
+        if self.target.to_string_lossy().contains("://") {
+            return Err(Error::unsupported(format!("{}: only local files can be written", self.target.display())));
+        }
         if self.target.exists() {
             return Err(Error::invalid(format!("{} exists already", self.target.display())));
         }
@@ -71,7 +74,7 @@ impl Sink for FileWriter {
 
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
         let Some(mut writer) = self.writer.take() else {
-            return Err(Error::unsupported(format!("{}: a result without a single part", self.target.display())));
+            return Err(Error::internal(format!("{}: no part has brought the schema", self.target.display())));
         };
         // Not `close`, which would hide an error of the last write of the buffer.
         writer.finish().map_err(|e| self.failed(e))?;

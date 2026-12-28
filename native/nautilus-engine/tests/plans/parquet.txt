@@ -1,0 +1,13 @@
+read value, key
+0: item 0, blocks [0], 2 reads, 0 bytes sent on
+1: item 1, blocks [0], 2 reads, 0 bytes sent on
+2: item 2, blocks [0], 2 reads, 0 bytes sent on
+3: item 3, blocks [0], 2 reads, 0 bytes sent on
+collect
+  column {"column":"key"}
+  column {"column":"value"}
+  group of each item [0, 0, 0, 0]
+  key key = column 0 from -5 on, 30 values of int64
+  total = Sum of Some(1) as float64
+  n = Count of Some(1) as int64
+  held by the scan, closes at [4]

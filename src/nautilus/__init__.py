@@ -11,8 +11,18 @@ Nothing here computes. A verb returns a new :class:`Dataset` that remembers what
     table = totals.collect()
 """
 
-from nautilus._dataset import Dataset, Grouped, Output, explain, read_parquet, run
-from nautilus._expr import Aggregate, Expr, col
+from nautilus._dataset import (
+    Dataset,
+    Grouped,
+    Output,
+    Window,
+    explain,
+    read_cog,
+    read_parquet,
+    read_zarr,
+    run,
+)
+from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster, raster
 from nautilus._report import Report
 
@@ -24,9 +34,13 @@ __all__ = [
     "Output",
     "Raster",
     "Report",
+    "Window",
     "col",
+    "count",
     "explain",
     "raster",
+    "read_cog",
     "read_parquet",
+    "read_zarr",
     "run",
 ]
