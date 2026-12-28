@@ -15,7 +15,7 @@ use bytes::Bytes;
 use nautilus_core::physical::{HeldBy, Labels, PhysicalPlan, Place};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{Account, FetchedSplit, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType};
-use nautilus_engine::{hand_built, planner};
+use nautilus_engine::planner;
 use nautilus_store::Store;
 use serde_json::{Value, json};
 
@@ -217,18 +217,26 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
+/// Plans a document of `nautilus-core/tests/plans` after `change` has put in the places of the data.
+fn planned(document: &str, change: impl FnOnce(&mut Value), constants: &[Constant]) -> PhysicalPlan {
+    let mut document = serde_json::from_str(document).unwrap();
+    change(&mut document);
+    let plan = Plan::from_json(&document.to_string()).unwrap();
+    planner::plan(&plan, constants, &Store::new(1), 1).unwrap().physical
+}
+
 /// 4M rows of 1,000 keys.
 fn parquet(data: &Path, _: &Path) -> PhysicalPlan {
+    let path = json!(data.join("parquet/input/part-0000.parquet"));
     let document = include_str!("../../nautilus-core/tests/plans/parquet.json");
-    let mut document: Value = serde_json::from_str(document).unwrap();
-    document["nodes"][0]["read_parquet"]["path"] = json!(data.join("parquet/input/part-0000.parquet"));
-    planner::plan(&Plan::from_json(&document.to_string()).unwrap(), &[], &Store::new(1), 1).unwrap()
+    planned(document, |plan| plan["nodes"][0]["read_parquet"]["path"] = path, &[])
 }
 
 /// The first chunks of the array.
 fn zarr(data: &Path, _: &Path) -> PhysicalPlan {
-    let arguments = json!({"path": data.join("zarr/input.zarr")}).to_string();
-    let mut plan = hand_built::plan("zarr", &arguments, &[], &Store::new(1), 1).unwrap();
+    let path = json!(data.join("zarr/input.zarr"));
+    let document = include_str!("../../nautilus-core/tests/plans/zarr.json");
+    let mut plan = planned(document, |plan| plan["nodes"][0]["read_zarr"]["path"] = path, &[]);
     plan.splits.truncate(24);
     plan.outputs[0].held = HeldBy::Scan { closes: vec![plan.splits.len() as Rank].into() };
     plan
@@ -262,8 +270,13 @@ fn season(data: &Path, out: &Path) -> PhysicalPlan {
         Constant::Table(RecordBatch::try_from_iter(table).unwrap()),
         Constant::Raster(Arc::new(Labels::new(&fields, [height, width], Some(0)).unwrap())),
     ];
-    let window = json!({"row": 4096, "column": 4096, "height": height, "width": width});
-    let (monthly, weekly) = (out.join("monthly.zarr"), out.join("weekly.parquet"));
-    let arguments = json!({"window": window, "monthly": monthly, "weekly": weekly}).to_string();
-    hand_built::plan("season", &arguments, &constants, &Store::new(1), 1).unwrap()
+    let document = include_str!("../../nautilus-core/tests/plans/season.json");
+    let change = |plan: &mut Value| {
+        let window = &mut plan["nodes"][0]["read_cog"]["window"];
+        window["height"] = json!(height);
+        window["width"] = json!(width);
+        plan["outputs"][0]["sink"]["write_zarr"]["path"] = json!(out.join("monthly.zarr"));
+        plan["outputs"][1]["sink"]["write_parquet"]["path"] = json!(out.join("weekly.parquet"));
+    };
+    planned(document, change, &constants)
 }
