@@ -8,9 +8,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from types import CodeType, ModuleType
 from typing import Any
@@ -130,8 +132,12 @@ def test_zarr(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
 
 
 @pytest.fixture
-def season(tmp_path: pathlib.Path) -> Iterator[dict[str, str]]:
-    """Six scenes in two months behind an HTTP server, and the environment that names them to a program."""
+def season(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[pathlib.Path]:
+    """Six scenes in two months behind an HTTP server that waits before each answer, 2 ms unless the test says
+    otherwise. The environment names them to a program, and the folder that is returned is where it writes.
+    """
     random = np.random.default_rng(3)
     scenes, covered = [], {}
     for number, (month, week) in enumerate([(5, 20), (5, 20), (5, 22), (5, 22), (6, 22), (6, 23)]):
@@ -164,40 +170,45 @@ def season(tmp_path: pathlib.Path) -> Iterator[dict[str, str]]:
     (tmp_path / "mirror/coverage.json").write_text(json.dumps(covered))
     window = {"row_off": 256, "col_off": 512, "height": 1024, "width": 768}
     (tmp_path / "manifest.json").write_text(json.dumps({"scenes": scenes, "window_10m": window}))
-    server = [
-        sys.executable,
-        str(TARGETS / "season/range_server.py"),
-        str(tmp_path / "mirror"),
-        "2",
-    ]
+    delay = str(getattr(request, "param", 2))
+    program = str(TARGETS / "season/range_server.py")
+    server = [sys.executable, program, str(tmp_path / "mirror"), delay]
     with subprocess.Popen(server, stdout=subprocess.PIPE) as serving:
         assert serving.stdout is not None
         address = json.loads(serving.stdout.readline())["base_url"]
-        yield {
-            "SEASON_MANIFEST": str(tmp_path / "manifest.json"),
-            "SEASON_BASE_URL": f"{address}/sentinel-cogs",
-        }
+        monkeypatch.setenv("SEASON_MANIFEST", str(tmp_path / "manifest.json"))
+        monkeypatch.setenv("SEASON_BASE_URL", f"{address}/sentinel-cogs")
+        monkeypatch.setenv("SEASON_OUT", str(tmp_path / "out"))
+        monkeypatch.syspath_prepend(TARGETS / "season")
+        (tmp_path / "out").mkdir()
+        yield tmp_path / "out"
         serving.terminate()
 
 
-def test_season(
-    season: dict[str, str],
-    tmp_path: pathlib.Path,
-    frames: list[list[str]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    (tmp_path / "expected").mkdir()
-    (tmp_path / "out").mkdir()
+def test_season(season: pathlib.Path, tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
+    expected = tmp_path / "expected"
+    expected.mkdir()
     # In a process of its own, because the reference changes the environment of its process.
-    environment = os.environ | season | {"SEASON_OUT": str(tmp_path / "expected")}
     reference = [sys.executable, str(TARGETS / "season/reference.py")]
-    subprocess.run(reference, env=environment, check=True)
+    subprocess.run(reference, env=os.environ | {"SEASON_OUT": str(expected)}, check=True)
 
-    for name, value in (season | {"SEASON_OUT": str(tmp_path / "out")}).items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.syspath_prepend(TARGETS / "season")
     load("season/engine_job").main()
     months = ["2023-05", "2023-06"]
-    compare = load("season/compare")
-    assert compare.difference(tmp_path / "out", tmp_path / "expected", months) is None
+    assert load("season/compare").difference(season, expected, months) is None
     assert frames == [[]]
+
+
+@pytest.mark.parametrize("season", [400], indirect=True)
+def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
+    sent: list[float] = []
+
+    def interrupt() -> None:
+        sent.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGINT)
+
+    # The headers take 0.4 s and the first tiles as long, so this falls into the run.
+    threading.Timer(0.6, interrupt).start()
+    with pytest.raises(KeyboardInterrupt):
+        load("season/engine_job").main()
+    assert time.monotonic() - sent[0] < 1
+    assert list(season.iterdir()) == []
