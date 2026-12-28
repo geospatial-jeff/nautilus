@@ -7,7 +7,6 @@
 //!   that says so (`_FillValue`, `missing_value`) or the user makes a cell missing.
 //! - **A group that is not complete cannot be opened.** The writer works in a directory beside the target and renames
 //!   it at the end.
-//!
 //! - **What this crate cannot decode it refuses by name** when it opens the group, before a chunk is read. That holds
 //!   above all for what would only give wrong numbers: packed cells (`scale_factor`), big-endian cells.
 //!

@@ -57,7 +57,9 @@ impl Fetch for Disk {
         }
         let entries = Path::new(address).read_dir()?.collect::<std::io::Result<Vec<_>>>()?;
         let folders = entries.iter().filter(|entry| entry.path().is_dir());
-        Ok(folders.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+        let mut names: Vec<_> = folders.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        Ok(names)
     }
 }
 
