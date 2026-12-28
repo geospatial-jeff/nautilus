@@ -236,18 +236,29 @@ job and the machine, which the reader knows and the engine does not.
 **The threads only add up numbers.** Each instance has counters of its own and adds to them once per frame or advance,
 which is little beside the work on a frame. They stay apart per instance up to the report, because a sum over a stage
 would hide the one instance that has most of the work. What belongs to no instance is counted where it happens: the
-bytes paid for by the reader, the requests by the store, and splits, groups and frames that wait by the run.
+bytes paid for by the reader, the requests by the store, and splits, groups and frames that wait by the run. One figure
+is taken more often, the cells that a filter keeps: the scan counts them in every strip, because once a cell is folded
+nobody can count it any more. Nothing is timed below a frame. So the report says that the scan is busy, and a profiler
+says with which expression.
+
+**Recording changes nothing in a run.** No thread of the engine reads a recorder to decide something: the memory limit
+and the progress of the splits have their own numbers. So a run does the same at every level, and recording can be off.
+At the default level it costs less than runs differ among themselves: the season took 28 to 31 CPU seconds when the
+engine kept a few totals, and 30 to 31 with all of this.
 
 **A report is made from a snapshot of the counters, by whoever asks for one.** A snapshot can be taken from another
 thread before, during and after a run, also after one that failed. So the report at the end, progress during the run and
-the account of an error are one mechanism, and none of them holds up a compute thread. The hardware figures come from a
-Python thread that reads them twice a second beside the run and sees no data.
+the account of an error are one mechanism. The compute threads do not wait for a reader, so in the middle of a run two
+numbers of a snapshot can be a frame apart. Halting the threads to make them fit would slow the run for figures that
+are out of date a moment later. The hardware figures come from a Python thread that reads them twice a second beside the
+run and sees no data.
+
+**What happens at one moment is an event,** such as a group that closes or a request that is sent again. The log of
+events has a fixed size and counts what it drops, because a run can have more groups than anybody reads, and its record
+must not grow with them. An event for every frame, from which a trace could be drawn, was left out for the same reason.
 
 **Every metric is declared once,** in Python, with its unit and meaning. The report and the reference page take both
 from there, and a test fails on a metric that the engine records and nobody has declared.
-
-`run` returns only totals of a finished run today. Step 3 of `IMPLEMENTATION_PLAN.md` is building the rest of this
-section.
 
 ## What is ours and what is borrowed
 
