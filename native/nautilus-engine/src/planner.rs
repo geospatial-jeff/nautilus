@@ -42,9 +42,7 @@ pub struct Planned {
 pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: usize) -> Result<Planned> {
     let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
     let node = &plan.nodes[names::source_of(plan, first.input)];
-    // Compared as text, because a `missing` of NaN does not equal itself.
-    let input = |output: &Output| format!("{:?}", plan.nodes[names::source_of(plan, output.input)]);
-    if plan.outputs.iter().any(|output| input(output) != input(first)) {
+    if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
         return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
     }
     check_targets(plan)?;

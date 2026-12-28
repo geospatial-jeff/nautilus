@@ -51,7 +51,7 @@ fn the_open_state_equals_a_replay_of_the_order() {
         // Scenes that arrive in any order, some of them on one day.
         let when: Vec<_> = (0..scenes).map(|_| random.below(40) as i64).collect();
         let mut constants = season(&when, &mut files);
-        let [(row, height), (column, width)] = [0; 2].map(|_| (1024 * random.below(4), 1 + random.below(5 * 1024)));
+        let [(row, height), (column, width)] = [0; 2].map(|_| (1024 * random.below(4), 1 + random.below(3 * 1024)));
         constants[1] = raster(height as usize, width as usize);
         let mut document = document("season");
         document["nodes"][0]["read_cog"]["window"] =

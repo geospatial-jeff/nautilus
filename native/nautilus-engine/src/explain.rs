@@ -36,7 +36,7 @@ fn write(
     let columns = if plan.wanted.columns.is_empty() { "none".into() } else { plan.wanted.columns.join(", ") };
     writeln!(to, "  columns   {columns}")?;
     let blocks = plan.splits.iter().map(|split| split.blocks.len()).max().unwrap_or(0);
-    writeln!(to, "  splits    {splits}, each of 1 item and at most {}", many(blocks, "block"))?;
+    writeln!(to, "  parts     {}, each of 1 item and at most {}", many(splits, "split"), many(blocks, "block"))?;
     let bytes = plan.splits.iter().flat_map(|split| &split.reads).map(|read| read.size).sum();
     let is_local = plan.splits.iter().flat_map(|split| &split.reads).all(|read| Store::is_local(&read.object));
     if is_local {
@@ -56,7 +56,7 @@ fn write(
         }
     }
 
-    writeln!(to, "stages")?;
+    writeln!(to, "stages on {}", many(limits.threads, "thread"))?;
     let folds = plan.outputs.iter().any(|output| matches!(output.held, HeldBy::Scan { .. }));
     let owners = |output: &PhysicalOutput| match &output.held {
         HeldBy::Scan { .. } => 1,
