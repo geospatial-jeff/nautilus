@@ -35,7 +35,7 @@ class Expr:
 
     - Two operands must have the same type. Nothing is converted unless :meth:`cast` says so. A number takes the type of
       the other operand, so ``col("a") * 0.5`` needs ``a`` to be a float.
-    - ``/`` of integers gives float64.
+    - ``/`` of integers gives float64. The other operations on integers wrap around where the type ends.
     - A missing operand gives a missing result, except that ``&`` and ``|`` are decided by one operand where they can
       be: false ``&`` missing is false. NaN is a value like any other.
 
@@ -118,7 +118,8 @@ class Expr:
         )
 
     def cast(self, type: str) -> Expr:
-        """The value in another type, named as in numpy: ``"float32"``. It converts as ``numpy.ndarray.astype``."""
+        """The value in another type, named as in numpy: ``"float32"``. It converts as ``numpy.ndarray.astype``, so a value
+        that does not fit is no error."""
         return Expr({"cast": {"value": self.document, "to": _value_type(type)}})
 
     def sum(self) -> Aggregate:
@@ -131,11 +132,11 @@ class Expr:
         return Aggregate("count", self)
 
     def min(self) -> Aggregate:
-        """The smallest value that is not missing."""
+        """The smallest value that is not missing; NaN if there is one, as in numpy."""
         return Aggregate("min", self)
 
     def max(self) -> Aggregate:
-        """The largest value that is not missing."""
+        """The largest value that is not missing; NaN if there is one, as in numpy."""
         return Aggregate("max", self)
 
     def mean(self) -> Aggregate:
@@ -155,7 +156,7 @@ class Aggregate:
     def cast(self, type: str) -> Aggregate:
         """The aggregate in another type, named as in numpy: ``"uint16"``.
 
-        A count keeps its state in this type, so a narrow one saves memory. A count that does not fit is an error.
+        A count keeps its state in this type, so a narrow one saves memory. A result that does not fit is an error.
         """
         return dataclasses.replace(self, type=_value_type(type))
 

@@ -1258,9 +1258,11 @@ name = "nautilus-engine"
 version = "0.2.0"
 dependencies = [
  "arrow",
+ "bytes",
  "libdeflater",
  "nautilus-cog",
  "nautilus-core",
+ "nautilus-expr",
  "nautilus-operators",
  "nautilus-parquet",
  "nautilus-reduce",
@@ -1331,7 +1333,6 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "nautilus-core",
- "proptest",
 ]
 
 [[package]]

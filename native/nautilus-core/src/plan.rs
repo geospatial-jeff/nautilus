@@ -234,13 +234,26 @@ pub enum BinaryOp {
 
 /// A number or a bool written into the plan. JSON has no NaN and no infinity, so these are the texts `"NaN"`,
 /// `"Infinity"` and `"-Infinity"`. A whole number that does not fit into 64 bits with a sign is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Two literals are equal if a plan writes them the same way, so NaN is equal to itself, and 0.0 not to -0.0.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 #[allow(missing_docs)]
 pub enum Literal {
     Bool(bool),
     Int(i64),
     Float(#[serde(with = "float")] f64),
+}
+
+impl PartialEq for Literal {
+    fn eq(&self, other: &Literal) -> bool {
+        match (self, other) {
+            (Literal::Bool(a), Literal::Bool(b)) => a == b,
+            (Literal::Int(a), Literal::Int(b)) => a == b,
+            (Literal::Float(a), Literal::Float(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            _ => false,
+        }
+    }
 }
 
 mod float {

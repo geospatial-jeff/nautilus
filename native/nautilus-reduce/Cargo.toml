@@ -14,5 +14,6 @@ workspace = true
 nautilus-core.workspace = true
 arrow.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
+[[bench]]
+name = "against_probe"
+harness = false

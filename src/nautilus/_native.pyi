@@ -27,13 +27,6 @@ def run(
     threads: int | None,
     memory: int | None,
 ) -> tuple[list[Any], Report]: ...
-def hand_built(
-    job: str,
-    arguments: str,
-    constants: list[pa.Table | Raster],
-    threads: int | None,
-    memory: int | None,
-) -> tuple[list[Any], Report]: ...
 def explain(
     document: str,
     constants: list[pa.Table | Raster],
