@@ -17,7 +17,7 @@ use nautilus_core::plan::Constant;
 use nautilus_core::{Error, ErrorKind, Native, Result};
 use nautilus_engine::{Options, Report};
 use pyo3::buffer::{Element, PyBuffer};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_arrow::PyTable;
@@ -96,16 +96,18 @@ impl Raster {
     }
 }
 
-/// Makes a [`Raster`] from an array of integers with two dimensions.
+/// Makes a [`Raster`] from an array of integers with two dimensions. `src/nautilus/_native.pyi` has the contract.
 #[pyfunction]
-#[pyo3(signature = (array, missing))]
+#[pyo3(signature = (array, *, missing = None))]
 fn raster(array: &Bound<'_, PyAny>, missing: Option<i64>) -> PyResult<Raster> {
     let labels = labels::<i32>(array, missing)
         .or_else(|| labels::<i64>(array, missing))
+        .or_else(|| labels::<i16>(array, missing))
+        .or_else(|| labels::<i8>(array, missing))
         .or_else(|| labels::<u8>(array, missing))
         .or_else(|| labels::<u16>(array, missing))
         .or_else(|| labels::<u32>(array, missing));
-    labels.unwrap_or_else(|| Err(PyValueError::new_err("a raster must be an array of integers")))
+    labels.unwrap_or_else(|| Err(PyTypeError::new_err("raster: expected an array of integers of at most 64 bits")))
 }
 
 /// `None` if the array has another type than `T`.
@@ -115,13 +117,15 @@ fn labels<T: Element + Native + Ord + TryFrom<i64>>(
 ) -> Option<PyResult<Raster>> {
     let buffer = PyBuffer::<T>::get(array).ok()?;
     let (&[rows, columns], Some(cells)) = (buffer.shape(), buffer.as_slice_ptr()) else {
-        return Some(Err(PyValueError::new_err("a raster must have two dimensions and be stored row by row")));
+        return Some(Err(PyValueError::new_err(
+            "raster: the array must have two dimensions and be stored row by row, as numpy.ascontiguousarray makes it",
+        )));
     };
     // SAFETY: the buffer is held and this thread keeps the interpreter lock, so nothing writes to the array.
     let cells = unsafe { cells.as_ref() };
     // A missing label that the type cannot hold is in no cell.
     let labels = Labels::new(cells, [rows, columns], missing.and_then(|label| T::try_from(label).ok()));
-    Some(labels.map(|labels| Raster(Arc::new(labels))).map_err(exception))
+    Some(labels.map(|labels| Raster(Arc::new(labels))).map_err(|e| exception(e.at("raster"))))
 }
 
 fn constant(value: &Bound<'_, PyAny>) -> PyResult<Constant> {
