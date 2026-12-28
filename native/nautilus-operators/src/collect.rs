@@ -26,9 +26,7 @@ impl Sink for Collect {
         Ok(())
     }
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
-        let Some(first) = self.parts.first() else {
-            return Err(Error::unsupported("collecting the result of an input without splits"));
-        };
+        let first = self.parts.first().ok_or_else(|| Error::internal("collect got no part"))?;
         Ok(Some(concat_batches(&first.schema(), &self.parts)?))
     }
 }

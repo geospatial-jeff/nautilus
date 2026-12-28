@@ -15,10 +15,11 @@ mod collect;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
 use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, Place, StateCost};
 use nautilus_core::{
-    Chunk, Column, Decoder, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result, Sink, Source,
-    Split, Stage, State, Strip, To, ValueType, Values, Wanted,
+    Chunk, Column, Decoder, Encoded, Encoder, Error, Operator, Out, Payload, Program, Rank, Reduction, Result, Sink,
+    Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
 };
 
 pub use collect::Collect;
@@ -32,30 +33,26 @@ pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usiz
     let mut costs = vec![];
     for output in outputs {
         let spec = &output.reduction;
-        let mut add = |place: Place, copies: u64, closes: &[Rank]| -> Result<()> {
+        // One copy per instance of the scan, and the merger's.
+        let copies = if matches!(output.held, HeldBy::Scan { .. }) { instances as u64 + 1 } else { 1 };
+        let places: Vec<_> = places(&output.held).collect();
+        let mut opens = vec![vec![NEVER; spec.groups as usize]; places.len()];
+        for (rank, split) in splits.iter().enumerate() {
+            let group = spec.group_of_item[split.item as usize] as usize;
+            let mut open = |place: usize| opens[place][group] = opens[place][group].min(rank as Rank);
+            match output.held {
+                HeldBy::Scan { .. } => open(0),
+                HeldBy::Owners { .. } => split.blocks.iter().for_each(|&block| open(block as usize)),
+            }
+        }
+        for ((place, closes), opens) in places.into_iter().zip(opens) {
             let bytes = nautilus_reduce::state_bytes(spec, place)? * copies;
-            let mut opens = vec![None; closes.len()];
-            for (rank, split) in splits.iter().enumerate() {
-                if matches!(place, Place::Block(block) if !split.blocks.contains(&block)) {
-                    continue;
-                }
-                opens[spec.group_of_item[split.item as usize] as usize].get_or_insert(rank as Rank);
-            }
             for (&closes, opens) in closes.iter().zip(opens) {
-                match opens {
-                    Some(opens) => costs.push(StateCost { opens, closes, bytes }),
-                    None if closes == NEVER => {}
-                    None => return Err(Error::internal("a group closes that no split belongs to")),
-                }
-            }
-            Ok(())
-        };
-        match &output.held {
-            // One copy per instance of the scan, and the merger's.
-            HeldBy::Scan { closes } => add(Place::Whole, instances as u64 + 1, closes)?,
-            HeldBy::Owners { closes } => {
-                for (block, closes) in closes.iter().enumerate() {
-                    add(Place::Block(block as u32), 1, closes)?;
+                match (opens, closes) {
+                    (NEVER, NEVER) => {}
+                    (NEVER, _) => return Err(Error::internal("a group closes that no split belongs to")),
+                    (_, NEVER) => return Err(Error::internal("a group with splits never closes")),
+                    _ => costs.push(StateCost { opens, closes, bytes }),
                 }
             }
         }
@@ -63,13 +60,20 @@ pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usiz
     Ok(costs)
 }
 
+/// Every place where finished groups of an output come together, with the closing ranks there. The instances of the
+/// state stage follow this order.
+fn places(held: &HeldBy) -> impl Iterator<Item = (Place, &Arc<[Rank]>)> {
+    let (whole, blocks) = match held {
+        HeldBy::Scan { closes } => (Some((Place::Whole, closes)), &[][..]),
+        HeldBy::Owners { closes } => (None, &closes[..]),
+    };
+    whole.into_iter().chain((0..).map(Place::Block).zip(blocks))
+}
+
 /// The ranks at which a group of any output closes.
 pub fn closing_ranks(outputs: &[PhysicalOutput]) -> BTreeSet<Rank> {
-    let all = outputs.iter().flat_map(|output| match &output.held {
-        HeldBy::Scan { closes } => std::slice::from_ref(closes),
-        HeldBy::Owners { closes } => &closes[..],
-    });
-    all.flat_map(|closes| closes.iter().copied()).filter(|rank| *rank != NEVER).collect()
+    let all = outputs.iter().flat_map(|output| places(&output.held));
+    all.flat_map(|(_, closes)| closes.iter().copied()).filter(|rank| *rank != NEVER).collect()
 }
 
 /// Builds all instances. The sinks must be open. `splits` is the number of splits, which is the last mark.
@@ -93,17 +97,8 @@ pub fn stages(
     let mut first = vec![];
     for (number, output) in outputs.iter().enumerate() {
         first.push(keepers.len());
-        let mut add = |place, closes: &Arc<[Rank]>| -> Result<()> {
+        for (place, closes) in places(&output.held) {
             keepers.push(Box::new(Keeper { output: number, shares: Shares::new(output, place, closes)? }));
-            Ok(())
-        };
-        match &output.held {
-            HeldBy::Scan { closes } => add(Place::Whole, closes)?,
-            HeldBy::Owners { closes } => {
-                for (block, closes) in closes.iter().enumerate() {
-                    add(Place::Block(block as u32), closes)?;
-                }
-            }
         }
     }
     let scan = |_| -> Result<Box<dyn Operator>> {
@@ -125,7 +120,11 @@ pub fn stages(
     let encoders = stage("encode", false, (0..instances).map(encode).collect::<Result<_>>()?);
     let end = splits as Rank;
     let sinks = outputs.into_iter().enumerate();
-    let sinks = sinks.map(|(output, planned)| Box::new(Write { output, sink: planned.sink, end }) as _).collect();
+    let sinks = sinks.map(|(output, planned)| {
+        let no_rows = planned.reduction.table_schema().map(RecordBatch::new_empty);
+        Box::new(Write { output, sink: planned.sink, no_rows, end }) as _
+    });
+    let sinks = sinks.collect();
     Ok(vec![scans, stage("state", true, keepers), encoders, stage("sink", true, sinks)])
 }
 
@@ -212,45 +211,63 @@ impl Operator for Scan {
     }
 }
 
-/// Strips put together to one chunk.
+/// Strips put together to one chunk. The filter and the mask of every column stay apart, because only the reduction
+/// knows which cells its aggregates count.
 #[derive(Default)]
 struct Pixels {
-    selected: Option<Vec<u8>>,
-    columns: Vec<(Values<'static>, Option<Vec<u8>>)>,
+    selected: Flags,
+    columns: Vec<(Values<'static>, Flags)>,
+}
+
+/// One byte per cell, not stored before the first strip that has any: until then all are 1.
+#[derive(Default)]
+struct Flags(Option<Vec<u8>>);
+
+impl Flags {
+    /// Appends the flags of a strip, which begins at cell `from` of `cells`.
+    fn add(&mut self, more: Option<&[u8]>, from: usize, cells: usize, strip: usize) {
+        match (&mut self.0, more) {
+            (None, None) => {}
+            (Some(flags), None) => flags.resize(from + strip, 1),
+            (flags, Some(more)) => {
+                let flags = flags.get_or_insert_with(|| {
+                    let mut flags = Vec::with_capacity(cells);
+                    flags.resize(from, 1);
+                    flags
+                });
+                flags.extend_from_slice(more);
+            }
+        }
+    }
 }
 
 impl Pixels {
     fn add(&mut self, strip: &Strip<'_>) {
         let cells = strip.chunk.shape.cells();
         if self.columns.is_empty() {
-            let empty = |column: &Column<'_>| (Values::with_capacity(column.values.value_type(), cells), None);
+            let empty = |c: &Column<'_>| (Values::with_capacity(c.values.value_type(), cells), Flags::default());
             self.columns = strip.columns.iter().map(empty).collect();
         }
-        let room = || Vec::with_capacity(cells);
-        if let Some(selected) = strip.selected {
-            self.selected.get_or_insert_with(room).extend_from_slice(selected);
-        }
+        let (from, len) = (strip.cells.start, strip.cells.len());
+        self.selected.add(strip.selected, from, cells, len);
         for ((values, valid), column) in self.columns.iter_mut().zip(strip.columns) {
             values.extend(&column.values);
-            if let Some(more) = &column.valid {
-                valid.get_or_insert_with(room).extend_from_slice(more);
-            }
+            valid.add(column.valid.as_deref(), from, cells, len);
         }
     }
 
     fn take(&mut self, of: &Chunk<'_>) -> Chunk<'static> {
         let Pixels { selected, columns } = std::mem::take(self);
-        let whole = |(values, valid): (_, Option<Vec<u8>>)| {
-            let dense = Column::dense(values, of.shape.len());
-            // A program gives a column a mask in all strips of a chunk or in none.
-            Column { valid: valid.map(Into::into), ..dense }
+        let whole = |(values, valid): (_, Flags)| Column {
+            valid: valid.0.map(Into::into),
+            ..Column::dense(values, of.shape.len())
         };
         Chunk {
             item: of.item,
             block: of.block,
             offset: of.offset,
             shape: of.shape,
-            selected: selected.map(Into::into),
+            selected: selected.0.map(Into::into),
             columns: columns.into_iter().map(whole).collect(),
         }
     }
@@ -305,19 +322,26 @@ impl Operator for Encode {
 struct Write {
     output: usize,
     sink: Box<dyn Sink>,
+    /// For a table until its first part arrives. It carries the columns of a result without rows to the sink.
+    no_rows: Option<RecordBatch>,
     end: Rank,
 }
 
 impl Operator for Write {
     fn on_data(&mut self, _: usize, payload: Payload, _: &dyn Out) -> Result<()> {
         let Payload::Encoded(part) = payload else { return Err(unexpected("sink")) };
+        self.no_rows = None;
         self.sink.add(part)
     }
 
     fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
-        if mark == self.end
-            && let Some(table) = self.sink.commit()?
-        {
+        if mark < self.end {
+            return Ok(());
+        }
+        if let Some(no_rows) = self.no_rows.take() {
+            self.sink.add(Encoded::Table(no_rows))?;
+        }
+        if let Some(table) = self.sink.commit()? {
             out.publish(self.output, table);
         }
         Ok(())

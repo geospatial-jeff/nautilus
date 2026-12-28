@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
+use arrow::datatypes::{Field, Schema, SchemaRef};
 
 use crate::plan::Expr;
 use crate::{BlockId, Error, Native, Rank, Result, Sink, Source, Split, ValueType, Wanted};
@@ -100,6 +101,32 @@ pub struct ReductionSpec {
     pub aggregates: Vec<Aggregate>,
     /// The blocks of the source, with which a strip finds its place in the window.
     pub grid: Arc<crate::BlockGrid>,
+}
+
+impl ReductionSpec {
+    /// The columns of [`ResultData::Table`](crate::ResultData::Table): the keys of the group, the keys that vary within
+    /// a split, the aggregates. `None` if the result is one value per cell,
+    /// [`ResultData::Block`](crate::ResultData::Block), which is when a key is a [`KeyLayout::Cell`].
+    pub fn table_schema(&self) -> Option<SchemaRef> {
+        let mut fields = vec![];
+        for (name, values) in &self.group_keys {
+            fields.push(Field::new(name, values.data_type().clone(), true));
+        }
+        for (name, key) in &self.keys {
+            let data_type = match key {
+                KeyLayout::Cell { .. } => return None,
+                KeyLayout::Axis { values, .. } => values.data_type().clone(),
+                KeyLayout::Raster(labels) => labels.values.data_type().clone(),
+                KeyLayout::Range { value_type, .. } => value_type.arrow(),
+            };
+            fields.push(Field::new(name, data_type, false));
+        }
+        for aggregate in &self.aggregates {
+            // Only a count has a value for a group whose values are all missing.
+            fields.push(Field::new(&aggregate.name, aggregate.result.arrow(), aggregate.function != Function::Count));
+        }
+        Some(Arc::new(Schema::new(fields)))
+    }
 }
 
 /// How a key that varies within a split becomes an index into the state. A place that has no group carries
@@ -232,14 +259,6 @@ pub enum Function {
     Max,
     /// A float64 sum divided by the count.
     Mean,
-}
-
-/// The number of blocks that [`HeldBy::Owners`] has, and with it the number of owners of an output.
-pub fn owners(held: &HeldBy) -> usize {
-    match held {
-        HeldBy::Scan { .. } => 1,
-        HeldBy::Owners { closes } => closes.len(),
-    }
 }
 
 /// The place of a reduction, which decides the size of its state.

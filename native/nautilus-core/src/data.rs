@@ -168,9 +168,10 @@ impl Chunk<'_> {
             (start..start + row).step_by(STRIP_CELLS).map(move |at| at..(at + STRIP_CELLS).min(start + row))
         })
     }
-    /// Bytes per cell of a chunk with these columns and a filter.
-    pub fn bytes_per_cell(columns: &[ValueType], filtered: bool) -> u64 {
-        columns.iter().map(|c| c.size() as u64).sum::<u64>() + filtered as u64
+    /// The most bytes per cell of a chunk that the scan sends on: for each column its type and whether its cells can be
+    /// missing, which takes a mask; and whether there is a filter.
+    pub fn bytes_per_cell(columns: &[(ValueType, bool)], filtered: bool) -> u64 {
+        columns.iter().map(|(of, missing)| of.size() as u64 + *missing as u64).sum::<u64>() + filtered as u64
     }
 }
 

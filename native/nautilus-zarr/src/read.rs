@@ -69,6 +69,7 @@ impl Group {
             varies: Varies::Cells(all.clone()),
             values: None,
             range: None,
+            missing: false,
         };
         let mut columns: Vec<_> = opened.iter().map(cells).collect();
         columns.extend(coordinates(fetch, path, &info)?);
@@ -112,6 +113,7 @@ fn coordinates(fetch: &dyn Fetch, path: &str, info: &ArrayInfo) -> Result<Vec<Sc
             varies: Varies::Axis(dimension),
             values: Some(values.to_arrow(None)),
             range: None,
+            missing: false,
         });
     }
     Ok(columns)
