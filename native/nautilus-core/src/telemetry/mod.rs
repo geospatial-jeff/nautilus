@@ -17,7 +17,7 @@
 //! - **Reading stops nobody.** A reader loads the numbers while they are written. Each is right by itself, but two of
 //!   one snapshot can be a frame apart. When the run is over its threads have ended, and all numbers belong together.
 //! - **What is not switched on costs nothing.** At [`Tier::Off`] there is no recorder: every place that would write
-//!   to one finds `None`, and neither counts nor looks at a clock. An event above the tier is not put together.
+//!   to one finds `None`, and then looks at no clock and at no mask. An event above the tier is not put together.
 //! - **An instrument is a field, not a name.** Writing to it looks nothing up, and a name that nobody declared cannot
 //!   be written. The names exist only in the functions that read.
 //!
