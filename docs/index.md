@@ -8,7 +8,7 @@ hide:
 
 # Nautilus
 
-<p class="hero-tagline">A decentralized, entirely-streaming parallel compute framework — write a dataflow once, run it unchanged in one process or across a cluster.</p>
+<p class="hero-tagline">Computes over large arrays and tables on all cores of one machine, inside a memory limit that you set — describe the computation in Python, and a compiled engine runs it.</p>
 
 [Get started](getting-started.md){ .md-button .md-button--primary }
 [Design](design.md){ .md-button }
@@ -18,11 +18,13 @@ hide:
 <div class="hero-code" markdown>
 
 ```python
-from nautilus import source
+import nautilus as nt
+from nautilus import col
 
-# same graph; workers=4 is the only change:
-source(lines).tokenize("line", "word").count_by("word").run()
-source(lines).tokenize("line", "word").count_by("word").run(workers=4)
+stations = nt.read_parquet("readings.parquet").group_by("station")
+# same computation; threads=4 is the only change:
+stations.agg(mean=col("temperature").mean()).collect()
+stations.agg(mean=col("temperature").mean()).collect(threads=4)
 ```
 
 </div>
@@ -31,19 +33,19 @@ source(lines).tokenize("line", "word").count_by("word").run(workers=4)
 
 <div class="grid cards" markdown>
 
--   :material-vector-triangle:{ .lg .middle } __Decentralized__
+-   :material-vector-triangle:{ .lg .middle } __All cores__
 
     ---
 
-    Operators run as actors and route data to each other locally — no central scheduler between them.
+    Any free thread runs whichever stage has work — no Python code runs between the start and the result.
 
     [:octicons-arrow-right-24: Concepts](design.md)
 
--   :material-transit-connection-variant:{ .lg .middle } __Entirely streaming__
+-   :material-transit-connection-variant:{ .lg .middle } __Inside a memory limit__
 
     ---
 
-    The same pipeline runs over a fixed dataset or a live stream, with bounded channels carrying backpressure end to end.
+    Files are read in pieces that flow through the stages, and the reader waits when the limit is reached.
 
     [:octicons-arrow-right-24: Getting started](getting-started.md)
 
@@ -51,7 +53,7 @@ source(lines).tokenize("line", "word").count_by("word").run(workers=4)
 
     ---
 
-    Records move as columnar `RecordBatch`es — by reference in-process, serialized once across processes.
+    Tables enter and leave as Arrow — `collect` returns a `pyarrow.Table`. Arrays are read from Zarr and Cloud-Optimized GeoTIFFs and written as Zarr.
 
     [:octicons-arrow-right-24: Glossary](glossary.md)
 
@@ -59,7 +61,7 @@ source(lines).tokenize("line", "word").count_by("word").run(workers=4)
 
     ---
 
-    Every run records rows, timings, and queue depths per operator — read them to see where time goes.
+    Every run records the time of each stage, the bytes read, and the peak memory — read them to see where time goes.
 
     [:octicons-arrow-right-24: Telemetry](telemetry-reference.md)
 

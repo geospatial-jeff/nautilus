@@ -5,7 +5,7 @@ The Python blocks of a page run from top to bottom as one program, in a folder t
 
 - a comment ``# [{...}, ...]`` in the lines below a statement: the rows of its value, in any order;
 - a ``text`` block that directly follows a Python block: what the Python block printed. With
-  ``<!-- the numbers differ from run to run -->`` between the two, every number stands for any number.
+  ``<!-- the numbers differ from run to run -->`` between the two, every number stands for any number, however wide.
 
 A block that includes a file of ``examples/`` is left out here, because that file has a test of its own.
 """
@@ -34,7 +34,8 @@ BLOCK = re.compile(
     r"^(?P<indent> *)```(?P<language>\w+)[^\n]*\n(?P<body>.*?)^(?P=indent)```", re.M | re.S
 )
 INCLUDE = re.compile(r'^ *--8<-- "(?P<path>[^":]+)', re.M)
-NUMBER = re.compile(r"\d+(\.\d+)?(e-?\d+)?")
+# With the spaces before it, because a column of numbers is padded to one width.
+NUMBER = re.compile(r" *\d+(\.\d+)?(e-?\d+)?")
 ANY_NUMBER = "<!-- the numbers differ from run to run -->"
 
 

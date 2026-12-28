@@ -5,6 +5,10 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://geospatial-jeff.github.io/nautilus/"><strong>Documentation</strong></a>
+</p>
+
 nautilus computes over large arrays and tables on all cores of one machine, inside a memory limit that you set. You
 describe the computation in Python. A compiled engine plans it, reads and computes on threads that share memory, and
 returns when the result is complete. No Python code runs in between.
@@ -48,20 +52,23 @@ A prototype, being built. **This is all that a computation can consist of today:
 | Read | `read_cog`, `read_zarr` (format 3), `read_parquet` |
 | Per cell | `filter` and `select` with `+ - * /`, comparisons, `& \| ~`, `is_in`, `cast` |
 | Per group | `group_by(...).agg(...)` with `sum`, `count`, `min`, `max`, `mean` |
-| Key | a column of the scenes, a dimension, a raster of labels, or an integer column of a narrow range |
-| Result | `write_zarr`, `write_parquet`, `collect` |
+| Key | a column of the scenes, a dimension, a raster of labels, or one integer column whose values span at most 4,194,304 |
+| Result | `write_zarr`, `write_parquet` or `collect`, each only after `group_by(...).agg(...)` |
 
-There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error that names the verb at
-fault before any data is read, and `nt.explain(outputs)` shows what the engine would do with one that can.
+There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error before any data is
+read, and `nt.explain(outputs)` shows what the engine would do with one that can. The
+[DSL reference](docs/dsl-reference.md) has every verb and its rules.
 
 On an Apple M2 Pro the three jobs are faster than the short programs a user could write instead, such as DuckDB or a
 numpy loop. [`benchmarks/targets/`](benchmarks/targets/README.md) has the jobs and the programs, and
 [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) the figures and what is built next. [`DESIGN.md`](DESIGN.md) says
-why the engine is built the way it is. The earlier engine, written in Python, is on the branch `main`.
+why the engine is built the way it is. The earlier engine, written in Python, is on the branch `main`, and the published
+documentation describes that one until this branch is merged.
 
 ## Build and test
 
-You need Rust 1.101 or later, [uv](https://docs.astral.sh/uv/), and macOS or Linux.
+You need Rust 1.101 or later, [uv](https://docs.astral.sh/uv/), and macOS or Linux. So far the engine has only been
+run on macOS.
 
 ```sh
 uv venv --python '>=3.14' && uv sync                # Python and the tools, in .venv
@@ -75,3 +82,9 @@ cargo test --manifest-path native/Cargo.toml        # tests of the engine
 Build again after every change in `native/`, and after `uv sync`, which removes the engine from the environment. Changes
 in `src/nautilus/` need no build. CI also runs the formatters, clippy and mypy, as
 [`ci.yml`](.github/workflows/ci.yml) lists them.
+
+To read the documentation of this branch, serve it at <http://127.0.0.1:8000/nautilus/>:
+
+```sh
+uv run --group docs mkdocs serve
+```

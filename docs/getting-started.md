@@ -4,96 +4,121 @@ From install to a running pipeline.
 
 ## Install
 
+In a checkout of the repository, with Rust 1.101 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux:
+
 ```bash
-pip install "nautilus @ git+https://github.com/geospatial-jeff/nautilus"
+uv venv --python '>=3.14' && uv sync
+export PYO3_PYTHON=$PWD/.venv/bin/python; unset CONDA_PREFIX
+uv run maturin develop --release
 ```
 
-## Count some words
+This compiles the engine and installs it in `.venv`; `uv run python` starts a Python that has it.
 
-Read a table, split each line into words, tally them:
+## Average some temperatures
+
+Write a small table to a file, read it, average the temperatures of each station:
 
 ```python
+import nautilus as nt
 import pyarrow as pa
-from nautilus import source
+import pyarrow.parquet as pq
+from nautilus import col
 
-lines = pa.record_batch({"line": ["the cat sat", "the dog ran the cat"]})
+readings = {"station": [1, 1, 2, 3, 1, 2], "temperature": [12.0, 15.0, 21.0, 9.5, 18.0, 23.0]}
+pq.write_table(pa.table(readings), "readings.parquet")
 
+temperature = col("temperature")
 result = (
-    source(lines)              # (1)!
-    .tokenize("line", "word")  # (2)!
-    .count_by("word")          # (3)!
-    .collect()                 # (4)!
+    nt.read_parquet("readings.parquet")                    # (1)!
+    .group_by("station")                                   # (2)!
+    .agg(mean=temperature.mean(), n=temperature.count())   # (3)!
+    .collect()                                             # (4)!
 )
-for row in result:
+for row in result.to_pylist():
     print(row)
 ```
 
-1.  Start a stream from an Arrow batch.
-2.  Split `line` into words — one row in, many out.
-3.  Group by `word` and count.
-4.  Run it. Nothing executes until a terminal like `.collect()`.
+1.  Start a dataset from a Parquet file. The engine reads files, not tables in memory.
+2.  Group by `station`. A key column of a table holds integers; text has to be numbered first.
+3.  One column per aggregate — many rows in, one out per station.
+4.  Run it. Nothing executes until a terminal like `.collect()`, which returns a `pyarrow.Table`.
 
 ```text
-{'word': 'the', 'count': 3}
-{'word': 'cat', 'count': 2}
-{'word': 'sat', 'count': 1}
-{'word': 'dog', 'count': 1}
-{'word': 'ran', 'count': 1}
+{'station': 1, 'mean': 15.0, 'n': 3}
+{'station': 2, 'mean': 22.0, 'n': 2}
+{'station': 3, 'mean': 9.5, 'n': 1}
 ```
 
 Three things worth noticing:
 
-- **It streams.** The data flows through in Arrow *batches* — columnar chunks of rows — never gathered
-  into one table in the middle. Memory stays bounded no matter how large the input is.
-- **It's lazy.** `source(...).tokenize(...).count_by(...)` only describes the pipeline. Nothing runs until
-  a terminal — `.collect()` here, or `.run()` — asks for a result.
-- **Keys converge.** `count_by` shuffles rows by key, so every `"cat"` meets on one instance to be
-  counted. You get the same answer whether it runs in one process or across many.
+- **It streams.** The data flows through in columnar chunks of rows, never gathered into one table in the
+  middle. Memory depends on the groups, not on the size of the input, and has a limit: `memory="2GB"`, or
+  half of the machine's memory if you set none. A pipeline that cannot stay inside it is refused at the start.
+- **It's lazy.** `read_parquet(...).group_by(...).agg(...)` only describes the pipeline. Nothing runs until
+  a terminal — `.collect()` here, or `nt.run([...])` — asks for a result.
+- **Keys converge.** Each thread adds up the rows it reads, and the partial sums are merged by key, so every
+  row of station 1 ends up in one group. You get the same answer on one thread or many; only the last digits
+  of a sum of floats can differ, because the order of adding does.
 
 ## Scale out
 
-The same pipeline runs across worker processes by passing `workers` — the graph is unchanged:
+The same pipeline runs on more or fewer threads by passing `threads` — the rest is unchanged:
 
-=== "One process"
-
-    ```python
-    source(lines).tokenize("line", "word").count_by("word").run()
-    ```
-
-=== "Four workers"
+=== "One thread"
 
     ```python
-    source(lines).tokenize("line", "word").count_by("word").run(workers=4)
+    stations = nt.read_parquet("readings.parquet").group_by("station")
+    stations.agg(mean=col("temperature").mean()).collect(threads=1)
     ```
 
-`run(workers=4)` spawns the workers and shuffles across a socket; each operator runs at four instances,
-and your result is identical. In a script, wrap the call in `if __name__ == "__main__":` — the workers
-are spawned as fresh processes.
+=== "Four threads"
+
+    ```python
+    stations = nt.read_parquet("readings.parquet").group_by("station")
+    stations.agg(mean=col("temperature").mean()).collect(threads=4)
+    ```
+
+Without `threads` there is one per core. All threads belong to one process and share its memory, so a script
+needs no `if __name__ == "__main__":`. The native engine does not run across several processes or machines;
+[Deployment](deployment.md) says more.
 
 ## See what it did
 
-Every run records telemetry. From the CLI, `--show markdown` prints a summary of where the time went:
+Every run records telemetry. `nt.run` returns it as a dict, and a few lines print where the time went:
 
-```bash
-nautilus run wordcount --show markdown
+```python
+stations = nt.read_parquet("readings.parquet").group_by("station")
+means = stations.agg(mean=col("temperature").mean())
+report = nt.run([means.write_parquet("means.parquet")])
+
+wall, waited = report["seconds"] * 1e6, report["waited_for_memory_seconds"] * 1e6
+print(f"summary   splits={report['splits']}   wall {wall:.0f}us   waited for memory {waited:.0f}us")
+print(" stage   instances  calls  busy_us")
+for name, stage in report["stages"].items():
+    busy = stage["busy_seconds"] * 1e6
+    print(f" {name:7} {stage['instances']:9} {stage['calls']:6} {busy:8.0f}")
 ```
+
+<!-- the numbers differ from run to run -->
 
 ```text
-summary   rows_in=26 rows_out=26 errors=0   wall 5721us
-operators — by self-time
- operator  class            rows_out  busy_us  send_wait_us
- op1       KeyedCount              8      377             3
- op0       Tokenize               14      125             1
- source    InMemorySource          4        6             7
+summary   splits=1   wall 767us   waited for memory 0us
+ stage   instances  calls  busy_us
+ scan           12     13       37
+ state           1      2       18
+ encode         12     13       19
+ sink            1      2      310
 ```
 
-The `KeyedCount` did most of the work, `Tokenize` turned 4 rows into 14, and nothing spent time blocked
-waiting to send. Reading telemetry like this is how you tune a pipeline; the
-[telemetry reference](telemetry-reference.md) lists every metric.
+The `sink` did most of the work: creating a file takes longer than averaging six rows. With a million rows it
+is the `scan`, which decodes the input and adds it up. The file was read as one piece, a *split*, and the reader
+never waited for memory. Reading telemetry like this is how you tune a pipeline; the
+[telemetry reference](telemetry-reference.md) lists every metric. An output never replaces a file, so delete
+`means.parquet` before you run this again.
 
 ## Next
 
-- [Examples](examples.md) — joins, aggregations, reshaping, async, distributed.
+- [Examples](examples.md) — aggregations, reshaping, joining results, threads.
 - [Concepts](design.md) — design.
-- [DSL reference](dsl-reference.md) — every combinator.
+- [DSL reference](dsl-reference.md) — every verb.
 - [Performance](performance.md) — benchmark numbers and how to run them.
