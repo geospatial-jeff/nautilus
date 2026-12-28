@@ -146,6 +146,6 @@ def test_explain_names_columns_and_keys(rows: tuple[str, pa.Table], tmp_path: pa
     source, _ = rows
     text = nt.explain([totals(source).write_parquet(tmp_path / "out.parquet")], threads=2)
     assert all(
-        name in text for name in ("key, value", "sum of value", "from -5 to 299", "out.parquet")
+        name in text for name in ("value, key", "sum of value", "from -5 to 299", "out.parquet")
     )
     assert not (tmp_path / "out.parquet").exists()
