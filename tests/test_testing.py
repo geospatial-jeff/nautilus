@@ -70,9 +70,7 @@ def test_arrays_must_fit_together(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.parametrize("kind", ["uint8", "uint16"])
 @pytest.mark.parametrize("shape", [(16, 16), (5, 7), (40, 33)])
-def test_an_image_has_its_pixels(
-    tmp_path: pathlib.Path, kind: str, shape: tuple[int, int]
-) -> None:
+def test_an_image_has_its_pixels(tmp_path: pathlib.Path, kind: str, shape: tuple[int, int]) -> None:
     pixels = np.random.default_rng(1).integers(0, 200, shape).astype(kind)
     write_tiff(tmp_path / "a.tif", pixels, nodata=7)
     with rasterio.open(tmp_path / "a.tif") as image:

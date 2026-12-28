@@ -193,6 +193,8 @@ def _floating(column: pa.ChunkedArray) -> tuple[pa.Array, pa.Array]:
 def _present_and_value(column: pa.ChunkedArray) -> list[pa.Array]:
     """Whether each cell is there, and its value in the widest type of its kind, with 0 or no text for a null."""
     t = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+    wide: pa.DataType
+    nothing: int | bytes | str
     if pa.types.is_boolean(t) or pa.types.is_unsigned_integer(t):
         wide, nothing = pa.uint64(), 0
     elif pa.types.is_integer(t):
@@ -216,7 +218,9 @@ def _update(digest: hashlib._Hash, array: pa.Array) -> None:
         _update(digest, lengths)
         # The bytes of all values stand one after the other; without the lengths, "a" "b" would be "ab" "".
         _, offsets, data = array.buffers()
-        first = int.from_bytes(offsets[array.offset * 8 : array.offset * 8 + 8].to_pybytes(), "little")
+        first = int.from_bytes(
+            offsets[array.offset * 8 : array.offset * 8 + 8].to_pybytes(), "little"
+        )
         if data is not None:
             digest.update(data.slice(first, pc.sum(lengths).as_py()))
         return

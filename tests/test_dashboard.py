@@ -63,9 +63,7 @@ def test_dashboard_html_makes_the_end_obvious() -> None:
     assert "statusbar.stale" in html
 
 
-@pytest.mark.parametrize(
-    ("saved", "status"), [({}, "completed"), ({"status": "failed"}, "failed")]
-)
+@pytest.mark.parametrize(("saved", "status"), [({}, "completed"), ({"status": "failed"}, "failed")])
 def test_static_report_viewer_serves_saved_report(saved: dict[str, Any], status: str) -> None:
     async def view() -> tuple[bytes, bytes]:
         ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
@@ -102,8 +100,6 @@ def test_a_host_without_a_browser_is_no_error(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_importing_nautilus_does_not_import_the_server() -> None:
-    code = (
-        "import sys, nautilus; print({'nautilus.telemetry.live', 'nautilus.security'} & set(sys.modules))"
-    )
+    code = "import sys, nautilus; print({'nautilus.telemetry.live', 'nautilus.security'} & set(sys.modules))"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "set()"

@@ -126,7 +126,12 @@ def test_a_shared_short_verb_has_what_all_outputs_use() -> None:
     tagged = images(8).with_column("f", nt.raster(np.zeros((8, 8), np.uint8)))
     outputs = [tagged.group_by(k).agg(n=nt.count()).write_parquet(k) for k in ("f", "month")]
     built = nt.plan(outputs)["nodes"]
-    assert [verb for node in built for verb in node] == ["read_cog", "select", "group_by", "group_by"]
+    assert [verb for node in built for verb in node] == [
+        "read_cog",
+        "select",
+        "group_by",
+        "group_by",
+    ]
     assert built[1]["select"] == {
         "input": 0,
         "columns": [{"name": "month", "value": {"column": "month"}}],

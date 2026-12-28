@@ -66,7 +66,8 @@ def sentinel2_ndvi() -> Dataset:
 
 def bench_keyed() -> Dataset:
     """Benchmark: a large keyed count over one Parquet column.
-    Each thread keeps a small table of counts, so the time goes into reading. Scale via NAUTILUS_BENCH_* (default 10M rows, 1000 keys)."""
+    Each thread keeps a small table of counts, so the time goes into reading. Scale via NAUTILUS_BENCH_* (default 10M rows, 1000 keys).
+    """
     p = bench_params()
     path = keyed_rows(
         rows=p["rows"], batch_rows=p["batch_rows"], key_cardinality=p["key_cardinality"]
@@ -112,8 +113,10 @@ def bench_geo_climatology() -> Dataset:
     One integer key ``gid`` stands for the three. The hardest aggregation here: the state of the
     groups is as large as what is read. Scale via NAUTILUS_GEO_* (``NAUTILUS_GEO_DAYS`` sets the group size);
     a grid can have at most 174,762 cells, because a key spans at most 4,194,304 values."""
-    return nt.read_parquet(grid_parquet(**geo_bench_params())).group_by("gid").agg(
-        mean_k=col("value").mean()
+    return (
+        nt.read_parquet(grid_parquet(**geo_bench_params()))
+        .group_by("gid")
+        .agg(mean_k=col("value").mean())
     )
 
 

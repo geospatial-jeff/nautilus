@@ -226,9 +226,7 @@ def scaled_env(rows: int, batch: int, keys: int) -> Iterator[None]:
                 os.environ[k] = v
 
 
-def run_once(
-    loaded: Pipeline, *, threads: int | None, memory: int | None, tier: Tier
-) -> RunResult:
+def run_once(loaded: Pipeline, *, threads: int | None, memory: int | None, tier: Tier) -> RunResult:
     """Run an already-loaded pipeline. The CLI's ``run`` and this bench harness share it, so the two cannot
     drift."""
     config = TelemetryConfig(tier=tier)
@@ -242,7 +240,8 @@ def _trial(
 ) -> tuple[RunReport, tuple[ValueDigest, ...]]:
     """Run once and digest what came out.
 
-    A run refuses to replace a file, so outputs go to a temporary folder in place of their own paths."""
+    A run refuses to replace a file, so outputs go to a temporary folder in place of their own paths.
+    """
     if isinstance(loaded, Dataset):
         result = run_once(loaded, threads=threads, memory=memory, tier=tier)
         return result.telemetry, (value_digest(result),)

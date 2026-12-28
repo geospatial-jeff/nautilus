@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 #: The kinds of the types that the engine reads, by their letters in the buffer protocol. The size gives the rest.
-_KINDS = dict.fromkeys("bhilq", "int") | dict.fromkeys("BHILQ", "uint") | dict.fromkeys("fd", "float")
+_KINDS = (
+    dict.fromkeys("bhilq", "int") | dict.fromkeys("BHILQ", "uint") | dict.fromkeys("fd", "float")
+)
 
 
 def buffer_of(array: Any) -> tuple[bytes, tuple[int, ...], str]:
@@ -26,7 +28,7 @@ def buffer_of(array: Any) -> tuple[bytes, tuple[int, ...], str]:
     letter = view.format.removeprefix("@").removeprefix("=").removeprefix("<")
     if letter not in _KINDS:
         raise TypeError(f"expected an array of integers or floats, not of the format {view.format}")
-    return view.tobytes(), view.shape, f"{_KINDS[letter]}{8 * view.itemsize}"
+    return view.tobytes(), tuple(view.shape or ()), f"{_KINDS[letter]}{8 * view.itemsize}"
 
 
 def write_zarr_group(folder: Path) -> None:
@@ -157,7 +159,9 @@ def _part(
     each = size * math.prod(shape[run + 1 :])
     out = bytearray(size * math.prod(part))
     for outer in itertools.product(*(range(n) for n in there[:run])):
-        begin = each * _place([a + b for a, b in zip(first, outer, strict=False)] + [first[run]], shape)
+        begin = each * _place(
+            [a + b for a, b in zip(first, outer, strict=False)] + [first[run]], shape
+        )
         to = each * _place([*outer, 0], part)
         length = each * there[run]
         out[to : to + length] = cells[begin : begin + length]
@@ -178,7 +182,7 @@ def _in_json(number: float) -> float | str:
 
 def sizes_of(arrays: Mapping[str, Any]) -> tuple[int, ...]:
     """The shape that all of these arrays have."""
-    shapes = {name: tuple(memoryview(array).shape) for name, array in arrays.items()}
+    shapes = {name: tuple(memoryview(array).shape or ()) for name, array in arrays.items()}
     if len(set(shapes.values())) != 1:
         raise ValueError(f"expected arrays of one shape, not {shapes}")
     return next(iter(shapes.values()))

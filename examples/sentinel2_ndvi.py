@@ -53,7 +53,8 @@ def sentinel2_ndvi(
     window: nt.Window = WHOLE_TILE,
 ) -> nt.Dataset:
     """The mean NDVI and the number of valid pixels of each scene. A scene without a valid pixel in ``window`` has no
-    row. The assets are looked up here, and the images are read when the result is collected or written."""
+    row. The assets are looked up here, and the images are read when the result is collected or written.
+    """
     resolve = resolver or resolve_sentinel2_assets
     hrefs = [resolve(item_id) for item_id in item_ids]
     scenes = pa.table(
