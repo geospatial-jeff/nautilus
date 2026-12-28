@@ -390,6 +390,7 @@ mod tests {
             group_of_item: vec![0, 1, 0].into(),
             group_keys: vec![("month".into(), Arc::new(StringArray::from(vec!["May", "June"])))],
             groups: 2,
+            columns: vec![ValueType::Float32],
             keys,
             aggregates,
             grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),

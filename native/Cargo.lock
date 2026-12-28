@@ -1277,6 +1277,7 @@ version = "0.2.0"
 dependencies = [
  "nautilus-core",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -1284,9 +1285,17 @@ name = "nautilus-operators"
 version = "0.2.0"
 dependencies = [
  "arrow",
+ "bytes",
+ "libc",
  "nautilus-core",
+ "nautilus-engine",
  "nautilus-expr",
  "nautilus-reduce",
+ "nautilus-runtime",
+ "nautilus-store",
+ "proptest",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

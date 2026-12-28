@@ -94,6 +94,7 @@ impl Files {
             varies: Varies::Cells(vec![0]),
             values: None,
             range: field.data_type().is_integer().then(|| range(&row_groups, leaf)).flatten(),
+            missing: false,
         };
         let columns: Vec<_> = arrow_schema.fields().iter().enumerate().map(column).collect();
         let schema = DatasetSchema { dimensions: vec!["row".into()], items: items.len(), columns };
