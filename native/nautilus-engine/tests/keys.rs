@@ -171,7 +171,7 @@ fn the_sum_over_time_is_an_array_although_the_dimensions_have_coordinates() {
 
 fn floats(path: &Path, cells: u64) -> Vec<f64> {
     let bytes = zstd::bulk::decompress(&fs::read(path).unwrap(), 8 * cells as usize).unwrap();
-    bytes.chunks_exact(8).map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap())).collect()
+    bytes.as_chunks().0.iter().map(|bytes| f64::from_le_bytes(*bytes)).collect()
 }
 
 /// What the choice of a layout depends on: along what the key varies, and which values it has.
