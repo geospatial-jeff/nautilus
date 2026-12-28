@@ -54,10 +54,12 @@ pub fn plan(plan: &Plan, _constants: &[Constant], fetch: &dyn Fetch, instances: 
     let splits: Vec<_> = splits.collect();
     let of_item: Arc<[u32]> = vec![0; source.schema().items].into();
     let held = HeldBy::Scan { closes: order::closes(&splits, &of_item, 1) };
+    let value_type = |name: &String| ValueType::from_arrow(&source.schema().column(name)?.data_type);
     let reduction = ReductionSpec {
         group_of_item: of_item,
         group_keys: vec![],
         groups: 1,
+        columns: wanted.columns.iter().filter_map(value_type).collect(),
         keys,
         aggregates,
         grid: Arc::new(source.grid().clone()),
