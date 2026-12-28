@@ -6,7 +6,7 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use bytes::Bytes;
 
-use crate::{BlockId, Chunk, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted};
+use crate::{BlockId, Chunk, Error, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted};
 
 /// Along what a column changes. The planner chooses the layout of a reduction's state by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +34,10 @@ pub struct SchemaColumn {
     pub values: Option<ArrayRef>,
     /// The smallest and largest value of an integer column, both included, if the file says it without decoding.
     pub range: Option<(i64, i64)>,
+    /// Whether cells can be missing: `false` promises that no chunk has a mask for this column
+    /// ([`Column::valid`](crate::Column::valid)), and `true` that a chunk without missing cells may leave it out. For
+    /// [`Varies::Item`] and [`Varies::Axis`] the nulls of `values` say the same.
+    pub missing: bool,
 }
 
 /// What a dataset holds.
@@ -127,6 +131,11 @@ pub trait Fetch: Send + Sync {
     fn read(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>>;
     /// The objects under an address with their sizes, sorted by name; the object itself if the address is one.
     fn list(&self, address: &str) -> Result<Vec<(String, u64)>>;
+    /// The names, not the paths, of the folders directly under an address, sorted; none if it has none. An error where
+    /// a store cannot list, as the default says for all addresses.
+    fn folders(&self, address: &str) -> Result<Vec<String>> {
+        Err(Error::unsupported(format!("{address}: cannot be listed")))
+    }
 }
 
 /// An opened dataset. Its headers have been read and checked: what the engine cannot decode was refused by name.

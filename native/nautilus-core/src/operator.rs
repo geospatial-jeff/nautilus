@@ -41,6 +41,7 @@ pub trait Program: Send {
     ///   owner receives whole chunks.
     /// - The columns of a strip are those that the plan lists for the output, one value per cell.
     /// - `Strip::selected` is the output's filter. Where it is 0 the values are not defined.
+    /// - A column may have a mask ([`Column::valid`](crate::Column::valid)) in one strip of a chunk and none in the next.
     /// - An expression that several outputs use is computed once.
     fn run(&mut self, chunk: &Chunk<'_>, each: &mut dyn FnMut(usize, &Strip<'_>) -> Result<()>) -> Result<()>;
 }
@@ -91,6 +92,10 @@ pub trait Sink: Debug + Send {
     /// Takes in a part. Must be quick, as this instance is alone: compressing is the encoder's work.
     fn add(&mut self, part: Encoded) -> Result<()>;
     /// Makes the output visible, in one step. Returns the table if the output is one that `collect` returns.
+    ///
+    /// If the result is a table, [`Sink::add`] has been called at least once: a result without rows arrives as a table
+    /// that has the columns and no rows. If it is one value per cell, the chunks of a group and a block without a split
+    /// have never arrived, and a reader must find their cells missing.
     fn commit(&mut self) -> Result<Option<RecordBatch>>;
     /// See [`Operator::save`].
     fn save(&self, _out: &mut dyn Write) -> Result<()> {

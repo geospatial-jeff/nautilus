@@ -1,6 +1,6 @@
 //! The documents of the three target jobs, which the Python side writes and the planner reads.
 
-use nautilus_core::plan::{Node, Plan};
+use nautilus_core::plan::{Literal, Node, Plan};
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/plans/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -38,4 +38,19 @@ fn a_plan_that_this_engine_does_not_know_is_refused() {
     assert!(refused("\"input\": 0", "\"input\": 1").contains("before its input"));
     assert!(refused("\"keys\"", "\"sort\": true, \"keys\"").contains("sort"));
     assert!(refused("\"input\": 1", "\"input\": 7").contains("no node 7"));
+}
+
+#[test]
+fn a_literal_comes_back_as_the_number_it_was() {
+    let numbers = [0.1, 5.0, -0.0, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Literal::Float);
+    for literal in numbers.into_iter().chain([i64::MIN, 0, i64::MAX].map(Literal::Int)).chain([Literal::Bool(true)]) {
+        let written = serde_json::to_string(&literal).unwrap();
+        let read: Literal = serde_json::from_str(&written).unwrap();
+        // NaN is not equal to itself.
+        assert_eq!(format!("{read:?}"), format!("{literal:?}"), "{written}");
+    }
+    assert_eq!(serde_json::to_string(&Literal::Float(f64::NAN)).unwrap(), "\"NaN\"");
+    for refused in ["null", "\"nan\"", "9223372036854775808"] {
+        assert!(serde_json::from_str::<Literal>(refused).is_err(), "{refused}");
+    }
 }
