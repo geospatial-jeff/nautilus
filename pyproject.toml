@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
 authors = [{ name = "Jeff Albrecht", email = "geospatialjeff@gmail.com" }]
-dependencies = ["pyarrow>=17"]
+dependencies = ["pyarrow>=22"]
 
 [dependency-groups]
 dev = ["maturin==1.17.1", "pytest>=8", "ruff>=0.5", "black>=24", "mypy>=1.10", "numpy>=2"]

@@ -211,7 +211,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyarrow", specifier = ">=17" }]
+requires-dist = [{ name = "pyarrow", specifier = ">=22" }]
 
 [package.metadata.requires-dev]
 dev = [

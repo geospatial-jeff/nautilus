@@ -12,7 +12,7 @@ an earlier round of that day.
 
 | Line | Needed | Probe | Engine |
 |---|---|---|---|
-| 1. Season, scale M, 25 and 100 ms a request | control / 1.5: 8.3 and 10.2 s; peak RSS at most 2.2 GB at `memory="2GB"` | 4.1 and 4.2 s at 1.1 GB | 3.7 and 4.0 s at 1.0 GB, from a plan written by hand |
+| 1. Season, scale M, 25 and 100 ms a request | control / 1.5: 8.3 and 10.2 s; peak RSS at most 2.2 GB at `memory="2GB"` | 4.1 and 4.2 s at 1.1 GB | 3.7 and 4.0 s at up to 1.3 GB, from a plan written by hand |
 | 2. Parquet, sum and count by key, 8 threads | DuckDB: 1,000M rows/s | 1,760M | 2,440M |
 | 3. Zarr, mean per latitude, 8 threads | numpy loop: 1,150M cells/s | 1,350M | 1,390M, from a plan written by hand |
 | 4. No Python on the data path | no Python frame between start and result | | none in all three jobs |
