@@ -1,0 +1,178 @@
+//! Reading a format: what a dataset holds, how it divides into blocks, and how bytes become cells.
+
+use std::fmt::Debug;
+
+use arrow::array::ArrayRef;
+use arrow::datatypes::DataType;
+use bytes::Bytes;
+
+use crate::{BlockId, Chunk, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted};
+
+/// Along what a column changes. The planner chooses the layout of a reduction's state by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Varies {
+    /// By item only, so it is constant within a split: the month of a scene.
+    Item,
+    /// Along one dimension of the cells: `latitude`.
+    Axis(usize),
+    /// Over these dimensions. The dataset's cells must be decoded to know it.
+    Cells(Vec<usize>),
+}
+
+/// One column of a dataset.
+#[derive(Clone, Debug)]
+pub struct SchemaColumn {
+    /// The name that a plan uses.
+    pub name: String,
+    /// The type in the file. Only columns that vary by item or along an axis may have one that
+    /// [`ValueType`](crate::ValueType) lacks.
+    pub data_type: DataType,
+    /// Along what it changes.
+    pub varies: Varies,
+    /// All its values, one per item or per place along the axis. Given exactly for [`Varies::Item`] and
+    /// [`Varies::Axis`].
+    pub values: Option<ArrayRef>,
+    /// The smallest and largest value of an integer column, both included, if the file says it without decoding.
+    pub range: Option<(i64, i64)>,
+}
+
+/// What a dataset holds.
+#[derive(Clone, Debug, Default)]
+pub struct DatasetSchema {
+    /// Names of the dimensions of the cells, the slowest first.
+    pub dimensions: Vec<String>,
+    /// Number of items.
+    pub items: usize,
+    /// Every column that a plan may name.
+    pub columns: Vec<SchemaColumn>,
+}
+
+impl DatasetSchema {
+    /// The column of this name.
+    pub fn column(&self, name: &str) -> Option<&SchemaColumn> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+}
+
+/// How one dimension divides into blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Axis {
+    /// The first cell of every block, counted from the first cell of the window, and at the end the cells of the
+    /// window. So block `b` has the cells `starts[b]..starts[b + 1]`, clipped at both ends.
+    pub starts: Vec<u64>,
+}
+
+/// The blocks of a dataset. A block is the smallest region in which the stored chunks of all columns line up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockGrid {
+    /// One per dimension.
+    pub axes: Vec<Axis>,
+    /// The dimension along which the items follow each other, if it is one: the first of a Zarr array, the only one
+    /// of a table. Item `i` is the block `i` along it, and block numbers leave it out. A scene of an image stack is
+    /// no place along a dimension, so there it is `None`.
+    pub item_axis: Option<usize>,
+}
+
+impl BlockGrid {
+    /// Blocks of one item.
+    pub fn blocks(&self) -> u32 {
+        self.places().iter().product()
+    }
+    /// Blocks along each dimension, 1 along the items' own.
+    pub fn places(&self) -> Shape {
+        let mut places = Shape::ones(self.axes.len());
+        for (at, axis) in self.axes.iter().enumerate().filter(|(at, _)| Some(*at) != self.item_axis) {
+            places[at] = axis.starts.len() as u32 - 1;
+        }
+        places
+    }
+    /// The place of a block along each dimension; the item along the items' own.
+    pub fn place(&self, item: u32, block: BlockId) -> Shape {
+        let mut place = self.places().place(block as usize);
+        if let Some(axis) = self.item_axis {
+            place[axis] = item;
+        }
+        place
+    }
+    /// The first cell of a block, per dimension, counted from the first cell of the window. Entries beyond the
+    /// dimensions of the grid are 0.
+    pub fn origin(&self, item: u32, block: BlockId) -> [u64; MAX_DIMENSIONS] {
+        let (place, mut origin) = (self.place(item, block), [0; MAX_DIMENSIONS]);
+        for ((first, axis), &at) in origin.iter_mut().zip(&self.axes).zip(place.iter()) {
+            *first = axis.starts[at as usize];
+        }
+        origin
+    }
+    /// Cells of a block along each dimension.
+    pub fn shape(&self, item: u32, block: BlockId) -> Shape {
+        let mut shape = self.place(item, block);
+        for (at, axis) in self.axes.iter().enumerate() {
+            let place = shape[at] as usize;
+            shape[at] = (axis.starts[place + 1] - axis.starts[place]) as u32;
+        }
+        shape
+    }
+    /// Cells of the window along each dimension.
+    pub fn window(&self) -> Vec<u64> {
+        self.axes.iter().map(|axis| *axis.starts.last().unwrap_or(&0)).collect()
+    }
+}
+
+/// Reads bytes while a dataset is opened, before the run. The store implements it.
+///
+/// During the run no source reads: the runtime fetches what [`Split::reads`] names, so that memory, retries and
+/// cancellation are handled in one place.
+pub trait Fetch: Send + Sync {
+    /// Reads all ranges at the same time and returns when the last has arrived, in the order asked for.
+    fn read(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>>;
+    /// The objects under an address with their sizes, sorted by name; the object itself if the address is one.
+    fn list(&self, address: &str) -> Result<Vec<(String, u64)>>;
+}
+
+/// An opened dataset. Its headers have been read and checked: what the engine cannot decode was refused by name.
+///
+/// `Debug` prints what `explain` shows and what tests compare, so it is short and the same in every run.
+pub trait Source: Debug + Send + Sync {
+    /// The dimensions and columns.
+    fn schema(&self) -> &DatasetSchema;
+    /// The blocks, clipped to the window.
+    fn grid(&self) -> &BlockGrid;
+    /// One split per item and block, in any order; the planner orders and joins them. A split of a table that has no
+    /// blocks has block 0.
+    fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>>;
+    /// A decoder for one instance of the scan.
+    fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>>;
+    /// The most bytes that such a decoder keeps from one split to the next. The planner sets them aside per instance.
+    fn decoder_bytes(&self, wanted: &Wanted) -> u64;
+}
+
+/// Turns the bytes of splits into cells. One per instance of the scan, so it may reuse its buffers.
+pub trait Decoder: Send {
+    /// Calls `each` with the cells of every block of the split, one block or one part of a block at a time.
+    ///
+    /// - `bytes[i]` is what `split.reads[i]` names.
+    /// - The columns of a chunk are those of [`Wanted`], in its order. They may borrow from the decoder, so `each` has
+    ///   to copy what it keeps.
+    /// - Every cell of every block arrives exactly once, clipped to the window.
+    /// - A part has at most 65,536 cells if the blocks are not images: with larger batches of a table the allocator's
+    ///   rule for large blocks takes a fifth of the speed.
+    /// - `valid` is set only from what the file declares to be missing.
+    /// - An error of `each` is returned at once.
+    fn decode(&mut self, split: &Split, bytes: &[Bytes], each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grid_leaves_the_items_out_of_its_block_numbers() {
+        let axis = |starts: &[u64]| Axis { starts: starts.to_vec() };
+        let grid =
+            BlockGrid { axes: vec![axis(&[0, 24, 30]), axis(&[0, 10, 15]), axis(&[0, 4, 8, 9])], item_axis: Some(0) };
+        assert_eq!(grid.blocks(), 6);
+        assert_eq!(grid.origin(1, 5), [24, 10, 8, 0]);
+        assert_eq!(grid.shape(1, 5), Shape::new(&[6, 5, 1]));
+        assert_eq!(grid.window(), [30, 15, 9]);
+    }
+}

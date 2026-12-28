@@ -1,0 +1,297 @@
+//! The plan as Python writes it: one JSON document and a list of constants.
+//!
+//! The document says what is to be computed, in the verbs that the user wrote, and nothing about how. It holds no
+//! data: tables and rasters are [`Constant`]s, which the document names by their place in the list. Both sides check
+//! it: Python that a name or a type is right, while the user's line is at hand, and the planner once more, because a
+//! document can also come from a file.
+//!
+//! `tests/plans/` has the documents of the three target jobs. They are the reference for both sides of the binding.
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "nodes": [
+//!     {"read_parquet": {"path": "/data/input"}},
+//!     {"group_by": {"input": 0, "keys": ["key"], "aggregates": [
+//!       {"name": "total", "function": "sum", "value": {"column": "value"}},
+//!       {"name": "n", "function": "count", "value": {"column": "value"}}]}}
+//!   ],
+//!   "outputs": [{"input": 1, "sink": "collect"}]
+//! }
+//! ```
+
+use std::sync::Arc;
+
+use arrow::array::RecordBatch;
+use serde::{Deserialize, Serialize};
+
+use crate::physical::{Function, Labels};
+use crate::{Error, Result, ValueType};
+
+/// The version that this engine reads. It rises with every change that an older reader would misunderstand.
+pub const VERSION: u32 = 1;
+
+/// A whole computation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    /// Must be [`VERSION`].
+    pub version: u32,
+    /// Each node's inputs come before it. Two nodes with the same input share it, which is how two outputs share a
+    /// scan.
+    pub nodes: Vec<Node>,
+    /// What the run produces.
+    pub outputs: Vec<Output>,
+}
+
+/// One verb. `input` is the place of a node in [`Plan::nodes`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Node {
+    /// A Parquet file, or all `*.parquet` files of a directory.
+    ReadParquet {
+        /// A path or an address.
+        path: String,
+    },
+    /// The arrays of a Zarr group that have the dimensions of its largest one, and their coordinate arrays.
+    ReadZarr {
+        /// A path or an address.
+        path: String,
+        /// A stored value that means missing, beside what the attributes declare.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing: Option<Literal>,
+    },
+    /// One image per row of a table and per band. The other columns of the table are constant within an image.
+    ReadCog {
+        /// The [`Constant::Table`] with a row per scene.
+        items: usize,
+        /// Columns of that table that hold addresses, and the names of the bands.
+        bands: Vec<String>,
+        /// The part of the image to read, in pixels of `align_to`.
+        window: Window,
+        /// The band whose grid is the grid of the cells. Bands of lower resolution are repeated onto it.
+        align_to: String,
+    },
+    /// Keeps the rows for which `condition` is true.
+    Filter {
+        #[allow(missing_docs)]
+        input: usize,
+        #[allow(missing_docs)]
+        condition: Expr,
+    },
+    /// Replaces the columns.
+    Select {
+        #[allow(missing_docs)]
+        input: usize,
+        /// The new columns, each computed from the old ones.
+        columns: Vec<Named>,
+        /// Columns whose values are labels of a raster. They can only be keys.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rasters: Vec<NamedRaster>,
+    },
+    /// One row per distinct value of the keys. Rows with a missing key are skipped.
+    GroupBy {
+        #[allow(missing_docs)]
+        input: usize,
+        /// Names of columns or dimensions.
+        keys: Vec<String>,
+        #[allow(missing_docs)]
+        aggregates: Vec<AggregateCall>,
+    },
+}
+
+/// A column of a [`Node::Select`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct Named {
+    pub name: String,
+    pub value: Expr,
+}
+
+/// A raster as a column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedRaster {
+    #[allow(missing_docs)]
+    pub name: String,
+    /// The [`Constant::Raster`].
+    pub constant: usize,
+}
+
+/// An aggregate as the user wrote it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateCall {
+    /// The column of the result.
+    pub name: String,
+    #[allow(missing_docs)]
+    pub function: Function,
+    /// What is aggregated. Absent only for a count of rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Expr>,
+    /// The type of the result, if the user set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cast: Option<ValueType>,
+}
+
+/// A rectangle of an image in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct Window {
+    pub row: u64,
+    pub column: u64,
+    pub height: u64,
+    pub width: u64,
+}
+
+/// One result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    /// The node whose rows are written.
+    pub input: usize,
+    /// Where they go.
+    pub sink: SinkCall,
+}
+
+/// Where a result goes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SinkCall {
+    /// Back to Python as an Arrow table.
+    Collect,
+    /// One Parquet file.
+    WriteParquet {
+        #[allow(missing_docs)]
+        path: String,
+    },
+    /// A Zarr group with one array per aggregate.
+    WriteZarr {
+        #[allow(missing_docs)]
+        path: String,
+    },
+}
+
+/// A value per cell, computed from the columns of the same cell.
+///
+/// An operation with a missing operand gives a missing cell, except that `and` and `or` follow Arrow's three-valued
+/// logic. NaN is a value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Expr {
+    /// A column of the input, by name.
+    Column(String),
+    /// The same value for all cells. It takes the type of the other operand, as a Python number does in numpy.
+    Literal(Literal),
+    /// The value in another type.
+    Cast {
+        #[allow(missing_docs)]
+        value: Box<Expr>,
+        #[allow(missing_docs)]
+        to: ValueType,
+    },
+    /// Two operands of one type. There is no promotion: the Python side writes the casts.
+    Binary {
+        #[allow(missing_docs)]
+        op: BinaryOp,
+        #[allow(missing_docs)]
+        left: Box<Expr>,
+        #[allow(missing_docs)]
+        right: Box<Expr>,
+    },
+    /// The negation of a bool.
+    Not(Box<Expr>),
+    /// Whether the value is one of a list.
+    IsIn {
+        #[allow(missing_docs)]
+        value: Box<Expr>,
+        #[allow(missing_docs)]
+        values: Vec<Literal>,
+    },
+}
+
+/// What [`Expr::Binary`] computes. Comparisons give a bool; `and` and `or` take bools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum BinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    /// Of integers in float64, as `/` in Python.
+    Divide,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    And,
+    Or,
+}
+
+/// A number or a bool written into the plan. JSON has no NaN and no infinity, so neither can be written.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[allow(missing_docs)]
+pub enum Literal {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+}
+
+/// Data that a plan refers to by its place in the list. It is handed over by pointer, so it is not copied and does not
+/// count twice.
+#[derive(Clone, Debug)]
+pub enum Constant {
+    /// For [`Node::ReadCog`].
+    Table(RecordBatch),
+    /// For [`NamedRaster`].
+    Raster(Arc<Labels>),
+}
+
+impl Plan {
+    /// Reads a document and checks its form: the version, and that every node comes after its input.
+    pub fn from_json(document: &str) -> Result<Plan> {
+        let plan: Plan = serde_json::from_str(document).map_err(|e| Error::invalid(format!("plan: {e}")))?;
+        if plan.version != VERSION {
+            return Err(Error::invalid(format!("the plan has version {}, this engine reads {VERSION}", plan.version)));
+        }
+        for (at, node) in plan.nodes.iter().enumerate() {
+            if node.input().is_some_and(|input| input >= at) {
+                return Err(Error::invalid(format!("node {at} of the plan comes before its input")));
+            }
+        }
+        if let Some(output) = plan.outputs.iter().find(|o| o.input >= plan.nodes.len()) {
+            return Err(Error::invalid(format!("the plan has no node {}", output.input)));
+        }
+        Ok(plan)
+    }
+}
+
+impl Node {
+    /// The node that this one works on; `None` for a source.
+    pub fn input(&self) -> Option<usize> {
+        match self {
+            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadCog { .. } => None,
+            Node::Filter { input, .. } | Node::Select { input, .. } | Node::GroupBy { input, .. } => Some(*input),
+        }
+    }
+}
+
+impl Expr {
+    /// The column of this name.
+    pub fn column(name: &str) -> Expr {
+        Expr::Column(name.to_string())
+    }
+    /// `left op right`.
+    pub fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        Expr::Binary { op, left: Box::new(left), right: Box::new(right) }
+    }
+    /// The value in another type.
+    pub fn cast(self, to: ValueType) -> Expr {
+        Expr::Cast { value: Box::new(self), to }
+    }
+}

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "nodes": [
+    {"read_cog": {
+      "items": 0,
+      "bands": ["red", "nir", "scl"],
+      "window": {"row": 4096, "column": 4096, "height": 6144, "width": 6144},
+      "align_to": "red"
+    }},
+    {"filter": {"input": 0, "condition": {"binary": {"op": "and",
+      "left": {"binary": {"op": "and",
+        "left": {"is_in": {"value": {"column": "scl"}, "values": [4, 5, 6, 7, 11]}},
+        "right": {"binary": {"op": "not_equal", "left": {"column": "red"}, "right": {"literal": 0}}}}},
+      "right": {"binary": {"op": "not_equal", "left": {"column": "nir"}, "right": {"literal": 0}}}}}}},
+    {"select": {"input": 1,
+      "columns": [
+        {"name": "month", "value": {"column": "month"}},
+        {"name": "iso_year", "value": {"column": "iso_year"}},
+        {"name": "iso_week", "value": {"column": "iso_week"}},
+        {"name": "y", "value": {"column": "y"}},
+        {"name": "x", "value": {"column": "x"}},
+        {"name": "ndvi", "value": {"binary": {"op": "divide",
+          "left": {"binary": {"op": "subtract",
+            "left": {"cast": {"value": {"column": "nir"}, "to": "float32"}},
+            "right": {"cast": {"value": {"column": "red"}, "to": "float32"}}}},
+          "right": {"binary": {"op": "add",
+            "left": {"cast": {"value": {"column": "nir"}, "to": "float32"}},
+            "right": {"cast": {"value": {"column": "red"}, "to": "float32"}}}}}}}
+      ],
+      "rasters": [{"name": "field_id", "constant": 1}]
+    }},
+    {"group_by": {"input": 2, "keys": ["month", "y", "x"], "aggregates": [
+      {"name": "ndvi_max", "function": "max", "value": {"column": "ndvi"}},
+      {"name": "clear_count", "function": "count", "value": {"column": "ndvi"}, "cast": "uint16"}
+    ]}},
+    {"group_by": {"input": 2, "keys": ["iso_year", "iso_week", "field_id"], "aggregates": [
+      {"name": "mean_ndvi", "function": "mean", "value": {"column": "ndvi"}},
+      {"name": "n_clear", "function": "count", "value": {"column": "ndvi"}}
+    ]}}
+  ],
+  "outputs": [
+    {"input": 3, "sink": {"write_zarr": {"path": "monthly.zarr"}}},
+    {"input": 4, "sink": {"write_parquet": {"path": "field_week.parquet"}}}
+  ]
+}

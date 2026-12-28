@@ -1,0 +1,277 @@
+//! The plan that runs: what the planner has decided, in the terms of the stages.
+
+use std::sync::Arc;
+
+use arrow::array::ArrayRef;
+
+use crate::plan::Expr;
+use crate::{BlockId, Error, Native, Rank, Result, Sink, Source, Split, ValueType, Wanted};
+
+/// The closing rank of a group that no split belongs to. It never closes and nothing was paid for it.
+pub const NEVER: Rank = Rank::MAX;
+
+/// Everything a run needs to know. The planner has checked it: names and types fit, and every size is known.
+#[derive(Debug)]
+pub struct PhysicalPlan {
+    /// The one dataset that is read. All outputs share its scan.
+    pub source: Arc<dyn Source>,
+    /// The columns that the programs read. [`Expr::Column`] in an output's program names one of them.
+    pub wanted: Wanted,
+    /// In rank order: the split at index `r` has rank `r`.
+    pub splits: Vec<Split>,
+    /// The outputs, in the order in which the user gave them.
+    pub outputs: Vec<PhysicalOutput>,
+    /// Instances of the scan and of the encode stage, which is the number of threads.
+    pub instances: usize,
+    /// Bytes to take from the limit before the first read, beside what the process already holds: the buffers of
+    /// decoders and encoders of all instances.
+    pub fixed_bytes: u64,
+    /// The state that the reader pays for, as `nautilus_operators::state_costs` computes it from the rest.
+    pub state: Vec<StateCost>,
+}
+
+/// One output of a plan.
+#[derive(Debug)]
+pub struct PhysicalOutput {
+    /// For messages and the report.
+    pub name: String,
+    /// What the scan computes for it.
+    pub columns: OutputColumns,
+    /// How its rows are grouped and folded.
+    pub reduction: Arc<ReductionSpec>,
+    /// Who holds the state, and when groups close.
+    pub held: HeldBy,
+    /// Where the result goes.
+    pub sink: Box<dyn Sink>,
+}
+
+/// The expressions of one output, compiled by `nautilus-expr`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputColumns {
+    /// Keeps the cells for which it is true; drops those for which it is false or missing.
+    pub filter: Option<Expr>,
+    /// The columns of the output's strips, in this order.
+    pub columns: Vec<Expr>,
+}
+
+/// Where the state of a reduction is.
+///
+/// A closing rank is the rank of the last split of a group plus one, so the group closes when the mark reaches it. It
+/// is [`NEVER`] for a group without a split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldBy {
+    /// Every instance of the scan folds its own copy, and one merger adds them up. For state that is small.
+    Scan {
+        /// Per group.
+        closes: Arc<[Rank]>,
+    },
+    /// The owner of a block folds its cells, which the scan sends to it. For one value per cell.
+    Owners {
+        /// Per block, then per group: a block may be done with a group long before the last block is.
+        closes: Vec<Arc<[Rank]>>,
+    },
+}
+
+/// Bytes that the reader pays for state together with the first split that needs it, and that are given back once the
+/// group's result is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateCost {
+    /// The rank of that split.
+    pub opens: Rank,
+    /// The closing rank of the group.
+    pub closes: Rank,
+    /// The sum of all leases that are taken for it.
+    pub bytes: u64,
+}
+
+/// A `group_by` with its aggregates, with every key turned into numbers.
+#[derive(Clone, Debug)]
+pub struct ReductionSpec {
+    /// The keys that are constant within a split, together one number per item: the *group*. All 0 if there are none.
+    pub group_of_item: Arc<[u32]>,
+    /// The values of those keys, one per group, of any type. No columns if there are no such keys, and then there is
+    /// one group.
+    pub group_keys: Vec<(String, ArrayRef)>,
+    /// Number of groups.
+    pub groups: u32,
+    /// The keys that vary within a split. No keys means one value per group.
+    pub keys: Vec<(String, KeyLayout)>,
+    /// What is computed.
+    pub aggregates: Vec<Aggregate>,
+    /// The blocks of the source, with which a strip finds its place in the window.
+    pub grid: Arc<crate::BlockGrid>,
+}
+
+/// How a key that varies within a split becomes an index into the state. A place that has no group carries
+/// [`KeyLayout::MISSING`], and its cells belong to no group.
+#[derive(Clone, Debug)]
+pub enum KeyLayout {
+    /// The cell's own place along a dimension. Together with the other dimensions of the block this makes a dense
+    /// array per block, which owners hold.
+    Cell {
+        /// The dimension of the cells.
+        dimension: usize,
+    },
+    /// The group of each place along one dimension.
+    Axis {
+        /// The dimension of the cells.
+        dimension: usize,
+        /// One per place along the axis, counted from the first cell of the window.
+        group: Arc<[u32]>,
+        /// The key's value of each group.
+        values: ArrayRef,
+    },
+    /// A raster of the window's last two dimensions, given by the user.
+    Raster(Arc<Labels>),
+    /// An integer column whose values lie in a narrow range: the group is `value - low`.
+    Range {
+        /// Which of the strip's columns.
+        column: usize,
+        /// The smallest value.
+        low: i64,
+        /// Number of groups. A value outside the range means that the file's statistics are wrong, and is an error.
+        len: u32,
+        /// The type of the column, which is that of the key in the result.
+        value_type: ValueType,
+    },
+}
+
+impl KeyLayout {
+    /// The group of a place that belongs to none.
+    pub const MISSING: u32 = u32::MAX;
+    /// Number of groups that this key can have; `None` for [`KeyLayout::Cell`], where the block decides.
+    pub fn group_count(&self) -> Option<usize> {
+        match self {
+            KeyLayout::Cell { .. } => None,
+            KeyLayout::Axis { values, .. } => Some(values.len()),
+            KeyLayout::Raster(labels) => Some(labels.values.len()),
+            KeyLayout::Range { len, .. } => Some(*len as usize),
+        }
+    }
+}
+
+/// A raster of labels as runs of equal labels. A raster of fields has a few hundred runs in a row of 6,144 cells, so
+/// this takes a tenth of the memory of the array and lets a sum work on many cells at a time.
+pub struct Labels {
+    /// Cells along both dimensions, the rows first.
+    pub shape: [usize; 2],
+    /// Where the runs of each row begin in `ends` and `groups`; one more entry than rows.
+    pub rows: Vec<u32>,
+    /// The column after the last of each run. The runs of a row cover it without a gap.
+    pub ends: Vec<u32>,
+    /// The group of each run, or [`KeyLayout::MISSING`].
+    pub groups: Vec<u32>,
+    /// The label of each group, rising.
+    pub values: ArrayRef,
+}
+
+impl Labels {
+    /// Turns a raster into runs. `cells` is row-major; cells with the label `missing` belong to no group.
+    pub fn new<T: Native + Ord>(cells: &[T], shape: [usize; 2], missing: Option<T>) -> Result<Labels> {
+        if cells.len() != shape[0] * shape[1] || cells.len() >= u32::MAX as usize {
+            return Err(Error::invalid(format!("a raster of {shape:?} cells with {} values", cells.len())));
+        }
+        let (mut rows, mut ends, mut labels) = (vec![0], vec![], vec![]);
+        for row in cells.chunks(shape[1].max(1)) {
+            let mut end = 0;
+            for run in row.chunk_by(|a, b| a == b) {
+                end += run.len() as u32;
+                ends.push(end);
+                labels.push(run[0]);
+            }
+            rows.push(ends.len() as u32);
+        }
+        let mut values: Vec<T> = labels.iter().copied().filter(|label| Some(*label) != missing).collect();
+        values.sort_unstable();
+        values.dedup();
+        let group = |label| values.binary_search(label).map_or(KeyLayout::MISSING, |at| at as u32);
+        let groups = labels.iter().map(group).collect();
+        Ok(Labels { shape, rows, ends, groups, values: T::values(values).to_arrow(None) })
+    }
+    /// The runs that overlap `columns` of `row`, clipped to them, as (first column, column after the last, group).
+    pub fn runs(&self, row: usize, columns: std::ops::Range<usize>) -> impl Iterator<Item = (usize, usize, u32)> {
+        let (from, to) = (self.rows[row] as usize, self.rows[row + 1] as usize);
+        let first = from + self.ends[from..to].partition_point(|&end| end as usize <= columns.start);
+        let mut start = columns.start;
+        (first..to).map_while(move |i| {
+            let end = (self.ends[i] as usize).min(columns.end);
+            let run = (start, end, self.groups[i]);
+            start = end;
+            (run.0 < run.1).then_some(run)
+        })
+    }
+}
+impl std::fmt::Debug for Labels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Labels({:?}, {} runs, {} groups)", self.shape, self.ends.len(), self.values.len())
+    }
+}
+
+/// One aggregate of a reduction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    /// The column of the result.
+    pub name: String,
+    /// What is computed.
+    pub function: Function,
+    /// Which of the strip's columns; `None` counts rows. Only a count may have `None`.
+    pub column: Option<usize>,
+    /// The type of the result, and for a count the width of its state. A count that does not fit is an error.
+    pub result: ValueType,
+}
+
+/// What an aggregate computes. A group whose values are all missing has a missing result; its count is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum Function {
+    /// Of floats in float64, of integers in 64 bits.
+    Sum,
+    Count,
+    Min,
+    Max,
+    /// A float64 sum divided by the count.
+    Mean,
+}
+
+/// The number of blocks that [`HeldBy::Owners`] has, and with it the number of owners of an output.
+pub fn owners(held: &HeldBy) -> usize {
+    match held {
+        HeldBy::Scan { .. } => 1,
+        HeldBy::Owners { closes } => closes.len(),
+    }
+}
+
+/// The place of a reduction, which decides the size of its state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// All blocks: an instance of the scan, or the merger.
+    Whole,
+    /// The owner of this block.
+    Block(BlockId),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Array;
+
+    #[test]
+    fn runs_give_back_the_raster() {
+        let (shape, missing) = ([3, 5], KeyLayout::MISSING);
+        let cells = [7, 7, 0, 0, 9, 0, 0, 0, 0, 0, 9, 3, 3, 3, 7];
+        let labels = Labels::new(&cells, shape, Some(0)).unwrap();
+        assert_eq!(labels.values.to_data(), arrow::array::Int32Array::from(vec![3, 7, 9]).to_data());
+        let expected = |label: i32| [3, 7, 9].iter().position(|known| *known == label).map_or(missing, |at| at as u32);
+        for row in 0..3 {
+            for from in 0..5 {
+                for to in from..=5 {
+                    let found: Vec<u32> =
+                        labels.runs(row, from..to).flat_map(|(a, b, group)| vec![group; b - a]).collect();
+                    let cells: Vec<u32> = cells[row * 5 + from..row * 5 + to].iter().map(|v| expected(*v)).collect();
+                    assert_eq!(found, cells, "row {row}, columns {from}..{to}");
+                }
+            }
+        }
+    }
+}

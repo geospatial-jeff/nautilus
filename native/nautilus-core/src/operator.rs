@@ -1,0 +1,192 @@
+//! Computing: the traits that expressions, reductions and sinks implement, and the operator that the runtime runs.
+//!
+//! # The four stages
+//!
+//! The runtime knows only a list of [`Stage`]s and passes payloads between them. `nautilus-operators` builds four:
+//!
+//! | Stage | Instances | Receives | Sends on |
+//! |---|---|---|---|
+//! | scan | one per thread, no key | [`Payload::Split`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
+//! | state | an owner per block, or one merger | `Chunk` or `State` | [`Payload::Result`] on an advance |
+//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
+//! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
+//!
+//! # Three rules
+//!
+//! Every payload carries a ticket of the split or the advance that caused it, and the run knows that a split is
+//! finished when its last ticket is gone. Breaking one of these loses data without an error:
+//!
+//! 1. What an operator keeps after `on_data` has returned **is state**: [`Operator::save`] must write it, and an
+//!    advance must send it on.
+//! 2. An operator that fails returns the error, or panics. It must not send what it knows to be incomplete: the
+//!    runtime marks the run as failed before the ticket is dropped, and then no group closes and no sink commits.
+//! 3. An operator sends only through the [`Out`] of the call it is in. That passes the ticket on. Keeping a payload
+//!    to send it later from another call is state, see rule 1.
+
+use std::fmt::Debug;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use arrow::array::RecordBatch;
+use bytes::Bytes;
+
+use crate::{Chunk, Encoded, Error, Lease, Rank, Result, ResultPart, Split, State, Strip};
+
+/// The compiled expressions of all outputs of a plan. One per instance of the scan, so it may keep its temporaries.
+/// `nautilus-expr` implements it.
+pub trait Program: Send {
+    /// Works through all cells of `chunk` and calls `each` with the number of an output and a strip of its columns.
+    ///
+    /// - Every output gets every cell once, in the order of [`Chunk::strips`], also those that its filter drops: an
+    ///   owner receives whole chunks.
+    /// - The columns of a strip are those that the plan lists for the output, one value per cell.
+    /// - `Strip::selected` is the output's filter. Where it is 0 the values are not defined.
+    /// - An expression that several outputs use is computed once.
+    fn run(&mut self, chunk: &Chunk<'_>, each: &mut dyn FnMut(usize, &Strip<'_>) -> Result<()>) -> Result<()>;
+}
+
+/// The state of one `group_by` in one place: an instance of the scan, a merger, or the owner of a block.
+/// `nautilus-reduce` builds it from a [`ReductionSpec`](crate::physical::ReductionSpec).
+///
+/// The same input must give the same result however it was divided: folded whole, or in parts that are merged, in any
+/// order. Sums of floats may differ in the last digits.
+pub trait Reduction: Send {
+    /// Folds a strip. A cell counts if `selected` keeps it and its key is not missing; an aggregate of a column then
+    /// skips it if its value is missing.
+    fn update(&mut self, strip: &Strip<'_>) -> Result<()>;
+    /// Adds what another instance of the same spec and place has folded. The lease of `state` is dropped.
+    fn merge(&mut self, state: State) -> Result<()>;
+    /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before.
+    /// Groups of which it has seen nothing are left out, but see [`Reduction::finish`] for blocks. The states have
+    /// [`Lease::none`]; the operator puts in the lease.
+    fn close(&mut self, mark: Rank) -> Result<Vec<State>>;
+    /// Turns a closed state into a result. Only owners and mergers call this, after everything has been merged.
+    fn finish(&self, state: State) -> Result<ResultPart>;
+    /// Bytes held now, for the report.
+    fn state_bytes(&self) -> u64;
+    /// See [`Operator::save`].
+    fn save(&self, _out: &mut dyn Write) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+    /// See [`Operator::load`].
+    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+}
+
+/// Where an output goes. One instance per output, because one place must make it visible.
+///
+/// A reader finds the complete output after [`Sink::commit`], and before it nothing: write under another name or leave
+/// out the metadata. Dropping a sink that has not committed must leave nothing that a reader takes for the output, and
+/// a later run must be able to write over what a killed one left.
+///
+/// `Debug` prints what `explain` shows, as for [`Source`](crate::Source).
+pub trait Sink: Debug + Send {
+    /// Prepares the place of the output, before the first split is read. Refuses to replace an existing output.
+    fn open(&mut self) -> Result<()>;
+    /// An encoder for one instance of the encode stage. Called after [`Sink::open`].
+    fn encoder(&self) -> Result<Box<dyn Encoder>>;
+    /// The most bytes that such an encoder keeps from one part to the next.
+    fn encoder_bytes(&self) -> u64;
+    /// Takes in a part. Must be quick, as this instance is alone: compressing is the encoder's work.
+    fn add(&mut self, part: Encoded) -> Result<()>;
+    /// Makes the output visible, in one step. Returns the table if the output is one that `collect` returns.
+    fn commit(&mut self) -> Result<Option<RecordBatch>>;
+    /// See [`Operator::save`].
+    fn save(&self, _out: &mut dyn Write) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+    /// See [`Operator::load`].
+    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+}
+
+/// Compresses finished parts on any thread. One per instance of the encode stage, so it may reuse its buffer.
+pub trait Encoder: Send {
+    /// Compresses a part, and writes it if it is an object of its own, such as a Zarr chunk. Drops the lease of the
+    /// part as soon as its cells are no longer needed.
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
+}
+
+/// A split whose bytes have arrived.
+#[derive(Debug)]
+pub struct FetchedSplit {
+    /// What was asked for.
+    pub split: Arc<Split>,
+    /// One entry per entry of [`Split::reads`].
+    pub bytes: Vec<Bytes>,
+}
+
+/// What moves between stages.
+#[derive(Debug)]
+#[allow(missing_docs)]
+pub enum Payload {
+    Split(FetchedSplit),
+    Chunk(Chunk<'static>),
+    State(State),
+    Result(ResultPart),
+    Encoded(Encoded),
+}
+
+/// Who gets a payload. Stages are counted from 0, the scan, and a payload may only go to a later one: the end of a
+/// stage's work is told from the first stage to the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum To {
+    /// This instance, because it owns the state that the payload belongs to.
+    Instance { stage: usize, instance: usize },
+    /// Whichever instance of a stage without a key is free first.
+    Any { stage: usize },
+}
+
+/// What the runtime runs: one instance of one stage.
+///
+/// - An instance handles one call at a time, each on any thread. It never waits, neither for memory nor for another
+///   instance; it computes, sends and returns.
+/// - Payloads arrive in no promised order. What depends on order has to use advances.
+/// - After an error or a panic the instance is called no more.
+pub trait Operator: Send {
+    /// Handles one payload for output number `output`. The split's payload has output 0 and is for all.
+    fn on_data(&mut self, output: usize, payload: Payload, out: &dyn Out) -> Result<()>;
+    /// Everything that splits below `mark` cause in this instance has been handled, also by all stages before it.
+    ///
+    /// Called for marks at which a group closes, in rising order, and in the end for the number of splits, exactly
+    /// once. One call may pass several closing ranks. The operator sends on what it holds of the groups that close,
+    /// and gives back or passes on the bytes that were paid for them, see [`Out::lease`].
+    fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()>;
+    /// Writes all state. Called only while no split and no advance is under way.
+    fn save(&self, _out: &mut dyn Write) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+    /// Takes in what [`Operator::save`] of an instance of the same stage and plan wrote, before the first payload. The
+    /// scan's state may come from a run with another number of instances.
+    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
+        Err(Error::cannot_save())
+    }
+}
+
+/// The runtime's side of a call. Valid only during that call.
+pub trait Out {
+    /// Hands a payload to a later stage, with the ticket of the payload or advance that is being handled.
+    /// Never waits. An error means that the plan is wrong: a stage or an instance that does not exist.
+    fn send(&self, to: To, output: usize, payload: Payload) -> Result<()>;
+    /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
+    ///
+    /// All leases of a run together must be exactly what [`StateCost`](crate::physical::StateCost) lists, also for
+    /// groups of which this instance has seen nothing: bytes that nobody takes over are never given back, and the
+    /// reader waits for them.
+    fn lease(&self, bytes: u64) -> Lease;
+    /// The table that `collect` returns for this output.
+    fn publish(&self, output: usize, table: RecordBatch);
+}
+
+/// The instances of one stage.
+pub struct Stage {
+    /// For errors, the report and `explain`.
+    pub name: &'static str,
+    /// What does the work.
+    pub instances: Vec<Box<dyn Operator>>,
+    /// Whether payloads are sent to a certain instance ([`To::Instance`]) or to any ([`To::Any`]).
+    pub keyed: bool,
+}

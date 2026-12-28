@@ -1,18 +1,13 @@
 .venv/
 __pycache__/
 *.pyc
-*.egg-info/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
 dist/
-build/
 /tmp/
 .DS_Store
-.compose-out/
 
-# MkDocs build output
-site/
-
-# coverage artifact
-.coverage
+# Cargo's build directory, and the module that `maturin develop` puts beside the Python files
+/native/target/
+/src/nautilus/_native*.so
