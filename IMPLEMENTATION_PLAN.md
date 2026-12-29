@@ -52,7 +52,7 @@ What is known about the limits of this step:
 A feature that comes back starts from its file on `main`: names, options, messages and the form of its page stay, unless
 the engine forces a change. Its page returns with it.
 
-**In progress,** four packages:
+**Back,** built and tested on 2026-12-28:
 
 | Package | What comes back |
 |---|---|
@@ -61,34 +61,36 @@ the engine forces a change. Its page returns with it.
 | The `nautilus` command | `run` on a function of yours, with a summary and the first rows; `explain`, `catalog`, `task`, `reference`, `version` |
 | What step 2 still owed | The four inputs with wrong values; an empty Parquet file among others; the performance changelog; the pages for the API and the DSL; this file and `DESIGN.md` |
 
-**Next,** in this order. Whatever a package above leaves out joins this list.
+**Also back,** each with what it still lacks:
 
-1. **Dashboard:** written and not yet run: the commands `dashboard` and `serve`, `live.py`, which serves a run or a
+1. **Dashboard:** the commands `dashboard` and `serve`, `live.py`, which serves a run or a
    saved report, its page with progress and the plan, and `RecorderRegistry.cancel`, which ends a run from another
    thread. Left: a new picture of the page for `docs/dashboard.md`; the one in `docs/img` shows the page of `main`.
-2. **Security of the dashboard:** written and not yet run: its token, and the refusal to listen beyond the local machine
+2. **Security of the dashboard:** its token, and the refusal to listen beyond the local machine
    without one. The token has a setting of its own. On `main` it was the cluster secret if none was set, and showed it.
-3. **Deployment:** written and not yet run: the Docker image with a compose file and its test, a Kubernetes Job, the
+3. **Deployment:** the Docker image with a compose file and its test, a Kubernetes Job, the
    deployment guide, and `wheels.yml`, which builds and tests the wheels and attaches them to a release when a tag is
    pushed. Left: without `memory=` the engine takes half of the machine's memory also in a container that has less; and
    CI has to cover the versions of Python and of the dependencies that are allowed.
-4. **Examples and guides:** the pipelines built into the command are written and not yet run: `readings`,
+4. **Examples and guides:** the pipelines built into the command are `readings`,
    `sentinel2-ndvi` and six synthetic benchmarks. Those of `main` that are missing need text, joins, a Python function
    or results without grouping. Left: a table of what is raised when a run fails, and the comparison with xarray and SQL
    on climate data. Of `main`'s example programs only `sentinel2_ndvi.py` is back. The others need text keys, images as
    cells or several processes.
-5. **Benchmark tools:** written and not yet run: `nautilus bench` and `bench-check`, a digest of the result that ignores
+5. **Benchmark tools:** `nautilus bench` and `bench-check`, a digest of the result that ignores
    row order and rounding, the synthetic benchmarks, the workflows of the gate on a fixed machine and the Terraform of
    that machine. Left: `.claude/skills/perf-loop` still describes the engine of `main`; the machine has to be recreated,
    because a job now needs a compiler, and `bench-rebaseline.yml` has to record a baseline before the gate can pass.
-6. **The Python API:** written and not yet run: `drop`, `rename`, `with_column` and `count_by`; `plan`, the plan as
+6. **The Python API:** `drop`, `rename`, `with_column` and `count_by`; `plan`, the plan as
    data; `run_async`; `nautilus.testing`, the helpers for testing a pipeline. Left: a `pyarrow` table as input.
-7. **An error when a file changes between planning and reading.** Today values of two versions can be mixed.
+**Left in this step:** an error when a file changes between planning and reading. Today values of two versions can be
+mixed.
 
 ## Step 4: what has to be built anew on this engine
 
 `main` was decentralized and entirely streaming, and this engine is not. Items 3, 4 and 6 bring that back.
-In this order; `DESIGN.md`, "What attaches later", says where each attaches.
+In this order; `DESIGN.md`, "What attaches later", says where each attaches. The owner decided on 2026-12-28 to leave
+this step for a later session; nobody builds it now.
 
 1. **State that survives a failure.** `save` and `load` for every operator, reduction and sink, which return "cannot
    save" today. The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from
@@ -108,6 +110,13 @@ In this order; `DESIGN.md`, "What attaches later", says where each attaches.
    anew among more instances, the test across containers with its test vectors, and the benchmarks of scaling out.
 7. **The same digits in every run,** which needs splits folded in a fixed order.
 8. **Metrics of your own,** as counts of what an expression selects, since no code of yours runs in the engine.
+9. **Figures that show what holds a run up.** `main` showed how long each operator waited, and when Python held up its
+   event loop. Here the report has the waits for memory and the frames that wait per stage; it lacks the threads that
+   are idle for lack of work, and the wall time of calls beside their CPU time, which shows other programs taking the
+   cores.
+10. **A fingerprint of the work done.** `main` hashed the graph and the row counts, so that a change of speed could be
+    shown not to have changed the work. The digest of the result's values of step 3 answers most of that; a hash of the
+    plan and the row counts is not built.
 
 ## Step 5: investigate nine query patterns
 
