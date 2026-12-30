@@ -15,6 +15,12 @@ The tests differ only in their input:
 | `sorted-keys` | 2.8 billion rows with 524,288 keys, which rise along the files | Pods whose keys do not overlap. A pod is dealt row groups that follow each other, so nearly every key is in the rows of one pod only, and the result is right only if the other pods add nothing to it. |
 | `uneven-splits` | 5.1 billion rows with 1,000 keys: 4,608 row groups of 1,048,576 rows, then 4,608 of 65,536 | Whether the run is dealt by what there is to read. Nautilus deals row groups, which it calls splits, and each pod should get as many rows as the next. Dealt by the number of splits, two of four pods would get only large ones, 47% of the rows each, and four pods would be about twice as fast as one. |
 
+A fifth test, `satellite-images`, is another job: that of `benchmarks/targets/season/` at its scale S, the largest
+NDVI of every pixel in each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes of
+6,144 x 6,144 pixels. The pods read the images over HTTP from a pod of their own, which waits 25 ms before each
+answer as a distant object store would. The calling pod writes both outputs, so what the other pods computed
+crosses to it: 232 MB on four pods. The outputs are compared with the reference of that job.
+
 ## Run them
 
 You need `kubectl`, Python (`run.py` uses only the standard library), and a cluster that has the nautilus image
@@ -31,6 +37,17 @@ For another cluster, push the image to a registry that its nodes pull from, and 
 `run.py` makes the namespace `nautilus-tests` with the four pods and the secret that they share. The first time
 it also writes the inputs in every pod, 0.7 GB each, which takes under a minute. Then it runs every test on 1, 2,
 3 and 4 pods, three times each, which takes about seven minutes; `--tests`, `--pods` and `--runs` choose fewer.
+
+`satellite-images` runs only if `--images` names the folder `s2` with the files of its job, which are not in the
+repository; `benchmarks/targets/README.md` says what the folder holds.
+
+```sh
+python benchmarks/cluster/run.py --context kind-NAME --images $TARGETS_DATA/s2
+```
+
+For it `run.py` also makes the pod `images` and copies 1.2 GB of images to it. In the calling pod it installs
+numpy and zarr with pip, which the program of the job and the comparison import, so that pod must reach a package
+index. `--tests satellite-images` runs this test alone, in about two minutes.
 
 The pods stay for the next call, and they keep the image they started from. `kubectl delete namespace
 nautilus-tests` removes them and their inputs: do that before you run an image that you built again under the
@@ -64,6 +81,8 @@ what dividing a run costs the engine and not what a network adds. Every result w
 | `many-keys` | 15.11 | 7.64 (1.98) | 5.16 (2.93) | 3.96 (3.82) |
 | `sorted-keys` | 15.86 | 7.74 (2.05) | 5.22 (3.04) | 3.96 (4.01) |
 | `uneven-splits` | 14.93 | 8.00 (1.87) | 5.40 (2.76) | 4.17 (3.58) |
+| `satellite-images` | 7.06 | 4.34 (1.63) | 3.18 (2.22) | 2.68 (2.63) |
 
 The three runs of a test on one number of pods differed by up to 15%, which is more than any ratio here is above
-its number of pods.
+its number of pods. The first run of `satellite-images` after its images were copied was slower than that: 9.7 s
+on one pod, against 7.0 and 7.1 s for the two after it.

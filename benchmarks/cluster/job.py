@@ -1,16 +1,21 @@
 """Run one cluster test once in this pod and print one JSON line about it: ``job.py FOLDER TEST [HOST:PORT ...]``.
 
-This pod divides the run among itself and the daemons that are named, which must have the input of
-``generate.py`` under the same ``FOLDER``. Without a daemon it does the run alone.
+This pod divides the run among itself and the daemons that are named, which must find the input that this pod
+finds. Without a daemon it does the run alone.
 
-``seconds`` is the run alone, from the call to the finished table: importing nautilus and reading the expected
-result are not in it. ``difference`` is ``null`` if the table is equal to the expected one, and names the first
-difference otherwise. ``telemetry`` is what nautilus recorded of each process (:func:`facts`).
+``seconds`` is the run alone: importing nautilus and comparing the result are not in it, and :func:`sums` and
+:func:`satellite` say where it starts and ends. ``difference`` is ``null`` if the result is the expected one, and
+names the first difference otherwise. ``telemetry`` is what nautilus recorded of each process (:func:`facts`).
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import pathlib
+import shutil
 import sys
 import time
 from typing import Any
@@ -25,6 +30,9 @@ from nautilus import col
 #: Of the process that calls. The daemons get theirs from their ``args`` in ``pods.yaml``, and a pod with more
 #: threads is dealt more of a run: keep the two the same.
 THREADS, MEMORY = 1, "1500MB"
+#: The test whose job is the program of ``benchmarks/targets/season``, and where the pod ``images`` serves its
+#: files.
+SATELLITE, IMAGES = "satellite-images", "http://images:8000/sentinel-cogs"
 
 #: The counters of a report that a record keeps for each process, the name it has there, and what divides it.
 _COUNTERS = {
@@ -35,10 +43,23 @@ _COUNTERS = {
 
 
 def main() -> None:
-    folder, test = sys.argv[1], sys.argv[2]
-    daemons = [
-        (host, int(port)) for host, _, port in (daemon.rpartition(":") for daemon in sys.argv[3:])
-    ]
+    folder, test, daemons = sys.argv[1], sys.argv[2], sys.argv[3:]
+    run = satellite if test == SATELLITE else sums
+    seconds, differs, report = run(folder, test, daemons)
+    record = {
+        "test": test,
+        "pods": 1 + len(daemons),
+        "seconds": round(seconds, 4),
+        "difference": differs,
+        "telemetry": facts(report),
+    }
+    print(json.dumps(record), flush=True)
+
+
+def sums(folder: str, test: str, daemons: list[str]) -> tuple[float, str | None, dict[str, Any]]:
+    """The sum and the count of ``value`` by ``key`` over the input that ``generate.py`` wrote for a test, which
+    the daemons must have under the same ``folder``. Returns the seconds from the call to the finished table, the
+    difference of the table from the expected one, and the report of the run."""
     value = col("value")
     totals = (
         nt.read_parquet(f"{folder}/{test}/input")
@@ -48,18 +69,51 @@ def main() -> None:
     registry = nt.RecorderRegistry()
     options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
     if daemons:
-        options["daemons"] = daemons
+        named = (daemon.rpartition(":") for daemon in daemons)
+        options["daemons"] = [(host, int(port)) for host, _, port in named]
     start = time.perf_counter()
     result = totals.collect(**options)
     seconds = time.perf_counter() - start
-    record = {
-        "test": test,
-        "pods": 1 + len(daemons),
-        "seconds": round(seconds, 4),
-        "difference": difference(result, pq.read_table(f"{folder}/{test}/expected.parquet")),
-        "telemetry": facts(registry.report().to_dict()),
+    expected = pq.read_table(f"{folder}/{test}/expected.parquet")
+    return seconds, difference(result, expected), registry.report().to_dict()
+
+
+def satellite(
+    folder: str, test: str, daemons: list[str]
+) -> tuple[float, str | None, dict[str, Any]]:
+    """The job of ``benchmarks/targets/season`` on the images that the pod ``images`` serves, with the program,
+    the manifest and the reference that ``run.py`` put in ``folder/satellite``. Returns the seconds of the
+    program's ``main``, which makes the raster of the fields, plans, runs and writes both outputs; the difference
+    of the outputs from the reference; and the report of the run."""
+    home = pathlib.Path(folder) / "satellite"
+    out = home / "out"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    os.environ |= {
+        "SEASON_MANIFEST": str(home / "manifest.json"),
+        "SEASON_BASE_URL": IMAGES,
+        "SEASON_OUT": str(out),
+        "SEASON_THREADS": str(THREADS),
+        # MEMORY in bytes, which is how the program takes it.
+        "SEASON_MEMORY_LIMIT": "1500000000",
+        "SEASON_REPORT": "1",
     }
-    print(json.dumps(record), flush=True)
+    if daemons:
+        os.environ["SEASON_DAEMONS"] = ",".join(daemons)
+    # Neither is in the image: `run.py` copied them to this pod, with the numpy and zarr that they import.
+    sys.path.insert(0, str(home / "program"))
+    import compare
+    import engine_job
+
+    printed = io.StringIO()
+    start = time.perf_counter()
+    with contextlib.redirect_stdout(printed):
+        engine_job.main()
+    seconds = time.perf_counter() - start
+    scenes = json.loads((home / "manifest.json").read_text())["scenes"]
+    differs = compare.difference(out, home / "reference", sorted({s["month"] for s in scenes}))
+    shutil.rmtree(out)
+    return seconds, differs, json.loads(printed.getvalue())
 
 
 def difference(result: pa.Table, expected: pa.Table) -> str | None:

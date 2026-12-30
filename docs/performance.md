@@ -41,7 +41,7 @@ threads spread over that process and daemons of the same machine, where the daem
 [Deployment](deployment.md#several-machines) says, and time `nautilus run` with and without `--daemons`.
 
 The nearest thing that has been measured is what a run gains from more pods of a Kubernetes cluster with one CPU
-each: `benchmarks/cluster/README.md` has four tests of it, and their times on a kind cluster, whose nodes all
+each: `benchmarks/cluster/README.md` has five tests of it, and their times on a kind cluster, whose nodes all
 share one machine.
 
 ## Run the benchmarks
