@@ -1,0 +1,137 @@
+# The pods of the cluster tests: one that calls and three worker daemons. `run.py` applies this to its namespace, after
+# it has made the secret that the pods share, and puts the image in.
+#
+# Keep the pods alike, with one CPU each and one thread in its process: the tests compare the times of a run on
+# different numbers of pods. The limit of 1500MB that the daemons get here is the one that `job.py` gives the pod that
+# calls.
+
+# Gives each daemon a name that stays, daemon-N.daemons, at which the calling pod dials it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daemons
+spec:
+  clusterIP: None
+  # The name of a daemon resolves also while a probe finds it too busy to answer.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: nautilus-tests
+    app.kubernetes.io/component: daemon
+  ports:
+    - name: control
+      port: 9000
+      targetPort: control
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: daemon
+spec:
+  serviceName: daemons
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nautilus-tests
+      app.kubernetes.io/component: daemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nautilus-tests
+        app.kubernetes.io/component: daemon
+    spec:
+      terminationGracePeriodSeconds: 5
+      affinity:
+        # On a node of its own where there are enough nodes, so that what the pods send each other crosses between
+        # nodes. Not required: the tests also run on a cluster of one node.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: nautilus-tests
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: daemon
+          image: nautilus:tests
+          imagePullPolicy: IfNotPresent
+          args:
+            ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--threads", "1", "--memory", "1500MB"]
+          ports:
+            - name: control
+              containerPort: 9000
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NAUTILUS_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nautilus-cluster-secret
+                  key: secret
+          readinessProbe:
+            tcpSocket:
+              port: control
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            # Requests equal to limits, so that the pod is never evicted for another during a run.
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+      volumes:
+        # Each pod has a copy of the inputs of its own, which `generate.py` writes there. It goes with the pod.
+        - name: data
+          emptyDir: {}
+---
+# The pod that calls. It only waits: `run.py` starts each run in it. Placed, sized and equipped as a daemon is.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: caller
+  labels:
+    app.kubernetes.io/name: nautilus-tests
+    app.kubernetes.io/component: caller
+spec:
+  terminationGracePeriodSeconds: 2
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: nautilus-tests
+            topologyKey: kubernetes.io/hostname
+  containers:
+    - name: caller
+      image: nautilus:tests
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      env:
+        - name: NAUTILUS_CLUSTER_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: nautilus-cluster-secret
+              key: secret
+      volumeMounts:
+        - name: data
+          mountPath: /data
+      resources:
+        requests:
+          cpu: "1"
+          memory: 2Gi
+        limits:
+          cpu: "1"
+          memory: 2Gi
+  volumes:
+    - name: data
+      emptyDir: {}

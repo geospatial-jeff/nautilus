@@ -127,8 +127,9 @@ this step for a later session, and took up item 6 on 2026-12-30. Nobody builds t
      attaches later", has a row for what removes each of the three.
    - **A run that outlives a lost process, and state that can be divided anew among more instances.** Both need saved
      state, which is item 1.
-   - **The benchmarks of scaling out.** `main` measured them with its own processes on one machine. Here they need
-     two machines, because the processes of one machine share its cores and its disk.
+   - **The benchmarks of scaling out on several machines.** `benchmarks/cluster/` measures what pods with one CPU
+     each gain, on a kind cluster whose nodes share one machine. What a second machine gains needs one, because the
+     processes of one machine share its caches and its disk.
    - **Found in review and left as it is,** because each fails with a message or costs memory, and none gives a
      wrong output:
      - A daemon that no process sends anything still sets aside 64 MiB for what the others send.
