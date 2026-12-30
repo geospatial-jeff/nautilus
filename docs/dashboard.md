@@ -2,12 +2,17 @@
 
 `nautilus dashboard <pipeline>` runs a pipeline and serves a live telemetry dashboard over HTTP: one page
 that refreshes as the run proceeds. Point it at a job to answer one question while it is still running —
-**where is the time going?** For the command's options (`--port`, `--host`, telemetry tier), see the
+**where is the time going?** For the command's options (`--port`, `--host`, `--daemons`, telemetry tier), see the
 [CLI reference](cli-reference.md#dashboard).
 
 The dashboard reports measured numbers and stops there — it never labels a stage "slow" or a run
 "healthy." Reading the panels is the analysis, and that part is yours. Here is what each one is telling you.
 Each underlying metric is defined in the [telemetry reference](telemetry-reference.md).
+
+With `--daemons` the run is divided among the process of the command and worker daemons, and the page shows all of
+them. The process of the command is called `local`, and a daemon `worker-<i>@<host>`, by its place in `--daemons`
+and the host that it advertises. A daemon sends its figures twice a second, so they can be half a second older than
+those of `local`, and it is on the page once the first have arrived.
 
 ## Progress
 
@@ -25,23 +30,40 @@ those that every stage has finished, and those under way.
 - **splits held back for memory** is how long the next split had to wait for that. If it grows while threads
   have nothing to do, the memory limit sets the pace.
 
+In a run on several processes each figure is the sum over them, and so is the memory limit. A group whose splits lie
+in several processes closes once in each of them and once more in the process that merges it, so **groups closed**
+counts it that often. Two cards more show the traffic between the processes:
+
+- **sent to other processes** is what they have written to their connections: the state of the groups that another
+  process merges, and the compressed results on their way to `local`, which writes the outputs.
+- **sent and not yet taken in** is the part of it that the receivers have not taken in. It stays reserved under
+  the memory limit of the sender. If it stays high while splits are held back for memory, a receiver sets the pace.
+
 ## Hardware
 
 What the process uses — CPU%, resident memory, open files and threads — and the CPU, memory and network of its host,
 each with a rolling sparkline. The process counts 100% per core, the host 100% for all cores together. This panel needs
 `psutil`, which the extra `nautilus[system]` installs.
 
+A run on several processes shows one line per process: its CPU%, resident memory, threads and open files, and the CPU
+and memory of its host. **Click a line** to open the cards of that process; the link above them leads back to the
+lines. A process without `psutil` has no line.
+
 ## Operators
 
-One row per stage of the engine, over all its instances. Read a row across:
+One row per stage of the engine, over all its instances. In a run on several processes a stage has one row for each
+process, and the **process** column names it. Such a run has one stage more, **merge**, which puts together the groups
+whose splits lie in several processes; a process that merges no group has no row for it. Read a row across:
 
 - **rows in → rows out** shows where the data shrinks: at the scan by a filter, or by sums that it holds itself.
+  The encode stage of a worker daemon sends its results to the encode stage of `local`, where they count as rows in
+  once more.
 - **busy µs vs busiest µs** compares the time of all instances together with that of the one that worked
   most. A busiest instance near the wall time of the run gates its stage: more threads cannot make that
   stage faster.
 - **file read µs** is the time the scan read local files, which is not in its busy time.
-- **queue** is the most that ever waited before the stage. The queues have no limit; follow a long one to the
-  stage behind it.
+- **queue** is the most that ever waited before the stage in that process. The queues have no limit; follow a long
+  one to the stage behind it.
 - **p50 / p99 µs** are processing times per payload; a wide gap is a few slow payloads, not a uniformly slow
   stage.
 
@@ -61,7 +83,8 @@ thickens with the rows it has carried, and its stroke turns amber as payloads wa
 
 - **collapsed** — one node per stage.
 - **instances** — every stage expanded into its instances. Each box carries that instance's live rate, so uneven
-  work reads at a glance as one box outpacing its siblings.
+  work reads at a glance as one box outpacing its siblings. In a run on several processes a box names its process,
+  and the lines join the instances of one process: what goes from one process to another has no line.
 
 ## Plan
 
@@ -74,6 +97,10 @@ exception. The command prints the error at once and keeps serving the final repo
 far the run came; Ctrl-C ends it. With `--no-linger` it ends with the run. The exit code is not zero in either case.
 
 With `--telemetry off` nothing is recorded that the page could show, so the command prints the error and ends.
+
+In a run on several processes an error ends the part of every process, and each reports it. So the panel has one line
+per process, with the name of the process in front. A process that was told the error of another one says
+`run · runtime`, and its message begins with the name of the process that the error comes from.
 
 ## A saved report
 

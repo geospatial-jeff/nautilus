@@ -1,24 +1,32 @@
 // Owner: package 2 (Python API and binding).
 //! `nautilus._native`: what Python calls. A plan goes in as a JSON document with its constants, and tables come out.
-//! What the run did is in the [`RecorderRegistry`] that goes in with it.
+//! What the run did is in the [`RecorderRegistry`] that goes in with it. [`serve`] makes the process a daemon, which
+//! takes part in the runs of the processes that name its address.
 //!
 //! What must hold here: **no Python code runs between the start of a plan and its result.** The interpreter lock is
 //! released for the whole run. The calling thread takes it back a few times a second only to look for Ctrl-C, which
 //! runs no Python code unless there was one. Another Python thread can take a snapshot meanwhile, for which the threads
 //! of the run do not wait.
 //!
+//! A daemon keeps the rule with one exception. The lock is released for as long as it serves, and its part of a run
+//! calls nothing of Python. But [`serve`] is given two Python functions: one is called before the first run, the other
+//! during a run each time the daemon sends what it has recorded, on a thread that neither reads nor computes.
+//!
 //! This is the only crate that knows Python, and the one that sets the allocator.
 
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
 use nautilus_core::{Error, ErrorKind, Native, Result};
-use nautilus_engine::Options;
-use nautilus_engine::telemetry::{HistogramData, InstanceSnapshot, Labels as SeriesLabels, Tier, Value};
+use nautilus_engine::figures::{self, Figures, Others};
+use nautilus_engine::telemetry::Tier;
+use nautilus_engine::{Cluster, Daemon, Options, Security, TlsFiles};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -28,16 +36,25 @@ use pyo3_arrow::PyTable;
 #[global_allocator]
 static ALLOCATOR: nautilus_runtime::allocator::Allocator = nautilus_runtime::allocator::Allocator;
 
+pyo3::create_exception!(
+    nautilus._native,
+    WorkerCrashed,
+    PyRuntimeError,
+    "Another process of the run is gone or cannot be reached any more: a hard crash or a lost connection. An error \
+     that a process reports itself is raised as its own exception instead."
+);
+
 /// The functions of `nautilus._native`. Their types are in `src/nautilus/_native.pyi`.
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Raster, RecorderRegistry, explain, raster, run};
+    use super::{Raster, RecorderRegistry, WorkerCrashed, explain, healthcheck, raster, run, serve};
 }
 
 /// Runs a plan and returns when its outputs are complete, with the table of each output that is collected.
 #[pyfunction]
-#[pyo3(signature = (document, constants, threads, memory, registry))]
+#[pyo3(signature = (document, constants, threads, memory, registry, daemons = None, secret = None, tls = None))]
+#[allow(clippy::too_many_arguments)]
 fn run(
     py: Python<'_>,
     document: &str,
@@ -45,12 +62,19 @@ fn run(
     threads: Option<usize>,
     memory: Option<u64>,
     registry: &Bound<'_, RecorderRegistry>,
+    daemons: Option<Vec<(String, u16)>>,
+    secret: Option<Vec<u8>>,
+    tls: Option<(PathBuf, PathBuf, PathBuf)>,
 ) -> PyResult<Vec<Option<PyTable>>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let (options, RecorderRegistry { recorders, cancelled }) = (Options { threads, memory }, registry.get());
+    let (options, RecorderRegistry { recorders, others, cancelled }) = (Options { threads, memory }, registry.get());
+    let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: others.clone() });
     let tables = without_lock(py, |signalled| {
         let mut cancel = || cancelled.load(Relaxed) || signalled();
-        nautilus_engine::run(document, &constants, options, recorders, &mut cancel)
+        match cluster {
+            Some(cluster) => nautilus_engine::run_on(document, &constants, options, &cluster, recorders, &mut cancel),
+            None => nautilus_engine::run(document, &constants, options, recorders, &mut cancel),
+        }
     })?;
     let table = |table: Option<RecordBatch>| {
         table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
@@ -62,6 +86,9 @@ fn run(
 #[pyclass(frozen, module = "nautilus._native")]
 struct RecorderRegistry {
     recorders: Arc<nautilus_engine::RecorderRegistry>,
+    /// What the daemons of the run have recorded. The engine puts the figures of each here as they arrive, and
+    /// nothing in a run on one process.
+    others: Arc<Others>,
     /// Kept beside the recorders, because the engine never reads those to decide something.
     cancelled: AtomicBool,
 }
@@ -74,7 +101,7 @@ impl RecorderRegistry {
         let known = Tier::from_number(tier);
         let tier = known.ok_or_else(|| PyValueError::new_err(format!("tier: expected 0 to 3, not {tier}")))?;
         let recorders = nautilus_engine::RecorderRegistry::new(tier, event_log_capacity);
-        Ok(RecorderRegistry { recorders, cancelled: AtomicBool::new(false) })
+        Ok(RecorderRegistry { recorders, others: Arc::default(), cancelled: AtomicBool::new(false) })
     }
 
     fn cancel(&self) {
@@ -82,69 +109,78 @@ impl RecorderRegistry {
     }
 
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let snapshot = py.detach(|| self.recorders.snapshot());
+        let (snapshot, local, others) = py.detach(|| {
+            let snapshot = self.recorders.snapshot();
+            // In the form in which the daemons send theirs, so that the same code writes the rows of every process.
+            let local = Figures::of(&snapshot, "local");
+            (snapshot, local, self.others.read())
+        });
+        let all = || std::iter::once(&local).chain(&others);
         let about = PyDict::new(py);
         about.set_item("status", snapshot.status.name())?;
         about.set_item("started_at_micros", snapshot.started_at_micros)?;
         about.set_item("wall_micros", snapshot.wall_micros)?;
-        about.set_item("threads", snapshot.threads)?;
-        about.set_item("cores", snapshot.cores)?;
-        about.set_item("memory_limit_bytes", snapshot.memory_limit_bytes)?;
+        about.set_item("threads", all().map(|of| of.threads).sum::<u64>())?;
+        about.set_item("cores", all().map(|of| of.cores).sum::<u64>())?;
+        about.set_item("memory_limit_bytes", all().map(|of| of.memory_limit_bytes).sum::<u64>())?;
         about.set_item("outputs", snapshot.outputs)?;
         about.set_item("plan", snapshot.plan)?;
-        let instances = snapshot.instances.iter().map(|instance| describe(py, instance));
-        about.set_item("instances", instances.collect::<PyResult<Vec<_>>>()?)?;
-        let events = snapshot.events.into_iter().map(|event| {
-            let fields = PyDict::new(py);
-            for (name, value) in event.fields {
-                match value {
-                    Value::Number(number) => fields.set_item(name, number)?,
-                    Value::Text(text) => fields.set_item(name, text)?,
-                }
+        let mut instances = Vec::new();
+        for of in all() {
+            for row in &of.instances {
+                instances.push(describe(py, row, &of.node)?);
             }
-            let about = PyDict::new(py);
-            about.set_item("seq", event.seq)?;
-            about.set_item("at_micros", event.at_micros)?;
-            about.set_item("operator_id", event.operator_id)?;
-            about.set_item("name", event.name)?;
-            about.set_item("fields", fields)?;
-            Ok(about)
-        });
+        }
+        about.set_item("instances", instances)?;
+        // Beside each event the process that it comes from, if that is a daemon.
+        let mut events: Vec<(_, Option<&str>)> = local.events.iter().map(|event| (event, None)).collect();
+        for of in &others {
+            events.extend(of.events.iter().map(|event| (event, Some(of.node.as_str()))));
+        }
+        // Only with daemons: the events of one process are in this order already. Events with equal keys stay in the
+        // order of their processes, because the sort is stable.
+        if !others.is_empty() {
+            events.sort_by_key(|(event, _)| (event.at_micros, event.seq));
+        }
+        let events = events.into_iter().map(|(event, node)| occurrence(py, event, node));
         about.set_item("events", events.collect::<PyResult<Vec<_>>>()?)?;
-        about.set_item("events_dropped", snapshot.events_dropped)?;
+        about.set_item("events_dropped", all().map(|of| of.events_dropped).sum::<u64>())?;
         Ok(about)
     }
 }
 
-/// The recorder of one instance, in the form of `nautilus.telemetry.model.InstanceSnapshot`.
-fn describe<'py>(py: Python<'py>, instance: &InstanceSnapshot) -> PyResult<Bound<'py, PyDict>> {
-    let key = |name: &'static str, labels: &SeriesLabels| (name, PyTuple::new(py, labels)?).into_pyobject(py);
+/// A row of the figures of the process `node`, in the form of `nautilus.telemetry.model.InstanceSnapshot`.
+fn describe<'py>(py: Python<'py>, row: &figures::Row, node: &str) -> PyResult<Bound<'py, PyDict>> {
     let (counters, gauges, histograms) = (PyDict::new(py), PyDict::new(py), PyDict::new(py));
-    for (name, labels, value) in &instance.counters {
-        counters.set_item(key(name, labels)?, value)?;
+    for (name, labels, value) in &row.counters {
+        counters.set_item(series(py, name, labels)?, value)?;
     }
-    for (name, labels, of) in &instance.gauges {
-        gauges.set_item(key(name, labels)?, (of.last, of.min, of.max))?;
+    for (name, labels, [last, min, max]) in &row.gauges {
+        gauges.set_item(series(py, name, labels)?, (last, min, max))?;
     }
-    for (name, labels, of) in &instance.histograms {
-        histograms.set_item(key(name, labels)?, distribution(py, of)?)?;
+    for (name, labels, of) in &row.histograms {
+        histograms.set_item(series(py, name, labels)?, distribution(py, of)?)?;
     }
     let about = PyDict::new(py);
-    about.set_item("operator_id", instance.operator_id)?;
-    about.set_item("op_class", instance.op_class)?;
-    about.set_item("kind", instance.kind)?;
-    about.set_item("subtask_index", instance.subtask_index)?;
-    // The engine runs in one process, whose name this is on `main` too.
-    about.set_item("node", "local")?;
+    about.set_item("operator_id", &row.operator_id)?;
+    about.set_item("op_class", &row.op_class)?;
+    about.set_item("kind", &row.kind)?;
+    about.set_item("subtask_index", row.subtask_index)?;
+    about.set_item("node", node)?;
     about.set_item("counters", counters)?;
     about.set_item("gauges", gauges)?;
     about.set_item("histograms", histograms)?;
     Ok(about)
 }
 
-fn distribution<'py>(py: Python<'py>, of: &HistogramData) -> PyResult<Bound<'py, PyDict>> {
+/// What names a series in its row: the metric and the labels.
+fn series<'py>(py: Python<'py>, name: &str, labels: &[(String, String)]) -> PyResult<Bound<'py, PyTuple>> {
+    (name, PyTuple::new(py, labels)?).into_pyobject(py)
+}
+
+fn distribution<'py>(py: Python<'py>, of: &figures::Buckets) -> PyResult<Bound<'py, PyDict>> {
     let about = PyDict::new(py);
-    about.set_item("boundaries", PyTuple::new(py, of.boundaries)?)?;
+    about.set_item("boundaries", PyTuple::new(py, &of.boundaries)?)?;
     about.set_item("buckets", PyTuple::new(py, &of.buckets)?)?;
     about.set_item("count", of.count)?;
     about.set_item("sum", of.sum)?;
@@ -153,19 +189,141 @@ fn distribution<'py>(py: Python<'py>, of: &HistogramData) -> PyResult<Bound<'py,
     Ok(about)
 }
 
+/// An event in the form of `nautilus.telemetry.model.EventRecord`. `node` is the daemon that recorded it and becomes a
+/// field of the event; `None` for an event of this process, whose fields stay as they are.
+fn occurrence<'py>(py: Python<'py>, event: &figures::Event, node: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
+    let fields = PyDict::new(py);
+    for (name, value) in &event.fields {
+        match value {
+            figures::Field::Int(number) => fields.set_item(name, number)?,
+            figures::Field::Text(text) => fields.set_item(name, text)?,
+        }
+    }
+    if let Some(node) = node {
+        fields.set_item("node", node)?;
+    }
+    let about = PyDict::new(py);
+    about.set_item("seq", event.seq)?;
+    about.set_item("at_micros", event.at_micros)?;
+    about.set_item("operator_id", &event.operator_id)?;
+    about.set_item("name", &event.name)?;
+    about.set_item("fields", fields)?;
+    Ok(about)
+}
+
 /// What the planner decides for a plan.
 #[pyfunction]
-#[pyo3(signature = (document, constants, threads, memory))]
+#[pyo3(signature = (document, constants, threads, memory, daemons = None, secret = None, tls = None))]
+#[allow(clippy::too_many_arguments)]
 fn explain(
     py: Python<'_>,
     document: &str,
     constants: Vec<Bound<'_, PyAny>>,
     threads: Option<usize>,
     memory: Option<u64>,
+    daemons: Option<Vec<(String, u16)>>,
+    secret: Option<Vec<u8>>,
+    tls: Option<(PathBuf, PathBuf, PathBuf)>,
 ) -> PyResult<String> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let options = Options { threads, memory };
-    without_lock(py, |cancel| nautilus_engine::explain_with_cancel(document, &constants, options, cancel))
+    // Nobody reads the figures of an `explain`, which starts nothing on the daemons.
+    let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: Arc::default() });
+    without_lock(py, |cancel| match cluster {
+        Some(cluster) => nautilus_engine::explain_on(document, &constants, options, &cluster, cancel),
+        None => nautilus_engine::explain_with_cancel(document, &constants, options, cancel),
+    })
+}
+
+/// Serves the runs of other processes until a signal handler raises. `src/nautilus/_native.pyi` has the contract.
+#[pyfunction]
+#[pyo3(signature = (
+    listen_host, listen_port, bind, advertise, threads, memory, secret, tls, sample = None, on_bound = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    py: Python<'_>,
+    listen_host: String,
+    listen_port: u16,
+    bind: String,
+    advertise: String,
+    threads: Option<usize>,
+    memory: Option<u64>,
+    secret: Option<Vec<u8>>,
+    tls: Option<(PathBuf, PathBuf, PathBuf)>,
+    sample: Option<Py<PyAny>>,
+    on_bound: Option<Py<PyAny>>,
+) -> PyResult<()> {
+    // The engine calls `on_bound` and has nobody to raise to. What the function raises is kept here: it stops the
+    // daemon, and is raised when the daemon has stopped.
+    let raised = Arc::new(Mutex::new(None::<PyErr>));
+    let daemon = Daemon {
+        listen: (listen_host, listen_port),
+        bind,
+        advertise,
+        options: Options { threads, memory },
+        security: security(secret, tls),
+        sample: sample.map(sampler),
+        on_bound: on_bound.map(|on_bound| announcer(on_bound, raised.clone())),
+    };
+    let outcome = without_lock(py, |signalled| {
+        let mut stop = || signalled() || lock(&raised).is_some();
+        nautilus_engine::serve(daemon, &mut stop)
+    });
+    let of_on_bound = lock(&raised).take();
+    match of_on_bound {
+        Some(error) => Err(error),
+        None => outcome,
+    }
+}
+
+/// Makes [`Daemon::sample`] of the Python function: what it returns, or `None` if it raises or the interpreter is
+/// shutting down. The first exception is shown as Python shows one that nobody can catch. Later ones are not shown,
+/// because the function is called again and again and a fault in it would repeat each time.
+fn sampler(sample: Py<PyAny>) -> Box<dyn Fn() -> Option<String> + Send + Sync> {
+    let shown = AtomicBool::new(false);
+    Box::new(move || {
+        // Not `attach`: this thread is the engine's and can outlive the interpreter, and a thread that attaches to an
+        // interpreter that is shutting down never comes back.
+        let row = Python::try_attach(|py| {
+            let row = sample.call0(py).and_then(|row| row.extract::<Option<String>>(py));
+            row.unwrap_or_else(|error| {
+                if !shown.swap(true, Relaxed) {
+                    error.write_unraisable(py, Some(sample.bind(py)));
+                }
+                None
+            })
+        });
+        row.flatten()
+    })
+}
+
+/// Makes [`Daemon::on_bound`] of the Python function. What the function raises goes into `raised`.
+fn announcer(on_bound: Py<PyAny>, raised: Arc<Mutex<Option<PyErr>>>) -> Box<dyn FnOnce(u16) + Send> {
+    Box::new(move |port| {
+        // Not `attach`, for the reason given in `sampler`.
+        let outcome = Python::try_attach(|py| on_bound.call1(py, (port,)).err());
+        *lock(&raised) = outcome.flatten();
+    })
+}
+
+/// A thread that panicked with this lock wrote nothing or all of it, so what is behind it is whole.
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a daemon accepts connections at this address. `src/nautilus/_native.pyi` has the contract.
+#[pyfunction]
+#[pyo3(signature = (host, port, timeout = 2.0))]
+fn healthcheck(py: Python<'_>, host: &str, port: u16, timeout: f64) -> PyResult<bool> {
+    let patience = Duration::try_from_secs_f64(timeout)
+        .map_err(|_| PyValueError::new_err(format!("timeout: expected seconds from 0, not {timeout}")))?;
+    Ok(py.detach(|| nautilus_engine::healthcheck(host, port, patience)))
+}
+
+/// The cluster secret and the files of the certificate, the key and the CA, as the engine takes them.
+fn security(secret: Option<Vec<u8>>, tls: Option<(PathBuf, PathBuf, PathBuf)>) -> Security {
+    Security { secret, tls: tls.map(|(cert, key, ca)| TlsFiles { cert, key, ca }) }
 }
 
 /// A raster of labels in the engine's form. It holds no reference to the array it was made from.
@@ -232,7 +390,11 @@ fn without_lock<T: Send>(
     let (outcome, signal) = py.detach(|| {
         let mut signal = None;
         let outcome = work(&mut || {
-            signal = Python::attach(|py| py.check_signals()).err();
+            // Not once more after an exception: looking takes it from the interpreter, so the next look would find
+            // none and lose this one.
+            if signal.is_none() {
+                signal = Python::attach(|py| py.check_signals()).err();
+            }
             signal.is_some()
         });
         (outcome, signal)
@@ -252,5 +414,6 @@ fn exception(error: Error) -> PyErr {
         ErrorKind::Io => PyOSError::new_err(message),
         ErrorKind::Memory => PyMemoryError::new_err(message),
         ErrorKind::Cancelled | ErrorKind::Internal => PyRuntimeError::new_err(message),
+        ErrorKind::Lost => WorkerCrashed::new_err(message),
     }
 }

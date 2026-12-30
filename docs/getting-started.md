@@ -88,8 +88,18 @@ The same pipeline runs on more or fewer threads by passing `threads` — the res
     ```
 
 Without `threads` there is one per core. All threads belong to one process and share its memory, so a script
-needs no `if __name__ == "__main__":`. The native engine does not run across several processes or machines;
-[Deployment](deployment.md) says how to run it in a container or on Kubernetes.
+needs no `if __name__ == "__main__":`.
+
+The cores of other machines are one more argument. Start a worker daemon on each machine with `nautilus worker`,
+and name the daemons in `daemons`:
+
+```
+stations.agg(mean=col("temperature").mean()).collect(daemons=[("worker-0", 9000), ("worker-1", 9000)])
+```
+
+The run is then divided among your process and the daemons, each reads a share of the input, and the result is
+the same. [Deployment](deployment.md) says what the machines of such a run need, and how to run nautilus in a
+container or on Kubernetes.
 
 ## See what it did
 

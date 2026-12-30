@@ -155,7 +155,7 @@ pub type Labels = Vec<(&'static str, String)>;
 /// All that one recorder has, at one moment.
 #[derive(Clone, Debug, Default)]
 pub struct InstanceSnapshot {
-    /// The name of the stage, or `run` or `store`.
+    /// The name of the stage, or `run`, `store` or `transport`.
     pub operator_id: &'static str,
     /// What does the work, as the code calls it.
     pub op_class: &'static str,
@@ -175,6 +175,10 @@ impl InstanceSnapshot {
     /// Adds a counter that is there from the start.
     pub fn count(&mut self, name: &'static str, value: u64) {
         self.counters.push((name, vec![], value));
+    }
+    /// Adds a counter with labels, also while it is 0. The labels must be in the order of their names.
+    pub fn count_with(&mut self, name: &'static str, labels: &[(&'static str, &str)], value: u64) {
+        self.counters.push((name, owned(labels), value));
     }
     /// Adds a counter that is left out as long as it is 0, because not every recorder has a use for it.
     pub fn count_if_any(&mut self, name: &'static str, labels: &[(&'static str, &str)], value: u64) {
@@ -231,7 +235,7 @@ pub struct EventRecord {
     pub seq: u64,
     /// Microseconds since 1970.
     pub at_micros: u64,
-    /// What it happened to: a stage, `run` or `store`.
+    /// What it happened to: a stage, `run`, `store` or `transport`.
     pub operator_id: &'static str,
     /// What happened.
     pub name: &'static str,
@@ -265,6 +269,10 @@ impl EventLog {
     /// The tier up to which it takes events.
     pub fn tier(&self) -> Tier {
         self.tier
+    }
+    /// How many events it keeps.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
     /// Microseconds since 1970.
     pub fn now_micros(&self) -> u64 {

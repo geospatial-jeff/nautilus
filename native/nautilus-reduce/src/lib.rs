@@ -26,7 +26,8 @@ use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::take;
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Place, ReductionSpec};
 use nautilus_core::{
-    Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, State, Strip, ValueType, Values,
+    BlockId, Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, State, Strip, ValueType,
+    Values,
 };
 
 use kernels::{Kept, Run, Slots};
@@ -383,6 +384,14 @@ impl Fold {
         Ok(state.group as usize)
     }
 
+    /// What [`State::block`] is for the states of this place.
+    fn block(&self) -> Option<BlockId> {
+        match self.place {
+            Place::Whole => None,
+            Place::Block(block) => Some(block),
+        }
+    }
+
     /// The rows of one group: its slots that have any, with their keys.
     fn table(&self, group: u32, parts: Vec<Values<'static>>) -> Result<RecordBatch> {
         let schema = self.spec.table_schema().ok_or_else(|| Error::internal("cells are not rows"))?;
@@ -532,10 +541,7 @@ impl Reduction for Fold {
     }
 
     fn close(&mut self, mark: Rank) -> Result<Vec<State>> {
-        let block = match self.place {
-            Place::Whole => None,
-            Place::Block(block) => Some(block),
-        };
+        let block = self.block();
         let closing =
             self.groups.iter_mut().zip(self.closes.iter()).enumerate().filter(|(_, (_, rank))| **rank <= mark);
         let states = closing.filter_map(|(group, (parts, _))| {
@@ -544,6 +550,12 @@ impl Reduction for Fold {
         let states: Vec<_> = states.collect();
         self.open -= states.len() as u64;
         Ok(states)
+    }
+
+    fn take(&mut self, group: u32) -> Option<State> {
+        let columns = self.groups.get_mut(group as usize)?.take()?;
+        self.open -= 1;
+        Some(State { group, block: self.block(), columns, lease: Lease::none() })
     }
 
     fn finish(&self, state: State) -> Result<ResultPart> {
@@ -567,7 +579,7 @@ impl Reduction for Fold {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nautilus_core::physical::Labels;
+    use nautilus_core::physical::{Labels, NEVER};
     use nautilus_core::{Axis, BlockGrid, Chunk, ErrorKind};
 
     fn aggregate(function: Function, result: ValueType) -> Aggregate {
@@ -622,6 +634,54 @@ mod tests {
                 let state = full().close(1).unwrap().remove(0);
                 fails(full().merge(state));
             }
+        }
+    }
+
+    /// What a merger of several processes does: no group has a closing rank, the parts of a group arrive between
+    /// those of others, and each group leaves by its number.
+    #[test]
+    fn a_group_is_taken_out_by_its_number_whatever_its_closing_rank() {
+        for (keys, place) in [(&cells()[..], Place::Block(0)), (&[], Place::Whole)] {
+            let one = spec(keys, aggregate(Function::Sum, ValueType::Int64), ValueType::Int64);
+            // Three items, each a group of its own.
+            let spec = Arc::new(ReductionSpec { group_of_item: vec![0, 1, 2].into(), groups: 3, ..(*one).clone() });
+            let fold = |into: &mut dyn Reduction, item: u32, value: i64| {
+                let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
+                let chunk = Chunk { item, block: 0, offset, shape, selected: None, columns: vec![] };
+                let columns = [value, 0].map(|value| Column::dense(Values::Int64(vec![value; 4].into()), 2));
+                into.update(&Strip { chunk: &chunk, cells: 0..4, selected: None, columns: &columns }).unwrap();
+            };
+            // The state of one item, as the process that folded it sends it.
+            let part = |item: u32, value: i64| {
+                let mut folded = build(&spec, place, vec![1, 2, 3].into()).unwrap();
+                fold(&mut *folded, item, value);
+                folded.close(3).unwrap().remove(0)
+            };
+            let bytes = |state: &State| state.columns.iter().map(|part| part.as_bytes().to_vec()).collect::<Vec<_>>();
+
+            let mut merger = build(&spec, place, vec![NEVER; 3].into()).unwrap();
+            assert!(merger.take(0).is_none(), "nothing was merged yet");
+            for (item, value) in [(2, 5), (0, 1), (2, 7), (0, 2)] {
+                merger.merge(part(item, value)).unwrap();
+            }
+            let held = merger.state_bytes();
+            assert!(held > 0 && merger.close(NEVER - 1).unwrap().is_empty(), "no mark closes a group of a merger");
+            assert!(merger.take(1).is_none() && merger.take(3).is_none(), "a group without a part, and no group");
+
+            let taken = merger.take(2).unwrap();
+            let block = if let Place::Block(block) = place { Some(block) } else { None };
+            assert_eq!((taken.group, taken.block, taken.lease.bytes()), (2, block, 0));
+            assert_eq!(merger.state_bytes(), held / 2, "the other group stays");
+            assert!(merger.take(2).is_none(), "a group is taken out once");
+            // The same as one reduction that folded both parts itself.
+            let mut whole = build(&spec, place, vec![1, 2, 3].into()).unwrap();
+            fold(&mut *whole, 2, 5);
+            fold(&mut *whole, 2, 7);
+            assert_eq!(bytes(&taken), bytes(&whole.close(3).unwrap().remove(0)));
+            merger.finish(taken).unwrap();
+
+            assert_eq!(merger.take(0).unwrap().group, 0);
+            assert_eq!(merger.state_bytes(), 0);
         }
     }
 

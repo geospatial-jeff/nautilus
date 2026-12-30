@@ -184,7 +184,7 @@ top2  = rows.sort_by([("amount", "descending")]).slice(0, 2)
 ## Run on more or fewer threads
 
 Any computation runs on another number of threads by passing `threads` — the description is unchanged.
-Without it there is one thread per core. The engine is one process, so a script needs no `__main__` guard:
+Without it there is one thread per core. The threads belong to one process, so a script needs no `__main__` guard:
 
 ```python
 pq.write_table(pa.table({"user": [1, 2, 1], "ms": [30, 50, 70]}), "actions.parquet")
@@ -192,6 +192,24 @@ pq.write_table(pa.table({"user": [1, 2, 1], "ms": [30, 50, 70]}), "actions.parqu
 actions = nt.read_parquet("actions.parquet").group_by("user").agg(n=nt.count())
 actions.collect(threads=4, memory="2GB")   # memory limits the whole process
 # [{'user': 1, 'n': 2}, {'user': 2, 'n': 1}]
+```
+
+## Run on several machines
+
+`daemons` divides a run among your process and worker daemons, which `nautilus worker` starts on other machines.
+The description is unchanged here too, but every machine must find the input under the same path or address;
+[Deployment](deployment.md#several-machines) says what else they need. `threads` and `memory` are then those of
+your process, and each daemon keeps the ones that it was started with:
+
+```
+actions.collect(threads=4, memory="2GB", daemons=[("worker-0", 9000), ("worker-1", 9000)])
+```
+
+[`examples/two_worker.py`](https://github.com/geospatial-jeff/nautilus/blob/main/examples/two_worker.py) starts two
+daemons on your machine and runs one pipeline on the three processes:
+
+```
+python examples/two_worker.py
 ```
 
 For every verb and its arguments, see the [DSL reference](dsl-reference.md).

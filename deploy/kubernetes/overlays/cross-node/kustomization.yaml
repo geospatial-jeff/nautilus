@@ -1,0 +1,7 @@
+# Cross-node placement: one daemon per node, so that a run uses the cores of several machines.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - path: affinity.yaml

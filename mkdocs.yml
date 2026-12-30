@@ -1,5 +1,5 @@
 site_name: Nautilus
-site_description: Computes over large arrays and tables on all cores of one machine, inside a memory limit that you set.
+site_description: Computes over large arrays and tables on all cores of one machine or of several, inside a memory limit that you set.
 site_url: https://geospatial-jeff.github.io/nautilus/
 repo_url: https://github.com/geospatial-jeff/nautilus
 repo_name: geospatial-jeff/nautilus

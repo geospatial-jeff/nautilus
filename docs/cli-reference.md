@@ -1,6 +1,7 @@
 # Nautilus CLI reference
 
-The `nautilus` command-line interface runs pipelines and reads their telemetry.
+The `nautilus` command-line interface runs pipelines, reads their telemetry, and starts the worker daemons among which
+a run can be divided.
 
 <!-- Maintainers: this file mirrors src/nautilus/cli.py — update it when commands, arguments, or options change. -->
 
@@ -66,6 +67,20 @@ The `--telemetry` option accepts one of:
 | `events` | everything in `counters` plus an event per closed group, repeated request and wait for memory |
 | `full` | everything in `events` plus the bytes that the stages pass on, and an event per split |
 
+## Worker daemons
+
+A run is one process unless `--daemons` names worker daemons, which [`nautilus worker`](#worker) starts. The run is
+then divided among the process of the command and the daemons; [Deployment](deployment.md#several-machines) says what
+each machine needs. `run`, `explain` and `dashboard` take `--daemons`. They and `worker` read these variables; the
+last two rows are read by `worker` always, and by the other three only for a run with daemons:
+
+| variable | read by | meaning |
+|---|---|---|
+| `NAUTILUS_DAEMONS` | `run`, `explain`, `dashboard` | the value of `--daemons`, if the option is not given |
+| `NAUTILUS_ADVERTISE_HOST` | `worker` | the value of `--advertise`, if the option is not given |
+| `NAUTILUS_CLUSTER_SECRET` | all four | the secret that the two ends of every connection prove to each other: the secret itself, or `@/path/to/file` to read it from a file. At least 16 bytes, and the same on every machine. Without one a daemon listens only on the local machine |
+| `NAUTILUS_CLUSTER_TLS_CERT`, `NAUTILUS_CLUSTER_TLS_KEY`, `NAUTILUS_CLUSTER_TLS_CA` | all four | paths of PEM files: the certificate of this process, its key, and the authority that signed the certificates of all processes. With them every connection is encrypted and both ends show a certificate. Set all three or none, and the same choice on every machine |
+
 ## Commands
 
 ### run
@@ -83,14 +98,17 @@ nautilus run PIPELINE [options]
 | `--show` | `summary` | `summary` / `markdown` / `json` / `none` |
 | `--save PATH` | none | write the full JSON report to `PATH`; also that of a run that fails, whose error `nautilus serve` then shows |
 | `--head` | `5` | rows of pipeline output to preview: of the dataset, or of each Parquet file that was written (`0` for none) |
-| `--threads` | one per core | threads that compute |
-| `--memory` | half of the machine's memory | limit on the whole process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
+| `--threads` | one per core | threads that compute in this process |
+| `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
+| `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process, which writes the outputs |
 
 With `--show json`, stdout holds only the JSON; the preview goes to stderr. The figures of the machine and the process, such as
-CPU use, need `psutil`, which the extra `nautilus[system]` installs.
+CPU use, need `psutil`, which the extra `nautilus[system]` installs. With `--daemons` the summary has those figures for
+each process, the highest memory of any one process, and the sum of their limits.
 
 Example: `uv run nautilus run jobs:totals --show markdown --save report.json`
 With limits: `uv run nautilus run jobs:write --threads 4 --memory 2GB`
+On two daemons: `uv run nautilus run jobs:write --daemons worker-0:9000,worker-1:9000`
 
 ### explain
 
@@ -104,10 +122,42 @@ nautilus explain PIPELINE [options]
 | argument / option | default | description |
 |---|---|---|
 | `PIPELINE` | required | built-in name or `module:function` |
-| `--threads` | one per core | plan for this number of threads |
-| `--memory` | half of the machine's memory | plan for this limit |
+| `--threads` | one per core | plan for this number of threads in this process |
+| `--memory` | half of the machine's memory | plan for this limit on this process |
+| `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); plan for a run that is divided among them and this process |
+
+With `--daemons` the daemons must be running, because each is asked for its threads and its memory limit; they read
+nothing. The text then has a line per process with the splits that it would read, and the stages and the memory of
+this process.
 
 Example: `uv run nautilus explain jobs:write --memory 2GB`
+
+### worker
+
+Make this process a worker daemon: it listens, prints `listening on HOST:PORT`, and takes part in the runs that name it
+in `--daemons`, one run at a time, until it is stopped. [Deployment](deployment.md#several-machines) says what a daemon
+must be able to reach.
+
+```
+nautilus worker [options]
+```
+
+| option | default | description |
+|---|---|---|
+| `--listen` | `0.0.0.0:9000` | `HOST:PORT` that a run dials, the one to name in `--daemons`; port `0` is any free one |
+| `--advertise` | none | the host at which the other daemons of a run reach this one, or `$NAUTILUS_ADVERTISE_HOST`: its DNS name or its address in their network. Required unless `--healthcheck` is given |
+| `--bind` | `0.0.0.0` | interface of a second port, which the system picks and which the other daemons dial |
+| `--healthcheck` | none | do not start a daemon: connect to the `HOST:PORT` of one within two seconds, and exit with `0` if it accepts and `1` if not. Sends no secret |
+| `--threads` | one per core | threads that compute in this process, in every run that it takes part in |
+| `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
+
+The defaults of `--listen` and `--bind` are all interfaces, on which a daemon refuses to listen without
+`NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is to reach need no secret: give them `127.0.0.1` as the host
+of `--listen`, and in `--advertise` and `--bind`.
+
+Ctrl-C stops the daemon, and fails the run that it takes part in.
+
+Example: `uv run nautilus worker --listen 0.0.0.0:9000 --advertise worker-0 --memory 3GB`
 
 ### examples
 
@@ -176,8 +226,9 @@ nautilus dashboard PIPELINE [options]
 | `--port` | `8787` | port to serve on (`0` = OS-assigned) |
 | `--host` | `127.0.0.1` | bind host (`0.0.0.0` exposes it; needs a token) |
 | `--telemetry` | `counters` | `off` / `counters` / `events` / `full` |
-| `--threads` | one per core | threads that compute |
-| `--memory` | half of the machine's memory | limit on the whole process, in bytes or as `2GB` |
+| `--threads` | one per core | threads that compute in this process |
+| `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB` |
+| `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process, and the page shows all of them |
 | `--linger` / `--no-linger` | `--linger` | keep serving after the run, also if it failed |
 | `--max-seconds` | none | stop after the given number of seconds, also in the middle of the run |
 | `--open` / `--no-open` | `--no-open` | open the dashboard in a browser (best-effort; a no-op on a headless host) |
@@ -262,6 +313,9 @@ nautilus bench-check [options]
 | code | meaning |
 |---|---|
 | `0` | success |
-| `1` | the engine refused the pipeline, or its run failed (`run`, `explain`, `task`, `dashboard`, `bench`, `bench-check`); the message is on stderr |
-| `1` | could not bind `host:port` (`dashboard`, `serve`); could not read the report (`serve`); a regression / output change (`bench-check`); or a nondeterministic `--update` (`bench`) |
-| `2` | could not load the pipeline, which includes a mistake that a verb finds while your function runs; no baseline file exists (`bench-check`), or it cannot be read (`bench`, `bench-check`); no token for a bind host that is not the local machine (`dashboard`, `serve`); or a wrong option |
+| `1` | the engine refused the pipeline, or its run failed (`run`, `explain`, `task`, `dashboard`, `bench`, `bench-check`); the message is on stderr. With `--daemons` this includes a daemon that does not answer, refuses the run, has another secret or another version of nautilus, or is lost during the run, and certificate variables of which only some are set |
+| `1` | could not bind `host:port` (`dashboard`, `serve`, `worker`); could not read the report (`serve`); a regression / output change (`bench-check`); or a nondeterministic `--update` (`bench`) |
+| `1` | no daemon accepts at the address (`worker --healthcheck`); or a daemon could not end its part of a failed run (`worker`) |
+| `2` | could not load the pipeline, which includes a mistake that a verb finds while your function runs; no baseline file exists (`bench-check`), or it cannot be read (`bench`, `bench-check`); no token for a bind host that is not the local machine (`dashboard`, `serve`); or a wrong option, which includes a `--daemons` that is not `host:port,...` |
+| `2` | `NAUTILUS_CLUSTER_SECRET` cannot be read or has fewer than 16 bytes (`run`, `explain`, `dashboard` with `--daemons`, and `worker`) |
+| `2` | no `--advertise`, or one that names no machine; no cluster secret for an address that other machines reach; only some of the three certificate variables; or a certificate file that cannot be read or used (`worker`) |

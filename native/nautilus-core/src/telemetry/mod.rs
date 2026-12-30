@@ -4,7 +4,8 @@
 //! work of whoever reads a snapshot, and `nautilus.telemetry` in Python does it. `DESIGN.md` says why.
 //!
 //! - `model.rs` has the instruments (counter, gauge, histogram, log of events) and the plain values that a reader gets.
-//! - `recorder.rs` says which instruments an instance, the run and the store have, and under which name each is read.
+//! - `recorder.rs` says which instruments an instance, the run, the store and the connections to other processes have,
+//!   and under which name each is read.
 //!
 //! `nautilus_runtime::RecorderRegistry` holds the recorders of a run and reads them.
 //!
@@ -12,8 +13,9 @@
 //!
 //! - **A recorder has one writer and no lock.** An [`InstanceRecorder`] is written by the thread that has the instance,
 //!   and an instance is on one thread at a time. So its counters lie in cache lines that no other thread writes. What
-//!   several threads write, the figures of the run and of the store, changes once per split, frame or request and not
-//!   per cell. All instruments are atomic numbers, so those writers do not wait for each other either.
+//!   several threads write, the figures of the run, of the store and of the traffic between processes, changes once
+//!   per split, frame or request and not per cell. All instruments are atomic numbers, so those writers do not wait
+//!   for each other either.
 //! - **Reading stops nobody.** A reader loads the numbers while they are written. Each is right by itself, but two of
 //!   one snapshot can be a frame apart. When the run is over its threads have ended, and all numbers belong together.
 //! - **What is not switched on costs nothing.** At [`Tier::Off`] there is no recorder: every place that would write
@@ -30,7 +32,9 @@ pub use model::{
     Counter, DURATION_US_BUCKETS, EventLog, EventRecord, Gauge, GaugeData, Histogram, HistogramData, InstanceSnapshot,
     Labels, ROWS_BUCKETS, Value,
 };
-pub use recorder::{InstanceRecorder, OutputRecorder, RunRecorder, StageRecorder, StoreRecorder, Timer};
+pub use recorder::{
+    InstanceRecorder, OutputRecorder, PeerRecorder, RunRecorder, StageRecorder, StoreRecorder, Timer, TransportRecorder,
+};
 
 /// How much a run records. Names and numbers are those of `nautilus.telemetry.Tier`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

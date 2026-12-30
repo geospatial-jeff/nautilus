@@ -41,6 +41,14 @@
   .hw .card { border:1px solid var(--line); border-radius:6px; padding:10px 12px; }
   .hw .num { font-size:20px; font-weight:600; }
   .hw .lbl { color:var(--dim); font-size:11px; }
+  /* several processes: one line each, and a click opens the cards of that process */
+  .procs { display:grid; gap:12px; }
+  .hwtable tbody tr { cursor:pointer; }
+  .hwtable tbody tr:hover { background:rgba(88,166,255,.06); }
+  .hwtable th:nth-child(2), .hwtable td:nth-child(2) { text-align:right; }
+  .hwtable .go { color:var(--dim); }
+  .hwback { color:var(--accent); cursor:pointer; font-size:12px; margin-right:14px; }
+  .hwnode { color:var(--dim); font-size:12px; }
   .flow { overflow-x:auto; }
   .flow svg { width:100%; height:auto; min-width:460px; }
   .flow .edge { fill:none; stroke:var(--accent); stroke-linecap:round; }
@@ -89,7 +97,7 @@
     <table id="errs"><tbody></tbody></table></section>
   <section class="panel"><h2>progress</h2><div id="splits" class="actbar progress"></div>
     <div id="prog" class="hw"></div></section>
-  <section class="panel"><h2>hardware</h2><div id="hw" class="hw"></div></section>
+  <section class="panel"><h2>hardware</h2><div id="hw" class="procs"></div></section>
   <section class="panel"><h2>operators</h2><table id="ops"><thead></thead><tbody></tbody></table></section>
   <section class="panel"><h2>activity</h2><div id="act" class="act"></div>
     <div class="actlegend" id="actlegend"></div></section>
@@ -103,12 +111,13 @@
 <script>
 // Human labels live in one place so they can be checked to contain no analysis verdicts.
 const LABELS = {
-  operator:"operator", class:"class", instances:"instances", rows_in:"rows in", rows_out:"rows out",
+  operator:"operator", class:"class", node:"process", instances:"instances", rows_in:"rows in", rows_out:"rows out",
   busy:"busy µs", busiest:"busiest µs", io_wait:"file read µs", queue:"queue", p50:"p50 µs", p99:"p99 µs",
   splits:"splits done", groups:"groups closed", read:"read (MB)", requests:"requests sent · repeated · failed",
   open_requests:"requests open, of at most", state:"state of open groups (MB)",
   reserved:"memory reserved, of the limit (MB)", resident:"memory in use, of the limit (MB)",
   held:"splits held back for memory (ms)",
+  sent:"sent to other processes (MB)", in_transit:"sent and not yet taken in (MB)",
   cpu:"CPU %", rss:"memory (RSS, MB)", fds:"open fds", threads:"threads",
   host_cpu:"host CPU %", host_mem:"host mem %", net_sent:"net out (KB)", net_recv:"net in (KB)",
 };
@@ -146,6 +155,7 @@ function pct(h, p) {                       // percentile from fixed-bucket histo
 function sumCounter(ops, name){ return ops.reduce((t,o)=>t+(o.counters||[]).reduce((n,c)=>n+(c.name===name?c.value:0),0),0); }
 function sumGauge(ops, name){ return ops.reduce((t,o)=>t+(o.gauges||[]).reduce((n,g)=>n+(g.name===name?g.last:0),0),0); }
 const mb = n => (n==null) ? null : n/1e6;
+const kb = n => (n==null) ? null : n/1024;
 function spark(vals, max) {                 // inline SVG sparkline, no deps
   const w=140,hh=34,n=vals.length; if(!n) return "";
   const top = max || Math.max(1, ...vals);
@@ -160,14 +170,25 @@ const STATES = {
   running:["live","running — live telemetry"], completed:["completed","run complete"],
   failed:["failed","run failed"], cancelled:["failed","run cancelled"],
 };
-const isStage = o => !["run","store","process"].includes(o.kind);
+const isStage = o => ["source","one_input","sink"].includes(o.kind);
+// The process of a row. A run on several has the rows of each: the one that called the run is `local`, the worker
+// daemons follow. A report saved by an older version names none, and has one process.
+const nodeOf = o => o.node || "local";
+const nodesOf = doc => [...new Set((doc.operators||[]).map(nodeOf))];
+// The most that waited in front of a stage in one process, or null if nothing ever did.
+function queueOf(doc, node, stage){
+  const depths = doc.operators.filter(o=>o.kind==="run" && nodeOf(o)===node).flatMap(o=>(o.gauges||[])
+    .filter(g=>g.name==="edge.queue_depth" && g.labels.edge_dst===stage).map(g=>g.max));
+  return depths.length ? Math.max(...depths) : null;
+}
 
 function render(doc) {
-  lastDoc = doc;   // kept so a click handler (flowSetMode) can re-render at once, not on the next poll
+  lastDoc = doc;   // kept so a click handler (flowSetMode, hwSelect) can re-render at once, not on the next poll
   meanings = {}; ((doc.catalog&&doc.catalog.metrics)||[]).forEach(m=>meanings[m.name]=m.meaning);
-  const s = doc.summary, meta = doc.meta;
+  const s = doc.summary, meta = doc.meta, nodes = nodesOf(doc), several = nodes.length>1;
   document.getElementById("run").textContent =
-    `run ${doc.run_id} · wall ${fmt(meta.wall_micros)} µs · ${meta.threads} threads`;
+    `run ${doc.run_id} · wall ${fmt(meta.wall_micros)} µs · ${meta.threads} threads`
+    + (several ? ` in ${nodes.length} processes` : "");
   document.getElementById("totals").textContent =
     `${s.total_rows_in} rows in → ${s.total_rows_out} rows out · ${s.total_errors} errors`;
   const [kind, text] = STATES[doc.status] || ["live", doc.status];
@@ -179,30 +200,33 @@ function render(doc) {
   renderProgress(doc);
   renderHardware(doc);
 
-  // operators table — one row per stage, over all its instances
-  const cols = ["operator","class","instances","rows_in","rows_out","busy","busiest","io_wait","queue","p50","p99"];
-  const leftCols = new Set(["operator","class"]);
+  // operators table — one row per stage, over all its instances. A run on several processes has a row per stage
+  // and process, since the processes differ in their threads and in their part of the input.
+  const cols = ["operator","class"].concat(several?["node"]:[])
+    .concat(["instances","rows_in","rows_out","busy","busiest","io_wait","queue","p50","p99"]);
+  const leftCols = new Set(["operator","class","node"]);
   document.querySelector("#ops thead").innerHTML = "<tr>" + cols.map(c=>{
     const name = headerMetric(c);
     return `<th class="${leftCols.has(c)?'l':''}" title="${name?esc(meanings[name]||""):''}">${LABELS[c]||c}</th>`;
   }).join("") + "</tr>";
-  document.querySelector("#ops tbody").innerHTML = (s.per_stage||[]).map(st=>{
-    const of = doc.operators.filter(o=>o.operator_id===st.operator_id);
-    const ph = hgram(of,"operator.process_micros");
-    const e = (doc.edges||[]).find(e=>e.dst_operator_id===st.operator_id);
+  document.querySelector("#ops tbody").innerHTML = (s.per_stage||[]).flatMap(st=>nodes.map(node=>{
+    const of = doc.operators.filter(o=>o.operator_id===st.operator_id && nodeOf(o)===node);
+    if (!of.length) return "";   // a process can be without a stage that another has
+    const ph = hgram(of,"operator.process_micros"), queue = queueOf(doc, node, st.operator_id);
+    const busy = of.map(o=>sumCounter([o],"runtime.step_micros"));
     const val = {
-      operator:esc(st.operator_id), class:esc(of.length?of[0].op_class:""), instances:st.num_subtasks,
-      rows_in:st.rows_in_total, rows_out:st.rows_out_total,
-      busy:st.busy_micros_total, busiest:st.busiest_micros,
+      operator:esc(st.operator_id), class:esc(of[0].op_class), node:esc(node), instances:of.length,
+      rows_in:sumCounter(of,"operator.rows_in"), rows_out:sumCounter(of,"operator.rows_out"),
+      busy:busy.reduce((t,v)=>t+v,0), busiest:Math.max(...busy),
       io_wait:sumCounter(of,"io.wait_micros")||"—",   // only the scan reads files
-      queue:e?e.max_queue_depth:"—",
+      queue:queue==null?"—":queue,
       p50:fmt(pct(ph,0.5)), p99:fmt(pct(ph,0.99)),
     };
     return "<tr>" + cols.map(c=>{
       const left = leftCols.has(c);
       return `<td class="${left?'l':(val[c]==='—'?'dim':'')}">${val[c]}</td>`;
     }).join("") + "</tr>";
-  }).join("");
+  })).join("");
 
   renderActivity(doc);
   renderFlow(doc);
@@ -216,13 +240,15 @@ function render(doc) {
   const errs = doc.errors||[];
   document.getElementById("errpanel").style.display = errs.length ? "" : "none";
   document.querySelector("#errs tbody").innerHTML = errs.map(e=>
-    `<tr><td>${esc(e.operator_id)} · ${esc(e.phase)}${e.split!=null?` · split ${esc(e.split)}`:""} · ${esc(e.exc_type)}: ${esc(e.message)}</td></tr>`).join("");
+    `<tr><td>${several?esc(e.node||"local")+" · ":""}${esc(e.operator_id)} · ${esc(e.phase)}${e.split!=null?` · split ${esc(e.split)}`:""} · ${esc(e.exc_type)}: ${esc(e.message)}</td></tr>`).join("");
 }
 
 // --- progress ------------------------------------------------------------------------------------
-// How far the run is and what it has used: splits, groups, requests, and memory against the limit.
+// How far the run is and what it has used: splits, groups, requests, and memory against the limit. Every figure
+// is the sum over the processes of the run, as the limit is. A run on several also shows what they sent each other.
 function renderProgress(doc){
   const run=doc.operators.filter(o=>o.kind==="run"), store=doc.operators.filter(o=>o.kind==="store");
+  const transport=doc.operators.filter(o=>o.kind==="transport");
   const bar=document.getElementById("splits"), el=document.getElementById("prog"), s=doc.summary;
   if(!run.length){ bar.innerHTML=""; el.innerHTML='<div class="meta">nothing recorded</div>'; return; }
   const admitted=sumCounter(run,"run.splits_admitted"), under=Math.max(0,admitted-s.splits_done);
@@ -236,7 +262,7 @@ function renderProgress(doc){
   const state=mb(sumGauge(run,"state.stage_bytes")), paid=mb(sumGauge(run,"memory.paid_bytes"));
   const resident=mb(sumGauge(run,"memory.resident_bytes")), held=sumCounter(run,"memory.wait_micros")/1000;
   const requests=["io.requests","io.requests_repeated","io.requests_failed"].map(n=>sumCounter(store,n));
-  el.innerHTML=[
+  const cards=[
     card(LABELS.splits, `${s.splits_done} / ${s.splits_total}`, push("splits",s.splits_done), s.splits_total),
     card(LABELS.groups, `${closed} / ${groups}`, push("groups",closed), groups),
     card(LABELS.read, fmt(read,1), push("read",read)),
@@ -246,21 +272,54 @@ function renderProgress(doc){
     card(LABELS.reserved, `${fmt(paid)} / ${fmt(limit)}`, push("paid",paid), limit),
     card(LABELS.resident, `${fmt(resident)} / ${fmt(limit)}`, push("resident",resident), limit),
     card(LABELS.held, fmt(held), push("held",held)),
-  ].join("");
+  ];
+  if(transport.length){
+    const sent=mb(sumCounter(transport,"transport.bytes_sent"));
+    const waiting=mb(sumGauge(transport,"transport.waiting_bytes"));
+    cards.push(card(LABELS.sent, fmt(sent,1), push("sent",sent)),
+      card(LABELS.in_transit, fmt(waiting,1), push("in_transit",waiting)));
+  }
+  el.innerHTML=cards.join("");
 }
 
 // --- hardware ------------------------------------------------------------------------------------
+// One process shows its cards. Several show one line each, and a click on a line opens the cards of that process.
+// The history of every process is kept at each poll, so the cards have their lines the moment they open.
+const hw = { sel:null, nodes:[] };   // sel: the process whose cards are open; nodes: those of the lines, by place
+function hwSelect(i){ hw.sel = i==null ? null : hw.nodes[i]; if(lastDoc) render(lastDoc); }
+const HW = [["cpu","process.cpu_percent"], ["rss","process.rss_bytes",mb], ["fds","process.num_fds"],
+  ["threads","process.num_threads"], ["host_cpu","host.cpu_percent"], ["host_mem","host.mem_percent"],
+  ["net_sent","host.net_bytes_sent",kb], ["net_recv","host.net_bytes_recv",kb]];
 function renderHardware(doc){
-  const el=document.getElementById("hw"), proc=doc.operators.find(o=>o.kind==="process");
-  if(!proc){ el.innerHTML='<div class="meta">no hardware samples yet; they need psutil (the extra nautilus[system])</div>';
+  const el=document.getElementById("hw"), procs=doc.operators.filter(o=>o.kind==="process");
+  if(!procs.length){ el.innerHTML='<div class="meta">no hardware samples yet; they need psutil (the extra nautilus[system])</div>';
     return; }
-  const g=gauges(proc), kb=n=>(n==null)?null:n/1024;
-  // The CPU of the process counts 100 per core, that of the host 100 for all cores together.
-  el.innerHTML=[["cpu",g["process.cpu_percent"],100*(doc.meta.cores||1)], ["rss",mb(g["process.rss_bytes"])],
-    ["fds",g["process.num_fds"]], ["threads",g["process.num_threads"]],
-    ["host_cpu",g["host.cpu_percent"],100], ["host_mem",g["host.mem_percent"],100],
-    ["net_sent",kb(g["host.net_bytes_sent"])], ["net_recv",kb(g["host.net_bytes_recv"])]]
-    .map(([id,v,max])=>card(LABELS[id], fmt(v), v==null ? hist.get("hw:"+id) : push("hw:"+id,v), max)).join("");
+  hw.nodes=procs.map(nodeOf);
+  const read=procs.map(p=>{ const g=gauges(p), m={node:nodeOf(p)};
+    HW.forEach(([id,name,unit])=>{ const v=g[name]; m[id]=(v==null||!unit) ? v : unit(v);
+      if(m[id]!=null) push("hw:"+id+":"+m.node, m[id]); });
+    return m; });
+  // The CPU of a process counts 100 per core, that of the host 100 for all cores together. The report has the cores
+  // of all processes in one number, so the CPU of a process has a scale only when it is the only one.
+  const top={cpu:nodesOf(doc).length===1 ? 100*(doc.meta.cores||1) : undefined, host_cpu:100, host_mem:100};
+  const cards=m=>'<div class="hw">' + HW.map(([id])=>
+    card(LABELS[id], fmt(m[id]), hist.get("hw:"+id+":"+m.node), top[id])).join("") + '</div>';
+  const open=read.find(m=>m.node===hw.sel);
+  if(read.length===1){ el.innerHTML=cards(read[0]); return; }
+  if(open){ el.innerHTML=`<div><span class="hwback" onclick="hwSelect(null)">← all ${read.length} processes</span>`
+    + `<span class="hwnode">${esc(open.node)}</span></div>` + cards(open); return; }
+  const most=Math.max(1, ...read.map(m=>m.cpu||0));
+  const bar=v=>{ const p=((v||0)/most*100).toFixed(0);
+    return `background:linear-gradient(90deg,rgba(88,166,255,.22) ${p}%,transparent ${p}%)`; };
+  const shown=HW.slice(0,6);
+  el.innerHTML=`<table class="hwtable"><thead><tr><th class="l">${LABELS.node}</th>`
+    + shown.map(([id,name])=>`<th title="${esc(meanings[name]||"")}">${LABELS[id]}</th>`).join("")
+    + `<th></th></tr></thead><tbody>`
+    + read.map((m,i)=>`<tr onclick="hwSelect(${i})"><td class="l">${esc(m.node)}</td>`
+      + shown.map(([id])=>`<td${id==="cpu"?` style="${bar(m.cpu)}"`:""}>${fmt(m[id])}</td>`).join("")
+      + `<td class="go">›</td></tr>`).join("")
+    + `</tbody></table><div class="meta">click a process for all its readings · `
+    + `the bar under CPU % is that of the process against the highest of them</div>`;
 }
 
 // --- activity breakdown --------------------------------------------------------------------------
@@ -396,9 +455,10 @@ function renderFlow(doc){
     return (dt!=null && prev!=null) ? Math.max(0,(cur-prev)/dt) : 0; };
 
   // The topology has the stages. The first edge begins at the reader, which hands out the splits and is none.
-  const edges=(doc.edges||[]).map(e=>({src:e.src_operator_id, dst:e.dst_operator_id, rows:e.rows_received_total}));
-  const dsts=new Set(edges.map(e=>e.dst)), srcs=new Set(edges.map(e=>e.src));
   const stages=doc.topology.nodes, known=new Set(stages.map(n=>n.operator_id));
+  const edges=(doc.edges||[]).filter(e=>known.has(e.dst_operator_id))
+    .map(e=>({src:e.src_operator_id, dst:e.dst_operator_id, rows:e.rows_received_total}));
+  const dsts=new Set(edges.map(e=>e.dst)), srcs=new Set(edges.map(e=>e.src)), procs=nodesOf(doc);
   const nodes=[...srcs].filter(id=>!known.has(id)).map(id=>({operator_id:id, op_class:"", num_subtasks:1}))
     .concat(stages);
   nodes.forEach(n=>{ n._source=!dsts.has(n.operator_id); n._sink=!srcs.has(n.operator_id); });
@@ -407,21 +467,22 @@ function renderFlow(doc){
 
   renderFlowToggle(flow.mode);
   flegend.innerHTML = flow.mode==="instances"
-    ? "every operator is expanded to its instances · any instance can send to any instance of the next stage · "
-      + "each box shows that instance's live rate, so uneven work shows as one instance outpacing its siblings"
+    ? "every operator is expanded to its instances · any instance can send to any instance of the next stage"
+      + (procs.length>1 ? " that its process has; what goes to another process has no line" : "")
+      + " · each box shows that instance's live rate, so uneven work shows as one instance outpacing its siblings"
     : "dots trace rows moving to each stage right now · line weight = rows carried so far · "
       + "stroke is amber when a payload waits for every instance of the next stage";
   if(flow.mode==="instances"){ flow.sig=null; flow.model=null;
-    renderInstFlow(nodes, instOf, edges, admitted, rate); return; }
+    renderInstFlow(nodes, instOf, edges, admitted, rate, procs); return; }
 
   // Collapsed view: one node per operator.
   const sig=nodes.map(n=>n.operator_id).join(",")+"|"+edges.map(e=>e.src+">"+e.dst).join(",");
   if(sig!==flow.sig){ flow.sig=sig;
     flowEl.innerHTML=buildFlowSvg(nodes,edges,layoutFlow(nodes,edges)); bindFlowModel(flowEl,nodes,edges); }
 
-  const waiting=new Map();      // payloads before each stage right now
+  const waiting=new Map();      // payloads before each stage right now, in all processes together
   doc.operators.forEach(o=>(o.gauges||[]).forEach(g=>{
-    if(g.name==="edge.queue_depth") waiting.set(g.labels.edge_dst, g.last); }));
+    if(g.name==="edge.queue_depth") waiting.set(g.labels.edge_dst, (waiting.get(g.labels.edge_dst)||0)+g.last); }));
   const width=new Map(nodes.map(n=>[n.operator_id, n.num_subtasks||1]));
 
   let maxTotal=1, maxRate=1;
@@ -448,11 +509,12 @@ function renderFlowToggle(mode){
 }
 function flowSetMode(m){ flow.mode=m; flow.sig=null; flow.model=null; flow.prev.clear(); if(lastDoc) render(lastDoc); }
 
-// Per-instance flow: every operator expanded into its instances, edges drawn as an all-to-all mesh. Redrawn
-// whole each poll (no cached model or animated dots), since it is a full rebuild; each box shows that
-// instance's live rate, so an owner of much state shows as one box outpacing its siblings.
+// Per-instance flow: every operator expanded into its instances, with a line from each instance to each instance of
+// the next stage in the same process. Redrawn whole each poll (no cached model or animated dots), since it is a
+// full rebuild; each box shows that instance's live rate, so an owner of much state shows as one box outpacing its
+// siblings.
 const MESH_MAX=400;     // more lines than this between two stages become one, for machines with many cores
-function renderInstFlow(nodes, instOf, edges, admitted, rate){
+function renderInstFlow(nodes, instOf, edges, admitted, rate, procs){
   const order=nodes.map(n=>n.operator_id);     // the report has them in the order in which data passes
   const counts=nodes.map(n=>Math.max(1,(instOf.get(n.operator_id)||[]).length));
   const W=124,H=40,vg=14,mx=44,mtop=54,mbot=20,colGap=230;
@@ -465,21 +527,33 @@ function renderInstFlow(nodes, instOf, edges, admitted, rate){
     labSvg+=`<text class="dcol" x="${x+W/2}" y="${mtop-32}" text-anchor="middle">`
       + `${esc(id)}${nn>1?" · ×"+nn:""}</text>`;
     for(let i=0;i<nn;i++){
-      const y=iy(nn,i), cur=of ? sumCounter([of[i]],"operator.rows_in") : admitted, rt=rate("i:"+id+":"+i, cur);
-      const lbl=nn>1 ? "#"+of[i].subtask_index : esc(clip(n.op_class||id,15));
+      const o=of&&of[i], y=iy(nn,i), cur=o ? sumCounter([o],"operator.rows_in") : admitted;
+      // By process and number, not by place: the rows of a worker daemon arrive after those of this process.
+      const rt=rate("i:"+id+":"+(o ? nodeOf(o)+":"+o.subtask_index : i), cur);
+      const lbl=nn>1 ? esc((procs.length>1 ? clip(nodeOf(o),11)+" " : "")+"#"+o.subtask_index)
+        : esc(clip(n.op_class||id,15));
       boxSvg+=`<g class="fnode ${cls}"><rect x="${x}" y="${y}" width="${W}" height="${H}" rx="6"/>`
+        + (o ? `<title>${esc(nodeOf(o))} · ${esc(id)} #${o.subtask_index}</title>` : "")
         + `<text class="nid" x="${x+10}" y="${y+16}">${lbl}</text>`
         + `<text class="nrate" x="${x+10}" y="${y+31}">${rt>0?fmtRows(rt)+"/s":fmtRows(cur)}</text></g>`;
     }
   });
-  edges.forEach(e=>{
-    const a=order.indexOf(e.src), b=order.indexOf(e.dst), na=counts[a], nb=counts[b];
-    const x1=colX(a)+W, x2=colX(b), mxp=(x1+x2)/2, mesh=na>1&&nb>1;
-    labSvg+=`<text class="elabel" x="${mxp}" y="${mtop-10}" text-anchor="middle">${fmtRows(e.rows)}</text>`;
-    const style=mesh?"stroke-opacity:.16;stroke-width:1.4":"stroke-opacity:.42;stroke-width:2.4";
-    const line=(y1,y2)=>`<path class="edge" style="${style}" d="M${x1},${y1} C${mxp},${y1} ${mxp},${y2} ${x2},${y2}"/>`;
-    if(na*nb>MESH_MAX){ eSvg+=line(mtop+colH/2, mtop+colH/2); return; }
-    for(let i=0;i<na;i++) for(let j=0;j<nb;j++) eSvg+=line(iy(na,i)+H/2, iy(nb,j)+H/2);
+  edges.forEach(e=>{ const x1=colX(order.indexOf(e.src))+W, x2=colX(order.indexOf(e.dst));
+    labSvg+=`<text class="elabel" x="${(x1+x2)/2}" y="${mtop-10}" text-anchor="middle">${fmtRows(e.rows)}</text>`; });
+  procs.forEach(node=>{
+    // The columns in which this process has instances, each with their places in the column. The reader has no row;
+    // every process has one.
+    const mine=nodes.map((n,ci)=>{ const of=instOf.get(n.operator_id);
+      return {ci, n:counts[ci], at:of ? of.map((o,i)=>nodeOf(o)===node?i:-1).filter(i=>i>=0) : [0]}; })
+      .filter(c=>c.at.length);
+    for(let k=0;k+1<mine.length;k++){
+      const a=mine[k], b=mine[k+1], x1=colX(a.ci)+W, x2=colX(b.ci), mxp=(x1+x2)/2;
+      const style=a.at.length>1&&b.at.length>1 ? "stroke-opacity:.16;stroke-width:1.4" : "stroke-opacity:.42;stroke-width:2.4";
+      const line=(y1,y2)=>`<path class="edge" style="${style}" d="M${x1},${y1} C${mxp},${y1} ${mxp},${y2} ${x2},${y2}"/>`;
+      const mid=c=>c.at.reduce((t,i)=>t+iy(c.n,i),0)/c.at.length+H/2;
+      if(a.at.length*b.at.length>MESH_MAX){ eSvg+=line(mid(a), mid(b)); continue; }
+      for(const i of a.at) for(const j of b.at) eSvg+=line(iy(a.n,i)+H/2, iy(b.n,j)+H/2);
+    }
   });
   document.getElementById("flow").innerHTML=`<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" `
     + `preserveAspectRatio="xMinYMin meet" role="img" aria-label="dataflow of the instances">${eSvg}${boxSvg}${labSvg}</svg>`;

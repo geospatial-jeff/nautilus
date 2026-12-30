@@ -1,6 +1,8 @@
 //! Inputs for the tests of the planner: small files, and headers of large ones.
 #![allow(dead_code, reason = "each test uses a part")]
 
+pub mod cluster;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,8 @@ use bytes::Bytes;
 use nautilus_core::physical::{HeldBy, KeyLayout, Labels, PhysicalPlan};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{Error, Fetch, ReadRange, Result};
-use nautilus_engine::{RecorderRegistry, planner};
+use nautilus_engine::RecorderRegistry;
+use nautilus_engine::planner::{self, Part};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
@@ -148,8 +151,9 @@ pub fn document(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// The plan of a run on one process.
 pub fn plan(document: &Value, constants: &[Constant], files: &Files, instances: usize) -> Result<PhysicalPlan> {
-    Ok(planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances)?.physical)
+    Ok(planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances, Part::Alone)?.physical)
 }
 
 /// The season as `benchmarks/targets/season` has it, but of invented tile sizes: images of 10,980 x 10,980 pixels of

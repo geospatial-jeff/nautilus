@@ -33,8 +33,12 @@ does nothing held an eight-thread native pipeline to about 70,000 batches a seco
 
 ## Distributed performance
 
-The native engine runs in one process on one machine, so there is nothing to measure here. The Python
-engine runs across machines, and what its keyed shuffle costs there is on this page on the branch `main`.
+Every figure on this page is of one process. What a run gains from worker daemons on other machines has not
+been measured, and neither has what it pays for being divided among them. The second can be measured on one
+machine: `benchmarks/targets/scale_out.py` runs a target job on one process, and then with the same number of
+threads spread over that process and daemons of the same machine, where the daemons add no cores
+([below](#run-the-benchmarks)). The first takes a second machine: start a daemon on each as
+[Deployment](deployment.md#several-machines) says, and time `nautilus run` with and without `--daemons`.
 
 ## Run the benchmarks
 
@@ -51,6 +55,14 @@ runs with their range; the jobs are in the table above. The same two commands wi
 `parquet` run the Zarr job. Add `--only engine` to time nautilus alone. The runners need macOS. The input
 of the season is 5.4 GB of real images and is not in the repository; `benchmarks/targets/README.md` says
 what it must hold.
+
+`scale_out.py` takes the name of a job and the numbers of worker daemons to try. It starts the daemons itself,
+on this machine, each with `--threads` threads, and beside every such run it times one process with as many
+threads as all of them together:
+
+```bash
+ENV/bin/python benchmarks/targets/scale_out.py parquet --daemons 1 2 3 --threads 2
+```
 
 For a benchmark that makes its own input, use the command: `nautilus bench bench-keyed`. It reports the median of
 repeated runs with their spread, and [`nautilus bench-check`](cli-reference.md#bench-check) compares all built-in

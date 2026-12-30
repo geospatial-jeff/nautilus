@@ -1,9 +1,9 @@
-//! The queues, the compute threads and the reader.
+//! The queues, the compute threads and the reader, and the way in for what other processes send.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use nautilus_store::Store;
 use crate::budget::{Budget, Credit};
 use crate::registry::Place;
 use crate::track::{Cause, Track};
-use crate::{Graph, Limits, RecorderRegistry};
+use crate::{Graph, Held, Limits, Peers, RecorderRegistry};
 
 /// Frames that an instance with a key handles before others get the thread. Its frames are short, and changing the
 /// instance costs the cells it has in the cache.
@@ -44,16 +44,26 @@ struct Frame {
     ticket: Arc<Ticket>,
 }
 
-/// Held by every frame that a split or an advance has caused.
+/// Held by every frame that a split, an advance or a payload of another process has caused.
 struct Ticket {
     cause: Cause,
     shared: Arc<Shared>,
     credit: Option<Credit>,
+    /// For a payload of another process: tells the sender that it has been taken in, see [`Inbound::deliver`].
+    taken: Option<Taken>,
 }
+type Taken = Box<dyn FnOnce() + Send + Sync>;
 impl Drop for Ticket {
     fn drop(&mut self) {
         // First, so that a split that counts as finished has given back its bytes: `Budget::pay` relies on it.
         drop(self.credit.take());
+        // Before the run takes note: what this process says because of it then follows in line. Not after a failure,
+        // when the payload may not have been handled.
+        if let Some(taken) = self.taken.take()
+            && !self.shared.has_failed()
+        {
+            taken();
+        }
         self.shared.finished(self.cause);
     }
 }
@@ -117,6 +127,10 @@ struct Shared {
     error: Mutex<Option<Error>>,
     over: Sender<()>,
     tables: Mutex<Vec<Option<RecordBatch>>>,
+    /// `None` in a run on one process.
+    peers: Option<Arc<dyn Peers>>,
+    /// Payloads in line for other processes that still hold what the reader paid for them.
+    away: Arc<AtomicU64>,
 }
 
 impl Shared {
@@ -127,16 +141,25 @@ impl Shared {
     }
 
     fn fail_at(&self, place: Place, error: Error) {
+        self.fail_and_tell(place, error, true);
+    }
+
+    /// `tell` is false for an error that another process has told all the others itself.
+    fn fail_and_tell(&self, place: Place, error: Error, tell: bool) {
         let mut first = lock(&self.error);
-        if first.is_none() {
+        let is_first = first.is_none();
+        if is_first {
             // Behind the lock, so that the record names the error that the run returns.
             self.registry.failed(place, &error);
-            *first = Some(error);
+            *first = Some(error.clone());
         }
         drop(first);
         self.failed.store(true, SeqCst);
         self.budget.close();
         let _ = self.over.send(());
+        if let (true, true, Some(peers)) = (is_first, tell, &self.peers) {
+            peers.failed(&error);
+        }
     }
 
     /// Ends the run, unless the sinks are already committing: then a part of the outputs would be left behind.
@@ -152,7 +175,7 @@ impl Shared {
     }
 
     fn ticket(self: &Arc<Self>, cause: Cause, credit: Option<Credit>) -> Arc<Ticket> {
-        Arc::new(Ticket { cause, shared: self.clone(), credit })
+        Arc::new(Ticket { cause, shared: self.clone(), credit, taken: None })
     }
 
     fn put(&self, stage: usize, instance: usize, frame: Frame) {
@@ -184,6 +207,21 @@ impl Shared {
         let _ = (0..self.stages[stage].instances.len()).any(|at| self.schedule(stage, at));
     }
 
+    /// Gives a frame to whom `to` names. `None`, and the frame is dropped, if there is no such stage or instance, or
+    /// if the stage is addressed in the way of the other kind.
+    fn put_to(&self, to: To, frame: Frame) -> Option<()> {
+        let (To::Instance { stage, .. } | To::Any { stage }) = to;
+        let target = self.stages.get(stage)?;
+        match (to, &target.shared) {
+            (To::Instance { instance, .. }, None) if instance < target.instances.len() => {
+                self.put(stage, instance, frame);
+            }
+            (To::Any { .. }, Some(queue)) => self.put_any(stage, queue, frame),
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// Gives a split to the scan.
     fn deliver(self: &Arc<Self>, rank: Rank, work: Work, credit: Credit) {
         let ticket = self.ticket(Cause::Split(rank), Some(credit));
@@ -202,7 +240,7 @@ impl Shared {
         });
     }
 
-    /// Changes what is known about the run, and tells the stages what they are ready for because of it.
+    /// Changes what is known about the run, and tells the stages, and the other processes, what follows from it.
     fn progress(self: &Arc<Self>, change: impl FnOnce(&mut Track)) {
         let mut track = lock(&self.track);
         // Behind the lock, so that a run which `cancel` has ended does not commit.
@@ -210,8 +248,17 @@ impl Shared {
             return;
         }
         change(&mut track);
-        let (waves, over) = (track.waves(), track.is_over());
+        let (waves, over, says) = (track.waves(), track.is_over(), track.says());
         drop(track);
+        // Whoever dropped the last ticket has put in line before this all that the ticket made it send away.
+        if let Some(peers) = &self.peers {
+            if says.closed {
+                peers.closed();
+            }
+            if says.done {
+                peers.done();
+            }
+        }
         for (stage, mark) in waves {
             if let Some(recorder) = &self.recorder {
                 recorder.advances.add(1);
@@ -306,7 +353,8 @@ impl Shared {
                 opened += cost.bytes;
                 groups += 1;
             }
-            let is_idle = || lock(&self.track).is_idle(rank);
+            // What is in line for another process gives its bytes back without any thread of this one.
+            let is_idle = || lock(&self.track).is_idle(rank) && self.away.load(SeqCst) == 0;
             let Some(credit) = self.budget.pay(rank, split.cost(), opened, is_idle)? else { return Ok(()) };
             if let Some(recorder) = &self.recorder {
                 recorder.splits_admitted.add(1);
@@ -363,22 +411,25 @@ impl Out for Call<'_> {
         }
         let (To::Instance { stage, .. } | To::Any { stage }) = to;
         let wrong = || Error::internal(format!("stage {} cannot send to {to:?}", self.shared.stages[self.stage].name));
-        let target = self.shared.stages.get(stage).filter(|_| stage > self.stage).ok_or_else(wrong)?;
-        let is_there = match to {
-            To::Any { .. } => target.shared.is_some(),
-            To::Instance { instance, .. } => target.shared.is_none() && instance < target.instances.len(),
-        };
-        if !is_there {
+        if stage <= self.stage {
             return Err(wrong());
         }
         self.sends(&payload);
         let frame = Frame { work: Work::Data { output, payload }, ticket: self.ticket.clone() };
-        match (to, &target.shared) {
-            (To::Instance { instance, .. }, _) => self.shared.put(stage, instance, frame),
-            (To::Any { .. }, Some(queue)) => self.shared.put_any(stage, queue, frame),
-            (To::Any { .. }, None) => unreachable!("it was looked for above"),
+        self.shared.put_to(to, frame).ok_or_else(wrong)
+    }
+    fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()> {
+        if self.shared.has_failed() {
+            return Err(Error::cancelled("the run has failed"));
         }
-        Ok(())
+        let (To::Instance { stage, .. } | To::Any { stage }) = to;
+        let name = self.shared.stages[self.stage].name;
+        let Some(peers) = self.shared.peers.as_ref().filter(|_| stage >= self.stage) else {
+            return Err(Error::internal(format!("stage {name} cannot send to {to:?} of process {process}")));
+        };
+        self.sends(&payload);
+        self.shared.away.fetch_add(1, SeqCst);
+        peers.send(process, to, output, payload, Held::new(lease, self.shared.away.clone()))
     }
     fn lease(&self, bytes: u64) -> Lease {
         self.shared.budget.lease(bytes).unwrap_or_else(|| {
@@ -394,6 +445,84 @@ impl Out for Call<'_> {
     }
     fn recorder(&self) -> Option<&InstanceRecorder> {
         self.recorder
+    }
+}
+
+/// The way into a run for what the other processes send and say. It does not keep the run alive: once the run is
+/// over, every call does nothing or returns an error.
+///
+/// No call waits, so the thread that reads a connection may make it. What one process sends and says must arrive here
+/// in the order in which it was sent: the run relies on a payload being in its inbox before the word that follows it.
+/// A panic in a call fails the run and is not passed on, because the thread that calls belongs to somebody else.
+#[derive(Clone)]
+pub struct Inbound(Weak<Shared>);
+
+impl Inbound {
+    /// Hands a payload of another process to an instance of this one. `taken` is called when the instance has handled
+    /// it and everything that it sent on because of it is handled too: the sender may then give back what it paid
+    /// for the payload, and send the next. It is dropped without a call if the run fails first.
+    ///
+    /// An error if there is no such instance, and when the run is over.
+    pub fn deliver(
+        &self,
+        to: To,
+        output: usize,
+        payload: Payload,
+        taken: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<()> {
+        let Some(shared) = self.0.upgrade().filter(|shared| !shared.has_failed()) else {
+            return Err(Error::cancelled("the run is over"));
+        };
+        let mut delivered = Err(Error::internal("panic in the runtime"));
+        guard(&shared, || {
+            // Before the frame is in a queue: its ticket may be gone at once.
+            lock(&shared.track).arrives();
+            let taken: Option<Taken> = Some(Box::new(taken));
+            let ticket = Ticket { cause: Cause::Remote, shared: shared.clone(), credit: None, taken };
+            let frame = Frame { work: Work::Data { output, payload }, ticket: Arc::new(ticket) };
+            let wrong = || Error::internal(format!("another process has sent a payload to {to:?}, which is not there"));
+            // The frame is dropped if nobody takes it, and its ticket then says so to the run.
+            delivered = shared.put_to(to, frame).ok_or_else(wrong);
+        });
+        delivered
+    }
+
+    /// Another process says that it has sent all its parts.
+    pub fn closed(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            guard(&shared, || shared.progress(|track| track.peer_closed()));
+        }
+    }
+
+    /// Another process says that it has sent everything.
+    pub fn done(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            guard(&shared, || shared.progress(|track| track.peer_done()));
+        }
+    }
+
+    /// Fails the run with the error of another process, or with that of a connection. `tell` says whether the other
+    /// processes have to be told: not if the one that failed has told them itself.
+    ///
+    /// Without effect once the sinks commit, as [`run`](crate::run) says of a request to stop: every other process
+    /// has sent everything by then, so its failure takes nothing from the outputs.
+    pub fn fail(&self, error: Error, tell: bool) {
+        let Some(shared) = self.0.upgrade() else { return };
+        let track = lock(&shared.track);
+        if !track.is_committing() {
+            shared.fail_and_tell(Place::default(), error, tell);
+        }
+    }
+
+    /// Ends the run of a process that has no sinks: the process that has them says that the outputs are complete.
+    /// It is an error if this process has not sent everything yet, because the outputs then lack a part.
+    pub fn end(&self) {
+        let Some(shared) = self.0.upgrade() else { return };
+        if lock(&shared.track).has_said_done() {
+            let _ = shared.over.send(());
+        } else {
+            shared.fail(Error::internal("the run was ended before this process had sent everything"));
+        }
     }
 }
 
@@ -434,10 +563,16 @@ impl Threads {
                 })
                 .collect(),
         });
+        let mut track = Track::new(graph.splits.len() as Rank, graph.closes, count);
+        let (mut peers, mut attach) = (None, None);
+        if let Some(remote) = graph.remote {
+            track = track.with_others(remote.others, remote.gathers, remote.commits);
+            (peers, attach) = (Some(remote.peers), Some(remote.attach));
+        }
         let shared = Arc::new(Shared {
             stages: stages.collect(),
             ready,
-            track: Mutex::new(Track::new(graph.splits.len() as Rank, graph.closes, count)),
+            track: Mutex::new(track),
             budget: Budget::new(limits.memory, graph.fixed_bytes, recorder.clone()),
             recorder,
             registry: registry.clone(),
@@ -445,7 +580,13 @@ impl Threads {
             error: Mutex::new(None),
             over,
             tables: Mutex::new(graph.outputs.iter().map(|_| None).collect()),
+            peers,
+            away: Arc::default(),
         });
+        // Before the first split is read, so that nothing this process sends can be answered too early.
+        if let Some(attach) = attach {
+            attach(Inbound(Arc::downgrade(&shared)));
+        }
         let store = Arc::new(graph.store);
         let mut threads = Threads {
             shared: shared.clone(),
@@ -512,6 +653,11 @@ impl Threads {
         }
         // The last owner: this ends the io threads, and with them the requests that are still open.
         drop(self.store.take());
+        // What is still in line for another process holds bytes of the reader, and a call of another process that is
+        // under way holds `shared`. `finish` counts both.
+        if let Some(peers) = &self.shared.peers {
+            peers.close();
+        }
         // After a failure frames are left, whose tickets hold `shared`. They are taken out first, so that no lock is
         // held while they are dropped.
         for stage in &self.shared.stages {

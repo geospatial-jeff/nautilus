@@ -1,6 +1,6 @@
 [package]
 name = "nautilus-operators"
-description = "Turns a physical plan into the instances of the four stages"
+description = "Turns a physical plan into the instances of its stages"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

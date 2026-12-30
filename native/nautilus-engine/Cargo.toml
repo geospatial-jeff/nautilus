@@ -20,7 +20,9 @@ nautilus-operators.workspace = true
 nautilus-cog.workspace = true
 nautilus-zarr.workspace = true
 nautilus-parquet.workspace = true
+nautilus-net.workspace = true
 arrow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

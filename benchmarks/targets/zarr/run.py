@@ -10,5 +10,4 @@ import table_line
 
 if __name__ == "__main__":
     folder = pathlib.Path(__file__).resolve().parent
-    cells = 240 * 721 * 1440
-    sys.exit(table_line.main(folder, {"numpy": "numpy_job.py"}, "input.zarr", ("cells", cells)))
+    sys.exit(table_line.main(folder, {"numpy": "numpy_job.py"}, *table_line.LINES["zarr"]))

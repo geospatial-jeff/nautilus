@@ -1,0 +1,14 @@
+# Intra-node: pin every daemon to one node (labelled below), so all N share it and what they send each other never
+# leaves the machine. Label a node first:
+#   kubectl label node <node> nautilus.dev/bench-node=intra-node
+# That node must fit replicas x the daemon's cpu/memory requests. To see what the network between nodes costs a run,
+# use the same instance type as for cross-node, so that the placement is the only difference between the two.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nautilus-worker
+spec:
+  template:
+    spec:
+      nodeSelector:
+        nautilus.dev/bench-node: intra-node

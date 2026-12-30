@@ -2,13 +2,22 @@
 //!
 //! Only the least can be known: when a split is to be read and everything before it is finished, its bytes and the
 //! state that is still open must fit beside what is fixed. With a larger limit more splits are under way at a time.
+//!
+//! In a run on several processes this is the need of one of them: what its own splits take, and what it holds for
+//! the others. Every process checks its own limit.
 
 use nautilus_core::physical::PhysicalPlan;
 use nautilus_core::{Error, Result};
 use nautilus_store::{BYTES_PER_REQUEST, requests};
 
 use crate::REQUESTS;
+use crate::deal;
 use crate::order::{self, Largest};
+
+/// The room that a process of several keeps for payloads of other processes that have arrived and that no stage has
+/// taken in yet. A process whose room is full reads no further payload from its connections, so its senders wait.
+/// The room is larger only if one payload can be ([`deal::largest_payload`]).
+pub const ROOM_BYTES: u64 = 64 << 20;
 
 /// Bytes, by what needs them.
 pub struct Need {
@@ -19,6 +28,11 @@ pub struct Need {
     /// What `requests` open requests take.
     pub connections: u64,
     pub requests: u64,
+    /// What the mergers of this process hold of the groups that it merges for others ([`deal::merger_bytes`]); 0 in
+    /// a run on one process.
+    pub mergers: u64,
+    /// See [`Need::room`].
+    room: u64,
     /// The state and the split at the worst moment.
     pub largest: Largest,
     /// The state of each output at that moment, by name.
@@ -26,6 +40,8 @@ pub struct Need {
 }
 
 impl Need {
+    /// The need of the process that has this plan: the whole of a run on one process, or one process's part of a
+    /// run on several.
     pub fn of(plan: &PhysicalPlan) -> Result<Need> {
         let sent: usize = plan.splits.iter().map(|split| requests(&split.reads)).sum();
         let requests = REQUESTS.min(sent) as u64;
@@ -37,11 +53,14 @@ impl Need {
                 |cost: &&nautilus_core::physical::StateCost| (cost.opens..cost.closes).contains(&largest.rank);
             state.push((output.name.clone(), costs.iter().filter(is_open).map(|cost| cost.bytes).sum()));
         }
+        let room = if plan.share.is_some() { ROOM_BYTES.max(deal::largest_payload(plan)?) } else { 0 };
         Ok(Need {
             process: nautilus_runtime::memory::resident_bytes(),
             buffers: plan.fixed_bytes,
             connections: requests * BYTES_PER_REQUEST,
             requests,
+            mergers: deal::merger_bytes(plan)?,
+            room,
             largest,
             state,
         })
@@ -49,11 +68,17 @@ impl Need {
 
     /// What is taken from the limit before the first read.
     pub fn fixed(&self) -> u64 {
-        self.process + self.buffers + self.connections
+        self.process + self.buffers + self.connections + self.mergers + self.room
     }
 
     pub fn total(&self) -> u64 {
         self.fixed() + self.largest.needed()
+    }
+
+    /// The room for payloads of other processes: [`ROOM_BYTES`], or the largest payload if that is more. 0 in a run
+    /// on one process.
+    pub fn room(&self) -> u64 {
+        self.room
     }
 
     /// The state per output, in brackets.
@@ -67,9 +92,20 @@ impl Need {
         if self.total() <= limit {
             return Ok(());
         }
+        // Only a process of several has a room.
+        let for_others = if self.room == 0 {
+            String::new()
+        } else {
+            format!(
+                " {} for the groups that this process merges for others and {} for what other processes send it,",
+                mb(self.mergers),
+                mb(self.room)
+            )
+        };
         Err(Error::memory(format!(
             "the run needs at least {}, and the limit is {}: {} that the process holds already, {} for the buffers of \
-             decoders and encoders, {} for {} open requests, {} of state open at once{}, and {} for one split",
+             decoders and encoders, {} for {} open requests,{for_others} {} of state open at once{}, and {} for one \
+             split",
             mb(self.total()),
             mb(limit),
             mb(self.process),
@@ -92,4 +128,54 @@ pub fn short(name: &str) -> &str {
 pub fn mb(bytes: u64) -> String {
     let mb = bytes as f64 / 1e6;
     if mb < 10.0 && bytes > 0 { format!("{:.1} MB", mb.max(0.1)) } else { format!("{mb:.0} MB") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A need of 166 MB without what a process of several holds for the others.
+    fn need(mergers: u64, room: u64) -> Need {
+        Need {
+            process: 100_000_000,
+            buffers: 13_000_000,
+            connections: 3_000_000,
+            requests: 2,
+            mergers,
+            room,
+            largest: Largest { rank: 4, state: 20_000_000, split: 30_000_000 },
+            state: vec![("out/monthly.zarr".into(), 20_000_000)],
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_run_on_one_process_names_no_other() {
+        let need = need(0, 0);
+        need.check(166_000_000).unwrap();
+        let error = need.check(150_000_000).unwrap_err();
+        assert_eq!(error.kind, nautilus_core::ErrorKind::Memory);
+        assert_eq!(
+            error.message,
+            "the run needs at least 166 MB, and the limit is 150 MB: 100 MB that the process holds already, 13 MB for \
+             the buffers of decoders and encoders, 3.0 MB for 2 open requests, 20 MB of state open at once \
+             (monthly.zarr 20 MB), and 30 MB for one split"
+        );
+    }
+
+    #[test]
+    fn the_refusal_of_a_process_of_several_names_what_it_holds_for_the_others() {
+        let need = need(5_000_000, ROOM_BYTES);
+        assert_eq!(need.room(), ROOM_BYTES);
+        assert_eq!(need.fixed(), 121_000_000 + ROOM_BYTES);
+        need.check(171_000_000 + ROOM_BYTES).unwrap();
+        let error = need.check(150_000_000).unwrap_err();
+        assert_eq!(error.kind, nautilus_core::ErrorKind::Memory);
+        assert_eq!(
+            error.message,
+            "the run needs at least 238 MB, and the limit is 150 MB: 100 MB that the process holds already, 13 MB for \
+             the buffers of decoders and encoders, 3.0 MB for 2 open requests, 5.0 MB for the groups that this \
+             process merges for others and 67 MB for what other processes send it, 20 MB of state open at once \
+             (monthly.zarr 20 MB), and 30 MB for one split"
+        );
+    }
 }

@@ -72,13 +72,13 @@ def report(run_id: str | None = "run-0", **more: Any) -> RunReport:
 
 def test_build_report_and_json() -> None:
     found = report()
-    assert found.schema_version == REPORT_SCHEMA_VERSION == 4
+    assert found.schema_version == REPORT_SCHEMA_VERSION == 5
     assert found.summary.total_rows_in == 35, "cells of the input, not the rows of every stage"
     assert found.summary.total_rows_out == 30
     assert (found.summary.splits_done, found.summary.splits_total) == (2, 4)
     doc = json.loads(found.to_json())
     assert doc == found.to_dict()
-    assert doc["schema_version"] == 4 and doc["catalog_version"] == 2
+    assert doc["schema_version"] == 5 and doc["catalog_version"] == 3
     assert doc["status"] == "running" and doc["events_dropped"] == 0
     assert doc["nautilus_version"] == nt.__version__
     assert doc["meta"]["ended_at_micros"] == 1_100
@@ -179,6 +179,7 @@ def test_errors_are_sorted_and_missing_optionals_become_none() -> None:
     assert (first.at_micros, first.exc_type, first.operator_id) == (100, "OSError", "run")
     assert first.batch_rows is None and first.split is None and first.subtask_index is None
     assert (second.subtask_index, second.batch_rows, second.split) == (3, 7, 11)
+    assert (first.node, second.node) == ("local", "local")
 
 
 def test_events_dropped_is_surfaced_in_report() -> None:
@@ -244,4 +245,17 @@ def test_a_snapshot_is_read_from_the_plain_dict_of_the_engine() -> None:
     (scan,) = taken.instances
     assert scan.histograms[("operator.batch_rows", ())] == HistogramData((1, 2), (0, 1, 0), 1, 2, 2, 2)  # fmt: skip
     assert taken.events[0].fields == (("bytes", 2), ("splits", 1))
+    assert taken.events[0].node == "local"
     assert pickle.loads(pickle.dumps(taken)) == taken
+
+
+def test_the_process_of_an_event_is_no_field_of_it() -> None:
+    # The engine names the worker daemon that recorded an event among the fields of the event.
+    finished = {"seq": 4, "at_micros": 6, "operator_id": "run", "name": "split.finished"}
+    raw = {
+        "outputs": [],
+        "instances": [],
+        "events": [finished | {"fields": {"split": 1, "node": "worker-1@b"}}],
+    }
+    (event,) = read_snapshot(raw).events
+    assert (event.node, event.fields) == ("worker-1@b", (("split", 1),))

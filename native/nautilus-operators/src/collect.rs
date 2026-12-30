@@ -17,6 +17,10 @@ impl Sink for Collect {
     fn encoder(&self) -> Result<Box<dyn Encoder>> {
         Ok(Box::new(Rows))
     }
+    fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
+        // Rows are not compressed here, so another process sends them as they are.
+        Ok(Box::new(Rows))
+    }
     fn encoder_bytes(&self) -> u64 {
         0
     }

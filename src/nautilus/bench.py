@@ -226,13 +226,21 @@ def scaled_env(rows: int, batch: int, keys: int) -> Iterator[None]:
                 os.environ[k] = v
 
 
-def run_once(loaded: Pipeline, *, threads: int | None, memory: int | None, tier: Tier) -> RunResult:
+def run_once(
+    loaded: Pipeline,
+    *,
+    threads: int | None,
+    memory: int | None,
+    tier: Tier,
+    daemons: list[tuple[str, int]] | None = None,
+) -> RunResult:
     """Run an already-loaded pipeline. The CLI's ``run`` and this bench harness share it, so the two cannot
-    drift."""
+    drift. ``daemons`` is that of :func:`nautilus.run`; only the CLI passes it, because a throughput that the harness
+    records is that of this machine."""
     config = TelemetryConfig(tier=tier)
     if isinstance(loaded, Dataset):
-        return loaded.run(threads=threads, memory=memory, telemetry=config)
-    return nautilus.run(loaded, threads=threads, memory=memory, telemetry=config)
+        return loaded.run(threads=threads, memory=memory, telemetry=config, daemons=daemons)
+    return nautilus.run(loaded, threads=threads, memory=memory, telemetry=config, daemons=daemons)
 
 
 def _trial(

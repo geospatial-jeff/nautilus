@@ -51,21 +51,27 @@ you set another, such as `memory="2GB"`.
 
 ## Scaling out
 
-One dial controls how wide a pipeline runs. **`threads`** is how many threads compute; the default is one per
-core. They all run in the current process and share its memory. That is enough to use every core, because no
-Python code runs between the start of a run and its result, so the GIL doesn't hold the threads up.
+Two arguments control how wide a pipeline runs. **`threads`** is how many threads compute; the default is one per
+core. They all run in the current process and share its memory. That is enough to use every core of a machine,
+because no Python code runs between the start of a run and its result, so the GIL doesn't hold the threads up.
 
-The other argument, **`memory`**, is the limit described above. It costs speed only when it is small: fewer
-splits then fit at a time, and threads run out of work.
+**`daemons`** adds the cores of other machines. It names **worker daemons**: processes that `nautilus worker` has
+started there, and that wait for runs. The run is then divided among the process that called it and the daemons.
+Each reads, decodes and folds a share of the splits, in proportion to its threads, and the calling process
+writes the outputs.
+
+A third argument, **`memory`**, is the limit described above. It costs speed only when it is small: fewer
+splits then fit at a time, and threads run out of work. Every process of a run has a limit of its own.
 
 | Call | Compute threads | Memory limit |
 |---|---|---|
 | `nt.run(outputs)` | one per core | half of the machine's memory |
 | `nt.run(outputs, threads=4)` | 4 | half of the machine's memory |
 | `nt.run(outputs, threads=4, memory="2GB")` | 4 | 2 GB |
+| `nt.run(outputs, threads=4, memory="2GB", daemons=[("worker-0", 9000)])` | 4 here, and those that the daemon was started with | 2 GB here, and the limit that the daemon was started with |
 
-`collect()` takes the same two arguments. There is no second process and no second machine; see
-[Deployment](deployment.md).
+`collect()` takes the same arguments. [Deployment](deployment.md#several-machines) says how to start daemons and
+what every machine of a run needs.
 
 Whatever the width, the graph you wrote is unchanged. A stateless step like `filter` processes different
 splits on different threads. A **keyed** step, `group_by`, needs every cell with the same key in one place, and
@@ -85,6 +91,12 @@ flowchart LR
 Every value of a pixel lands on the same owner and every part of a sum on the same merger, so the result is
 identical at any width, except that sums of floats can differ in the last digits.
 
+Between processes the same holds for groups. The plan puts the splits of a group next to each other, and each
+process gets one range of that order, so most groups are read by one process and finished there. A group that
+lies across the boundary of two ranges is folded in part by each of the two, and one of them merges the parts.
+So no cell leaves the machine that read it: what crosses is what a group has been folded to, and the compressed
+results on their way to the calling process.
+
 ## Progress is counted
 
 No thread belongs to a stage. Each stage consists of **instances**, and a free thread runs whichever instance
@@ -99,7 +111,7 @@ memory is free. A month of scenes can close like this while the next is still be
 
 Every run records measurements about itself — rows in and out, time spent per stage, bytes read, how long
 reading waited for memory, and how much memory was used at most — and returns them alongside your results
-(`result.telemetry`). Reading them shows where a pipeline spends its time and where it stalls: the stage with the highest busy time is where the
+(`result.telemetry`), for every process that took part. Reading them shows where a pipeline spends its time and where it stalls: the stage with the highest busy time is where the
 work is, and if one of its instances was busy for nearly the whole run, more threads can't make it faster. The
 [telemetry reference](telemetry-reference.md) lists every metric. `nt.explain` shows the other half, what the
 planner decided, before the run.
@@ -116,7 +128,7 @@ flowchart TB
     IR -->|"planner · reads headers"| PLAN["PhysicalPlan — splits in order, layout of the state, memory"]
     PLAN --> DRV["runtime"]
     DRV -->|"admits splits as memory allows"| RUN
-    subgraph RUN ["threads of one process · the data path"]
+    subgraph RUN ["threads of a process · the data path"]
         direction LR
         W0["scan<br/>decode, filter, compute"] --> W1["state<br/>fold or merge groups"]
         W1 --> W2["encode<br/>compress"] --> W3["sink<br/>write"]
@@ -125,11 +137,13 @@ flowchart TB
     DRV --> REP["RunResult — telemetry report"]
 ```
 
-These four stages are the same for every computation; what differs is what the plan has them do. The plan
+These four stages are the same for every computation; what differs is what the plan has them do. Every process
+of a run on several has them, with a fifth between state and encode that merges the groups of which several
+processes have a part, and with the sink in the calling process alone. The plan
 document is plain data and has no place for a Python function, which is why everything you compute has to be an
-expression.
+expression, and why a worker daemon needs none of your code.
 
 !!! info "Full design"
     The [design document](https://github.com/geospatial-jeff/nautilus/blob/main/DESIGN.md) gives
     the reasons: why progress is counted with tickets, how one limit covers the whole process, who holds the
-    state, and what the planner refuses.
+    state, what the planner refuses, and how a run is divided among several processes.

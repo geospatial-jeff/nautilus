@@ -1,13 +1,15 @@
 """The ``nautilus`` command-line interface.
 
 Run pipelines and read their telemetry. ``nautilus task`` prints a prompt for an AI coding agent: the
-task, a run's telemetry, what each metric means, and which files to read.
+task, a run's telemetry, what each metric means, and which files to read. ``nautilus worker`` makes the process a
+worker daemon, and ``--daemons`` divides a run among such daemons and the process of the command.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -46,7 +48,7 @@ from nautilus.pipelines import EXAMPLES, Pipeline, load_pipeline
 from nautilus.security.secret import SecretError
 from nautilus.telemetry import METRIC_SPECS, TelemetryConfig, Tier
 from nautilus.telemetry.report.reference import render_reference, write_reference
-from nautilus.telemetry.report.report import RunReport
+from nautilus.telemetry.report.report import OperatorStats, RunReport
 
 app = typer.Typer(
     add_completion=False,
@@ -64,6 +66,15 @@ _TIERS = {
     "full": Tier.FULL,
 }
 
+_THREADS_HELP = "Threads that compute in this process; defaults to one per core."
+_MEMORY_HELP = (
+    "Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory."
+)
+_DAEMONS_HELP = (
+    "host:port,... of worker daemons to dial (or $NAUTILUS_DAEMONS); "
+    "the run is divided among them and this process."
+)
+
 
 def _tier(name: str) -> Tier:
     try:
@@ -80,6 +91,27 @@ def _memory(value: str | None) -> int | None:
         return _bytes(value)
     except ValueError as e:
         raise typer.BadParameter(str(e), param_hint="--memory") from None
+
+
+def _split_host_port(value: str) -> tuple[str, int]:
+    """``HOST:PORT`` as a pair. The port is what follows the last colon, and 0 is one: a daemon listens on any free
+    port then."""
+    host, sep, port = value.rpartition(":")
+    if not sep or not host:
+        raise typer.BadParameter(f"expected HOST:PORT, got {value!r}")
+    # isascii: int() takes digits of other scripts as well.
+    if not (port.isascii() and port.isdecimal() and len(port) <= 5 and int(port) < 65536):
+        raise typer.BadParameter(f"invalid port in {value!r}")
+    return host, int(port)
+
+
+def _parse_daemons(value: str | None) -> list[tuple[str, int]] | None:
+    """``--daemons`` as the roster that ``nautilus.run`` takes: ``host:port,host:port,…`` of the option, or else of
+    ``$NAUTILUS_DAEMONS``. ``None``, a run on this process alone, if neither is set."""
+    raw = value or os.environ.get("NAUTILUS_DAEMONS")
+    if not raw:
+        return None
+    return [_split_host_port(item.strip()) for item in raw.split(",") if item.strip()]
 
 
 def _load(pipeline: str) -> Pipeline:
@@ -100,6 +132,12 @@ def _complain(what: str, pipeline: str, error: Exception) -> None:
     err_console.print(f"[red]{what}[/red] {pipeline!r}: {escape(str(error))}", soft_wrap=True)
 
 
+def _refused(error: Exception) -> typer.Exit:
+    """Says that a setting of the environment is refused, and returns the exit with code 2 to raise for it."""
+    err_console.print(f"[red]{escape(str(error))}[/red]", soft_wrap=True)
+    return typer.Exit(code=2)
+
+
 def _save_report(report: RunReport, path: Path, status: Console) -> None:
     path.write_text(report.to_json(indent=2))
     status.print(f"[green]wrote[/green] {path}")
@@ -112,10 +150,13 @@ def _run(
     threads: int | None,
     memory: int | None,
     save: Path | None = None,
+    daemons: list[tuple[str, int]] | None = None,
 ) -> RunResult:
     """``save`` is where the report of a run that fails goes; that of another one is in the result."""
     try:
-        return run_once(loaded, threads=threads, memory=memory, tier=tier)
+        return run_once(loaded, threads=threads, memory=memory, tier=tier, daemons=daemons)
+    except SecretError as e:  # It is a RuntimeError, so it must come first.
+        raise _refused(e) from None
     except _ENGINE_ERRORS as e:
         _complain("could not run pipeline", pipeline, e)
         # An argument that is refused before the run begins has no report.
@@ -159,18 +200,29 @@ def _engine_line(report: RunReport) -> str | None:
     if peak is None:
         return None
     requests = report.total("io.requests")
+    # Of a run on several processes the report has the highest level of any one and the sum of their limits.
+    processes = len(report.nodes)
+    several = processes > 1
     return (
         f"read {decimal(report.total('io.bytes_read'))} "
         f"{f'in {requests} requests' if requests else 'from local files'}  ·  "
-        f"memory at most {decimal(int(peak))}, limit {decimal(report.meta.memory_limit_bytes)}"
+        f"memory at most {decimal(int(peak))}{' in one process' if several else ''}, "
+        f"limit {decimal(report.meta.memory_limit_bytes)}{f' for all {processes}' if several else ''}"
     )
 
 
-def _hardware_line(report: RunReport) -> str | None:
-    """A one-line process resource summary from the 'process' row, or None if unsampled."""
-    proc = report.operator("process")
-    if proc is None:
-        return None
+def _hardware_lines(report: RunReport) -> list[str]:
+    """A line for the summary about each process that was sampled, with its name if the run had several."""
+    rows = [o for o in report.operators if o.operator_id == "process"]
+    lines = []
+    for row in rows:
+        if (readings := _hardware_line(row)) is not None:
+            lines.append(f"hardware{f' of {row.node}' if len(rows) > 1 else ''}: {readings}")
+    return lines
+
+
+def _hardware_line(proc: OperatorStats) -> str | None:
+    """The last readings of a 'process' row in one line, or None if it has none of them."""
     gauges = {g.name: g.last for g in proc.gauges}
     parts = []
     if "process.cpu_percent" in gauges:
@@ -235,13 +287,9 @@ def run(
         None, help="Write the full JSON report to this path, also if the run fails."
     ),
     head: int = typer.Option(5, help="Rows of pipeline output to preview."),
-    threads: int | None = typer.Option(
-        None, min=1, help="Threads that compute; defaults to one per core."
-    ),
-    memory: str | None = typer.Option(
-        None,
-        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
-    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+    daemons: str | None = typer.Option(None, help=_DAEMONS_HELP),
 ) -> None:
     """Run a PIPELINE and show its output and telemetry."""
     # Before the run, because a second run would find the outputs of the first and refuse to replace them.
@@ -249,9 +297,9 @@ def run(
         raise typer.BadParameter("show must be one of: summary, markdown, json, none")
     if save is not None and not save.parent.is_dir():
         raise typer.BadParameter(f"there is no directory {save.parent}", param_hint="--save")
-    tier, limit = _tier(telemetry), _memory(memory)
+    tier, limit, roster = _tier(telemetry), _memory(memory), _parse_daemons(daemons)
     loaded = _load(pipeline)
-    result = _run(pipeline, loaded, tier, threads, limit, save)
+    result = _run(pipeline, loaded, tier, threads, limit, save, roster)
     report = result.telemetry
     status = err_console if show == "json" else console
 
@@ -269,8 +317,7 @@ def run(
         )
         engine = _engine_line(report)
         engine_line = f"\n{engine}" if engine else ""
-        hardware = _hardware_line(report)
-        hw_line = f"\nhardware: {hardware}" if hardware else ""
+        hw_line = "".join(f"\n{line}" for line in _hardware_lines(report))
         console.print(
             Panel.fit(
                 f"run [bold]{report.run_id}[/bold] · {s.total_rows_in} rows in → "
@@ -295,23 +342,88 @@ def run(
 @app.command()
 def explain(
     pipeline: str = typer.Argument(..., help="A built-in example name, or 'module:function'."),
-    threads: int | None = typer.Option(
-        None, min=1, help="Threads that compute; defaults to one per core."
-    ),
-    memory: str | None = typer.Option(
-        None,
-        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
-    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+    daemons: str | None = typer.Option(None, help=_DAEMONS_HELP),
 ) -> None:
     """Show what a run of PIPELINE would do, without running it. Reads headers but no data."""
-    limit = _memory(memory)
+    limit, roster = _memory(memory), _parse_daemons(daemons)
     loaded = _load(pipeline)
     outputs = [Output(loaded, "collect")] if isinstance(loaded, Dataset) else loaded
     try:
         # Plain print (not Rich) so that no line is wrapped.
-        print(nautilus.explain(outputs, threads=threads, memory=limit).rstrip())
+        text = nautilus.explain(outputs, threads=threads, memory=limit, daemons=roster)
+        print(text.rstrip())
+    except SecretError as e:  # It is a RuntimeError, so it must come first.
+        raise _refused(e) from None
     except _ENGINE_ERRORS as e:
         _complain("could not run pipeline", pipeline, e)
+        raise typer.Exit(code=1) from None
+
+
+@app.command()
+def worker(
+    listen: str = typer.Option(
+        "0.0.0.0:9000", help="HOST:PORT that a run dials, the one to name in --daemons."
+    ),
+    advertise: str | None = typer.Option(
+        None,
+        help="Host at which the other daemons of a run reach this one (or $NAUTILUS_ADVERTISE_HOST): "
+        "its service/DNS name. Required to serve runs.",
+    ),
+    bind: str = typer.Option(
+        "0.0.0.0", help="Interface of the second port, which the other daemons of a run dial."
+    ),
+    healthcheck: str | None = typer.Option(
+        None, help="Probe a daemon's control HOST:PORT and exit 0/1 (for compose healthchecks)."
+    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+) -> None:
+    """Run a long-lived worker daemon, which takes part in the runs that name it in --daemons. It listens, prints
+    'listening on HOST:PORT', and serves one run at a time until it is stopped.
+
+    A daemon reads its part of the input itself, so it must find the inputs under the paths and URLs that the plan
+    names; a relative path is a file in its working folder.
+
+    Security: a daemon reads what the plan of whoever connects names, so every process that connects must prove the
+    shared secret (NAUTILUS_CLUSTER_SECRET, the same value on every node), and without one the daemon refuses to bind
+    a non-loopback interface, which is the default here. Set NAUTILUS_CLUSTER_TLS_CERT, NAUTILUS_CLUSTER_TLS_KEY and
+    NAUTILUS_CLUSTER_TLS_CA to also encrypt the connections (mutual TLS) on a network that is not trusted.
+    """
+    # Here, because no other command needs what a daemon needs.
+    from nautilus.cluster.daemon import healthcheck as probe
+    from nautilus.cluster.daemon import run_daemon
+
+    if healthcheck is not None:
+        host, port = _split_host_port(healthcheck)
+        raise typer.Exit(0 if probe(host, port) else 1)
+    advertise_host = advertise or os.environ.get("NAUTILUS_ADVERTISE_HOST")
+    if not advertise_host:
+        err_console.print(
+            "[red]--advertise is required[/red] (or set $NAUTILUS_ADVERTISE_HOST): the host at which "
+            "the other daemons of a run reach this one."
+        )
+        raise typer.Exit(code=2)
+    host, port = _split_host_port(listen)
+    limit = _memory(memory)
+
+    def announce(bound: int) -> None:
+        # Plain print, and flushed: whoever started the daemon with port 0 waits for this line on a pipe.
+        print(f"listening on {host}:{bound}", flush=True)
+
+    try:
+        run_daemon(
+            host, port, bind, advertise_host, threads=threads, memory=limit, on_bound=announce
+        )
+    except (SecretError, ValueError) as e:
+        # Refused before anything listens: no secret for an address that other machines reach, only some of the
+        # certificate files, or a host to advertise that names no machine.
+        raise _refused(e) from None
+    except OSError as e:
+        err_console.print(
+            f"[red]could not serve on {escape(listen)}[/red]: {escape(str(e))}", soft_wrap=True
+        )
         raise typer.Exit(code=1) from None
 
 
@@ -410,13 +522,8 @@ def task(
         None, "--on", help="Run this pipeline first and include its telemetry."
     ),
     telemetry: str = typer.Option("counters", help="off | counters | events | full"),
-    threads: int | None = typer.Option(
-        None, min=1, help="Threads that compute; defaults to one per core."
-    ),
-    memory: str | None = typer.Option(
-        None,
-        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
-    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
     save: Path | None = typer.Option(None, help="Write the prompt to this file instead of stdout."),
 ) -> None:
     """Print a ready-to-paste prompt for an AI coding agent — your TASK plus the run's telemetry."""
@@ -507,13 +614,8 @@ def bench(
     ),
     batch: int = typer.Option(DEFAULT_BATCH, help="Rows per row group of their input."),
     keys: int = typer.Option(DEFAULT_KEYS, help="Their distinct keys."),
-    threads: int | None = typer.Option(
-        None, min=1, help="Threads that compute; defaults to one per core."
-    ),
-    memory: str | None = typer.Option(
-        None,
-        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
-    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
     telemetry: str = typer.Option(
         "counters", help="Tier to measure at (>= counters; the row counts need it)."
     ),
@@ -699,13 +801,9 @@ def dashboard(
     port: int = typer.Option(8787, help="Port to serve on (0 = OS-assigned)."),
     host: str = typer.Option("127.0.0.1", help="Bind host (use 0.0.0.0 to expose; needs auth)."),
     telemetry: str = typer.Option("counters", help="off | counters | events | full"),
-    threads: int | None = typer.Option(
-        None, min=1, help="Threads that compute; defaults to one per core."
-    ),
-    memory: str | None = typer.Option(
-        None,
-        help="Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory.",
-    ),
+    threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
+    memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+    daemons: str | None = typer.Option(None, help=_DAEMONS_HELP),
     linger: bool = typer.Option(
         True, "--linger/--no-linger", help="Keep serving after the run, also if it failed."
     ),
@@ -723,13 +821,16 @@ def dashboard(
     from nautilus.telemetry.live import serve_graph
 
     config, limit = TelemetryConfig(tier=_tier(telemetry)), _memory(memory)
+    roster = _parse_daemons(daemons)
     graph = _load(pipeline)
     shown = False
 
     def on_ready(url: str) -> None:
+        where = "" if roster is None else f" (across {len(roster)} daemons)"
         console.print(
             Panel.fit(
-                f"live dashboard at [bold]{url}[/bold]\nrunning '{pipeline}' · press Ctrl-C to stop",
+                f"live dashboard at [bold]{url}[/bold]\n"
+                f"running '{pipeline}'{where} · press Ctrl-C to stop",
                 title="nautilus dashboard",
             )
         )
@@ -750,6 +851,7 @@ def dashboard(
                 threads=threads,
                 memory=limit,
                 telemetry=config,
+                daemons=roster,
                 host=host,
                 port=port,
                 linger=linger,
@@ -761,9 +863,9 @@ def dashboard(
         )
     except KeyboardInterrupt:
         console.print("\n[dim]stopped[/dim]")
-    except SecretError as e:  # fail-closed: non-loopback dashboard bind without a token
-        err_console.print(f"[red]{e}[/red]")
-        raise typer.Exit(code=2) from None
+    except SecretError as e:
+        # Fail-closed: a dashboard that other machines can reach has no token, or the cluster secret cannot be used.
+        raise _refused(e) from None
     except _ENGINE_ERRORS as e:
         # An error of the run carries its report; one of the server's socket does not.
         if isinstance(e, OSError) and not hasattr(e, "telemetry"):

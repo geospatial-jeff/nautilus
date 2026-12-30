@@ -20,6 +20,9 @@ pub enum ErrorKind {
     Memory,
     /// The caller asked the run to stop.
     Cancelled,
+    /// Another process of the run is gone or cannot be reached any more (`WorkerCrashed`). An error that such a
+    /// process reports itself keeps its own kind.
+    Lost,
     /// A fault of the engine, a panic included (`RuntimeError`).
     Internal,
 }
@@ -33,6 +36,7 @@ impl ErrorKind {
             ErrorKind::Io => "OSError",
             ErrorKind::Memory => "MemoryError",
             ErrorKind::Cancelled | ErrorKind::Internal => "RuntimeError",
+            ErrorKind::Lost => "WorkerCrashed",
         }
     }
 }
@@ -68,6 +72,8 @@ constructors! {
     memory Memory;
     /// See [`ErrorKind::Cancelled`].
     cancelled Cancelled;
+    /// See [`ErrorKind::Lost`].
+    lost Lost;
     /// See [`ErrorKind::Internal`].
     internal Internal;
 }

@@ -3,6 +3,10 @@
 //! The order decides how much memory a run needs. State is open from the first split of a group to its last, so an
 //! order that brings the splits of a group together keeps little open. [`arrange`] tries the orders that can help and
 //! compares what they need, instead of guessing from the shape of the plan.
+//!
+//! In a run on several processes only the calling process chooses. The others are told its [`Leader`] and order with
+//! it ([`sort`]), and all of them must end with the same order, because each takes its splits by their ranks. So the
+//! keys that `sort` orders by must stay unique per split, and must be made of nothing but the splits and the plan.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -113,6 +117,21 @@ pub enum Leader {
     Output(usize),
 }
 
+impl Leader {
+    /// The leader as it is sent to another process: the number of the output, or `None` for the source.
+    pub fn number(self) -> Option<usize> {
+        match self {
+            Leader::Source => None,
+            Leader::Output(at) => Some(at),
+        }
+    }
+
+    /// The leader that [`Leader::number`] has turned into a number.
+    pub fn from_number(number: Option<usize>) -> Leader {
+        number.map_or(Leader::Source, Leader::Output)
+    }
+}
+
 /// Orders the splits, and sets the closing ranks of all outputs to match.
 ///
 /// The orders tried are that of the source, item after item, and for each output the one that brings each of its
@@ -133,7 +152,9 @@ pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32
     Ok(best.0)
 }
 
-fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
+/// Puts the splits into the order of a leader, which must be the source or one of `outputs`. The same splits and
+/// the same leader give the same order in every process.
+pub fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
     let Leader::Output(at) = leader else {
         return splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
     };
@@ -141,8 +162,12 @@ fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
     splits.sort_unstable_by_key(|split| (group[split.item as usize], split.blocks[0], split.item));
 }
 
-/// Sets when each group closes, given the splits in rank order: with the last split that can add to it.
-fn close(splits: &[Split], outputs: &mut [PhysicalOutput], blocks: u32) {
+/// Sets when each group closes, given the splits in rank order: with the last split that can add to it. `blocks` is
+/// the number of blocks of the source's grid.
+///
+/// Ranks are counted from the first of `splits`, so a process that has a range of a run's splits gets the closing
+/// ranks of its own part.
+pub fn close(splits: &[Split], outputs: &mut [PhysicalOutput], blocks: u32) {
     for output in outputs {
         let spec = &output.reduction;
         let never = vec![NEVER; spec.groups as usize];

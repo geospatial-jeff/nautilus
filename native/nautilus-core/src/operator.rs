@@ -1,15 +1,26 @@
 //! Computing: the traits that expressions, reductions and sinks implement, and the operator that the runtime runs.
 //!
-//! # The four stages
+//! # The stages
 //!
 //! The runtime knows only a list of [`Stage`]s and passes payloads between them. `nautilus-operators` builds four:
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
 //! | scan | one per thread, no key | [`Payload::Split`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
-//! | state | an owner per block, or one merger | `Chunk` or `State` | [`Payload::Result`] on an advance |
+//! | state | an owner per block, or one keeper | `Chunk` or `State` | [`Payload::Result`] on an advance |
 //! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
+//!
+//! A run on several processes has a fifth, between state and encode, and only the process that called the run has the
+//! sinks:
+//!
+//! | Stage | Instances | Receives | Sends on |
+//! |---|---|---|---|
+//! | merge | one per output and place with a group that is merged in this process | `State` or [`Payload::NoState`], one from each process that has splits of the group | `Result`, when the last of them has arrived |
+//!
+//! There the state stage sends the closed state of such a group to its merger, which may be in another process
+//! ([`Out::send_away`]), and the encode stage of a process without sinks sends what it has compressed to the process
+//! that has them.
 //!
 //! # Three rules
 //!
@@ -17,7 +28,8 @@
 //! finished when its last ticket is gone. Breaking one of these loses data without an error:
 //!
 //! 1. What an operator keeps after `on_data` has returned **is state**: [`Operator::save`] must write it, and an
-//!    advance must send it on.
+//!    advance must send it on. A merger is the exception: it keeps a group until the last part has arrived, and the
+//!    runtime tells it the last mark only when every process has sent its parts.
 //! 2. An operator that fails returns the error, or panics. It must not send what it knows to be incomplete: the
 //!    runtime marks the run as failed before the ticket is dropped, and then no group closes and no sink commits.
 //! 3. An operator sends only through the [`Out`] of the call it is in. That passes the ticket on. Keeping a payload
@@ -48,8 +60,8 @@ pub trait Program: Send {
     fn run(&mut self, chunk: &Chunk<'_>, each: &mut dyn FnMut(usize, &Strip<'_>) -> Result<()>) -> Result<()>;
 }
 
-/// The state of one `group_by` in one place: an instance of the scan, a merger, or the owner of a block.
-/// `nautilus-reduce` builds it from a [`ReductionSpec`](crate::physical::ReductionSpec).
+/// The state of one `group_by` in one place: an instance of the scan, the keeper, the owner of a block, or a merger
+/// of several processes. `nautilus-reduce` builds it from a [`ReductionSpec`](crate::physical::ReductionSpec).
 ///
 /// The same input must give the same result however it was divided: folded whole, or in parts that are merged, in any
 /// order. Sums of floats may differ in the last digits.
@@ -63,7 +75,12 @@ pub trait Reduction: Send {
     /// Groups of which it has seen nothing are left out, but see [`Reduction::finish`] for blocks. The states have
     /// [`Lease::none`]; the operator puts in the lease.
     fn close(&mut self, mark: Rank) -> Result<Vec<State>>;
-    /// Turns a closed state into a result. Only owners and mergers call this, after everything has been merged.
+    /// Takes out what it holds of one group, whatever its closing rank; `None` if it has seen nothing of it. For a
+    /// merger of several processes, which closes a group when the last part has arrived and not at a mark. The state
+    /// has [`Lease::none`].
+    fn take(&mut self, group: u32) -> Option<State>;
+    /// Turns a closed state into a result. Only owners, the keeper and mergers call this, after everything has been
+    /// merged.
     fn finish(&self, state: State) -> Result<ResultPart>;
     /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
@@ -89,7 +106,12 @@ pub trait Sink: Debug + Send {
     fn open(&mut self) -> Result<()>;
     /// An encoder for one instance of the encode stage. Called after [`Sink::open`].
     fn encoder(&self) -> Result<Box<dyn Encoder>>;
-    /// The most bytes that such an encoder keeps from one part to the next.
+    /// An encoder for a process that does not have this sink, in a run on several processes. It compresses and writes
+    /// nothing: what [`Sink::encoder`] would write comes back as [`Encoded::Files`], and [`Encoder::store`] writes it
+    /// in the process of the sink. The sink need not be open, and nothing of its place is touched.
+    fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>>;
+    /// The most bytes that such an encoder keeps from one part to the next. No object of an [`Encoded::Files`] is
+    /// larger, because the planner sizes with it the room that the sink's process keeps for parts of the others.
     fn encoder_bytes(&self) -> u64;
     /// Takes in a part. Must be quick, as this instance is alone: compressing is the encoder's work.
     fn add(&mut self, part: Encoded) -> Result<()>;
@@ -119,6 +141,12 @@ pub trait Encoder: Send {
     /// Compresses a part, and writes it if it is an object of its own, such as a Zarr chunk. Drops the lease of the
     /// part as soon as its cells are no longer needed.
     fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
+    /// Takes in a part that an encoder of another process has made ([`Sink::encoder_elsewhere`]), and returns what
+    /// [`Encoder::encode`] would have returned here: it writes [`Encoded::Files`] and returns
+    /// [`Encoded::Written`]. A table is returned as it is, which is what the default does.
+    fn store(&mut self, part: Encoded) -> Result<Encoded> {
+        Ok(part)
+    }
 }
 
 /// A split whose bytes have arrived.
@@ -141,6 +169,11 @@ pub enum Payload {
         rows: u64,
     },
     State(State),
+    /// In place of a `State` for a merger of several processes: the sender has splits of the group and has seen no
+    /// cell of it. The merger counts it as that process's part.
+    NoState {
+        group: u32,
+    },
     Result(ResultPart),
     Encoded(Encoded),
 }
@@ -152,11 +185,11 @@ impl Payload {
     /// is decoded.
     pub fn rows(&self) -> u64 {
         match self {
-            Payload::Split(_) => 0,
+            Payload::Split(_) | Payload::NoState { .. } => 0,
             Payload::Chunk { rows, .. } => *rows,
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
             Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
-            Payload::Encoded(Encoded::Written { cells, .. }) => *cells,
+            Payload::Encoded(Encoded::Written { cells, .. } | Encoded::Files { cells, .. }) => *cells,
             Payload::Result(ResultPart { data: ResultData::Table(table), .. })
             | Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
         }
@@ -173,10 +206,12 @@ impl Payload {
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
             Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
+            Payload::NoState { .. } => 0,
             Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
                 columns.iter().map(of_column).sum()
             }
             Payload::Encoded(Encoded::Written { bytes, .. }) => *bytes,
+            Payload::Encoded(Encoded::Files { files, .. }) => files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
             Payload::Result(ResultPart { data: ResultData::Table(table), .. })
             | Payload::Encoded(Encoded::Table(table)) => table.get_array_memory_size() as u64,
         }
@@ -184,7 +219,8 @@ impl Payload {
 }
 
 /// Who gets a payload. Stages are counted from 0, the scan, and a payload may only go to a later one: the end of a
-/// stage's work is told from the first stage to the last.
+/// stage's work is told from the first stage to the last. All processes of a run have the same stages with the same
+/// numbers, so a `To` names the same place in each of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub enum To {
@@ -208,6 +244,9 @@ pub trait Operator: Send {
     /// Called for marks at which a group closes, in rising order, and in the end for the number of splits, exactly
     /// once. One call may pass several closing ranks. The operator sends on what it holds of the groups that close,
     /// and gives back or passes on the bytes that were paid for them, see [`Out::lease`].
+    ///
+    /// In a run on several processes the splits and marks are those of this process. Payloads of other processes
+    /// belong to no mark and arrive between any two of them; only the last mark says that none can arrive any more.
     fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()>;
     /// Writes all state. Called only while no split and no advance is under way.
     fn save(&self, _out: &mut dyn Write) -> Result<()> {
@@ -226,6 +265,16 @@ pub trait Out {
     /// Never waits. Gives an error once the run has failed, so that a long call ends early, and if there is no such
     /// stage or instance. The operator returns it.
     fn send(&self, to: To, output: usize, payload: Payload) -> Result<()>;
+    /// Hands a payload to an instance in another process of the run, counted from 0, the process that called the
+    /// run. Never waits: the payload is put in line for that process, behind what this process has sent it before.
+    ///
+    /// `lease` is what the reader paid for the cells of the payload. It is given back when the other process has
+    /// taken the payload in, so the payload itself must carry none: a [`State`] goes with [`Lease::none`], and its own
+    /// lease goes here. Only [`Payload::State`], [`Payload::NoState`] and [`Payload::Encoded`] without
+    /// [`Encoded::Written`] can cross, and the stage that receives must not be an earlier one than the stage that
+    /// sends. The ticket is not kept: the stage is done with an advance when all it sent away is in line. Gives an
+    /// error as [`Out::send`] does, and if the run has no such process.
+    fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()>;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
     ///
     /// All leases of a run together must be exactly what [`StateCost`](crate::physical::StateCost) lists, also for

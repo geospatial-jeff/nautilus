@@ -146,6 +146,8 @@ def test_everything_in_the_catalog_is_recorded_by_some_run(
         totals(source).run(telemetry=FULL)
     reports = [written.telemetry, fetched.telemetry, caught.value.telemetry]  # type: ignore[attr-defined]
     missing = set(METRIC_SPECS) - set().union(*map(check_against_the_catalog, reports))
+    # What the processes of a run send each other needs a run on several; test_telemetry_several.py has one.
+    missing -= {name for name in METRIC_SPECS if name.startswith("transport.")}
     assert missing <= {"host.cpu_percent"}, "macOS has a new figure only about once a second"
     events = {ev.name for report in reports for ev in report.events}
     # The first needs a run that is too large for a test; the second has a test of its own.

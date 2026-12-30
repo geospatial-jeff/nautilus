@@ -1,4 +1,4 @@
-//! The four stages, each step in a random order, against a loop over all cells.
+//! The stages of one process and of several, each step in a random order, against a loop over all cells.
 
 mod common;
 
@@ -8,16 +8,20 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Float64Type};
-use common::{Keep, Kept, Memory, Random, closes, results};
+use common::{Keep, Kept, Memory, Part, Random, closes, results};
 use nautilus_core::physical::{
-    Aggregate, Function, HeldBy, KeyLayout, Labels, OutputColumns, PhysicalOutput, ReductionSpec,
+    Aggregate, Function, HeldBy, KeyLayout, Labels, OutputColumns, PhysicalOutput, Place, ReductionSpec, StateCost,
 };
 use nautilus_core::plan::{BinaryOp, Expr, Literal};
-use nautilus_core::{Axis, BlockGrid, Column, Native, ResultData, Source, Split, ValueType, Wanted};
+use nautilus_core::telemetry::{self, Value};
+use nautilus_core::{Axis, BlockGrid, Column, Native, Rank, ResultData, Source, Split, ValueType, Wanted};
 use proptest::prelude::*;
 
 /// Per group and key: rows, values, sum, mean, smallest and largest.
 type Found = BTreeMap<(i64, i64), [Option<f64>; 6]>;
+
+/// An output of a [`World`]: its name, and its keys that vary within a split.
+type Design = (&'static str, Vec<(String, KeyLayout)>);
 
 const FUNCTIONS: [(&str, Function, Option<usize>, ValueType); 6] = [
     ("rows", Function::Count, None, ValueType::Int64),
@@ -114,29 +118,23 @@ impl World {
 
     /// A row of the result for each cell of an image: held by the owners of the blocks, and then as labels of a
     /// raster in which every cell has its own, which the scan holds.
-    fn by_cell(&self, [height, width]: [usize; 2]) -> [(PhysicalOutput, Keep); 2] {
+    fn by_cell(&self, [height, width]: [usize; 2]) -> [Design; 2] {
         let first = self.source.grid.axes.len() - 2;
         let cells = [("y", first), ("x", first + 1)];
         let cells = cells.map(|(name, dimension)| (name.to_string(), KeyLayout::Cell { dimension }));
         let numbers: Vec<_> = (0..(height * width) as i64).collect();
         let raster = Labels::new(&numbers, [height, width], None).unwrap();
         let raster = vec![("cell".into(), KeyLayout::Raster(Arc::new(raster)))];
-        [self.output("by owners", cells.into()), self.output("by the scan", raster)]
+        [("by owners", cells.into()), ("by the scan", raster)]
     }
 
-    fn output(&self, name: &str, keys: Vec<(String, KeyLayout)>) -> (PhysicalOutput, Keep) {
-        let closes = |counts: &dyn Fn(&Split) -> bool| closes(&self.splits, &self.group_of_item, self.groups, counts);
-        let held = if matches!(keys.first(), Some((_, KeyLayout::Cell { .. }))) {
-            let blocks = 0..self.source.grid.blocks();
-            HeldBy::Owners { closes: blocks.map(|block| closes(&|split| split.blocks.contains(&block))).collect() }
-        } else {
-            HeldBy::Scan { closes: closes(&|_| true) }
-        };
+    /// The reduction of an output with these keys.
+    fn spec(&self, keys: Vec<(String, KeyLayout)>) -> ReductionSpec {
         let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(0..self.groups as i64));
         let aggregates = FUNCTIONS
             .map(|(name, function, column, result)| Aggregate { name: name.into(), function, column, result })
             .into();
-        let reduction = ReductionSpec {
+        ReductionSpec {
             group_of_item: self.group_of_item.clone(),
             group_keys: vec![("group".into(), numbers)],
             groups: self.groups,
@@ -144,12 +142,57 @@ impl World {
             keys,
             aggregates,
             grid: Arc::new(self.source.grid.clone()),
+        }
+    }
+
+    /// An output as a process has it that has `splits`, in this order: they alone decide when its groups close.
+    fn output(&self, (name, keys): &Design, splits: &[Split], sink: Keep) -> PhysicalOutput {
+        let closes = |counts: &dyn Fn(&Split) -> bool| closes(splits, &self.group_of_item, self.groups, counts);
+        let held = if matches!(keys.first(), Some((_, KeyLayout::Cell { .. }))) {
+            let blocks = 0..self.source.grid.blocks();
+            HeldBy::Owners { closes: blocks.map(|block| closes(&|split| split.blocks.contains(&block))).collect() }
+        } else {
+            HeldBy::Scan { closes: closes(&|_| true) }
         };
         let columns =
             OutputColumns { filter: self.filter.clone(), columns: vec![Expr::column("value"), Expr::column("key")] };
-        let sink = Keep::default();
-        let reduction = Arc::new(reduction);
-        (PhysicalOutput { name: name.into(), columns, reduction, held, sink: Box::new(sink.clone()) }, sink)
+        let reduction = Arc::new(self.spec(keys.clone()));
+        PhysicalOutput { name: name.to_string(), columns, reduction, held, sink: Box::new(sink) }
+    }
+
+    /// Deals the splits to this many processes, each a range of the rank order that may be empty, and gives each the
+    /// outputs with the closing ranks of its own splits. Only the first process has the sinks.
+    fn parts(
+        &self,
+        designs: &[Design],
+        sinks: &[Keep],
+        processes: usize,
+        instances: usize,
+        random: &mut Random,
+    ) -> Vec<Part> {
+        let mut ends: Vec<usize> = (1..processes).map(|_| random.below(self.splits.len() + 1)).collect();
+        ends.sort_unstable();
+        ends.push(self.splits.len());
+        let mut from = 0;
+        let part = |(process, to): (usize, usize)| {
+            let splits = self.splits[from..to].to_vec();
+            from = to;
+            let output = |(design, sink): (&Design, &Keep)| {
+                self.output(design, &splits, if process == 0 { sink.clone() } else { sink.elsewhere() })
+            };
+            let outputs = designs.iter().zip(sinks).map(output).collect();
+            // The processes of a run differ in their threads.
+            let instances = if processes == 1 { instances } else { 1 + random.below(instances) };
+            Part { splits, outputs, instances }
+        };
+        ends.into_iter().enumerate().map(part).collect()
+    }
+
+    /// Runs the outputs on this many processes and returns what the sink of each got.
+    fn run(&self, designs: &[Design], processes: usize, instances: usize, random: &mut Random) -> Vec<Kept> {
+        let sinks: Vec<Keep> = designs.iter().map(|_| Keep::default()).collect();
+        let parts = self.parts(designs, &sinks, processes, instances, random);
+        results(&self.source, parts, &sinks, random)
     }
 
     /// The same results by a loop over all cells. `key` gives the key of a cell, from its place in the window and in
@@ -237,21 +280,22 @@ fn is_kept() -> Expr {
     Expr::binary(BinaryOp::NotEqual, Expr::column("kept"), Expr::Literal(Literal::Int(0)))
 }
 
-/// Runs a random dataset and compares every output with the loop and, if there are two, the owners with the scan.
-fn check(seed: u64, instances: usize, kind: Kind, missing: bool) {
+/// Runs a random dataset on this many processes and compares every output with the loop and, if there are two, the
+/// owners with the scan.
+fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usize) {
     let mut random = Random(seed);
     let world = World::new(kind.grid(&mut random), missing, &mut random);
-    let mut outputs = vec![world.output("all", vec![])];
+    let mut designs: Vec<Design> = vec![("all", vec![])];
     let mut expected = vec![world.expected(|_, _| Some(0))];
     if let Some([height, width]) = world.image() {
         let first = world.source.grid.axes.len() - 2;
         let cell = |place: &[usize], _| Some((place[first] * width + place[first + 1]) as i64);
-        outputs.extend(world.by_cell([height, width]));
+        designs.extend(world.by_cell([height, width]));
         expected.extend([world.expected(cell), world.expected(cell)]);
 
         let fields: Vec<_> = (0..height * width).map(|_| random.below(5) as i64 - 1).collect();
         let raster = Labels::new(&fields, [height, width], Some(-1)).unwrap();
-        outputs.push(world.output("fields", vec![("field".into(), KeyLayout::Raster(Arc::new(raster)))]));
+        designs.push(("fields", vec![("field".into(), KeyLayout::Raster(Arc::new(raster)))]));
         let field = |place: &[usize], _| Some(fields[place[first] * width + place[first + 1]]).filter(|at| *at >= 0);
         expected.push(world.expected(field));
 
@@ -259,20 +303,20 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool) {
         let group = of_row.iter().map(|&at| if at == 3 { KeyLayout::MISSING } else { at }).collect();
         let values = Arc::new(Int64Array::from(vec![0, 1, 2]));
         let axis = KeyLayout::Axis { dimension: first, group, values };
-        outputs.push(world.output("axis", vec![("band".into(), axis)]));
+        designs.push(("axis", vec![("band".into(), axis)]));
         expected.push(world.expected(|place, _| Some(of_row[place[first]] as i64).filter(|at| *at < 3)));
     } else {
         let range = KeyLayout::Range { column: 1, low: -3, len: 7, value_type: ValueType::Int64 };
-        outputs.push(world.output("range", vec![("key".into(), range)]));
+        designs.push(("range", vec![("key".into(), range)]));
         let keys = &world.source.columns[2];
         let is_missing = |at: usize| keys.valid.as_ref().is_some_and(|valid| valid[at] == 0);
         let values = i64::slice(&keys.values).unwrap();
         expected.push(world.expected(|_, at| (!is_missing(at)).then_some(values[at])));
     }
 
-    let names: Vec<_> = outputs.iter().map(|(output, _)| output.name.clone()).collect();
-    let schemas: Vec<_> = outputs.iter().map(|(output, _)| output.reduction.table_schema()).collect();
-    let kept = results(&world.source, &world.splits, outputs, instances, &mut random);
+    let names: Vec<_> = designs.iter().map(|(name, _)| *name).collect();
+    let schemas: Vec<_> = designs.iter().map(|(_, keys)| world.spec(keys.clone()).table_schema()).collect();
+    let kept = world.run(&designs, processes, instances, &mut random);
     let found: Vec<_> = kept.iter().map(|kept| world.found(kept)).collect();
     for (at, name) in names.iter().enumerate() {
         assert_eq!(found[at], expected[at], "{name}");
@@ -311,11 +355,25 @@ proptest! {
 
     #[test]
     fn owners_and_scan_give_the_result_of_a_loop(seed: u64, instances in 1usize..=12, kind in kinds(), missing: bool) {
-        check(seed, instances, kind, missing);
+        check(seed, instances, kind, missing, 1);
+    }
+
+    /// Each process has a range of the splits, so most groups have splits in several, and each has at most
+    /// `instances` threads.
+    #[test]
+    fn several_processes_give_the_result_of_a_loop(
+        seed: u64,
+        instances in 1usize..=6,
+        kind in kinds(),
+        missing: bool,
+        processes in 2usize..=4,
+    ) {
+        check(seed, instances, kind, missing, processes);
     }
 }
 
-/// Larger blocks than an owner gets in one piece, with rows shorter and longer than a piece.
+/// Larger blocks than an owner gets in one piece, with rows shorter and longer than a piece: on one process, and on
+/// two, of which one sends the other its part of a block.
 #[test]
 fn a_large_block_reaches_its_owner_whole() {
     let shapes: [&[u64]; 5] = [&[300, 1024], &[3, 70_000], &[1, 200_000], &[2, 3, 50_000], &[2, 1, 140_000]];
@@ -327,8 +385,10 @@ fn a_large_block_reaches_its_owner_whole() {
         let (first, image) = (shape.len() - 2, world.image().unwrap());
         let expected = world.expected(|place, _| Some((place[first] * image[1] + place[first + 1]) as i64));
         let [by_owners, _] = world.by_cell(image);
-        let kept = results(&world.source, &world.splits, vec![by_owners], 2, &mut random);
-        assert!(world.found(&kept[0]) == expected, "{shape:?}");
+        for processes in [1, 2] {
+            let kept = world.run(std::slice::from_ref(&by_owners), processes, 2, &mut random);
+            assert!(world.found(&kept[0]) == expected, "{shape:?} on {processes} processes");
+        }
     }
 }
 
@@ -378,13 +438,16 @@ fn counts_of_rows_and_of_values_are_those_of_pyarrow() {
     let source = Memory::new(grid, 3, columns, Random(1));
     let splits = source.splits(&Wanted::default()).unwrap();
     let world = World { source, splits, group_of_item: vec![0; 3].into(), groups: 1, filter: Some(is_kept()) };
-    let outputs = world.by_cell([1, 6]).into();
-    for kept in results(&world.source, &world.splits, outputs, 2, &mut Random(2)) {
-        assert_eq!(world.found(&kept), expected);
+    // On three processes each can have one of the three items, and then every cell is merged.
+    for processes in [1, 3] {
+        for kept in world.run(&world.by_cell([1, 6]), processes, 2, &mut Random(2)) {
+            assert_eq!(world.found(&kept), expected, "on {processes} processes");
+        }
     }
 }
 
-/// The sink of a table gets the columns although no group has a row, and returns them.
+/// The sink of a table gets the columns although no group has a row, and returns them: on one process, and on
+/// several, of which none has a split.
 #[test]
 fn an_input_without_splits_gives_a_table_without_rows() {
     let grid = BlockGrid { axes: vec![Axis { starts: vec![0] }], item_axis: Some(0) };
@@ -393,12 +456,111 @@ fn an_input_without_splits_gives_a_table_without_rows() {
     let source = Memory::new(grid, 0, vec![("value", column()), ("kept", column()), ("key", key)], Random(1));
     let world = World { source, splits: vec![], group_of_item: vec![].into(), groups: 0, filter: None };
     let range = KeyLayout::Range { column: 1, low: 0, len: 3, value_type: ValueType::Int64 };
-    let (mut output, _) = world.output("range", vec![("key".into(), range)]);
-    output.sink = Box::new(nautilus_operators::Collect::default());
-    let schema = output.reduction.table_schema().unwrap();
-    let source: Arc<dyn Source> = Arc::new(world.source);
-    let wanted = Wanted { columns: ["value", "kept", "key"].map(String::from).into() };
-    let mut stages = nautilus_operators::stages(&source, &wanted, vec![output], 3, 0).unwrap();
-    let tables = common::run(&mut stages, &[], &BTreeSet::new(), &[], &mut Random(1));
-    assert_eq!(tables, [RecordBatch::new_empty(schema)]);
+    let design: Design = ("range", vec![("key".into(), range)]);
+    let schema = world.spec(design.1.clone()).table_schema().unwrap();
+    for count in 1..=3 {
+        let part = |_: usize| {
+            let mut output = world.output(&design, &[], Keep::default());
+            output.sink = Box::new(nautilus_operators::Collect::default());
+            Part { splits: vec![], outputs: vec![output], instances: 3 }
+        };
+        let mut processes = common::processes(&world.source, (0..count).map(part).collect(), false);
+        let tables = common::run(&mut processes, &mut Random(1));
+        assert_eq!(tables, [RecordBatch::new_empty(schema.clone())], "on {count} processes");
+    }
+}
+
+/// What one process of several pays for and closes, which has a range of the splits: a group without a split in the
+/// range costs nothing there, never closes and is not counted.
+#[test]
+fn a_range_of_the_splits_pays_for_and_closes_only_its_own_groups() {
+    for seed in 0..50 {
+        let mut random = Random(seed);
+        let world = World::new(Kind::Images.grid(&mut random), false, &mut random);
+        let from = random.below(world.splits.len() + 1);
+        let splits = &world.splits[from..from + random.below(world.splits.len() - from + 1)];
+        let instances = 1 + random.below(4);
+        let [by_owners, _] = world.by_cell(world.image().unwrap());
+        for (design, per_block) in [(("all", vec![]), false), (by_owners, true)] {
+            let output = world.output(&design, splits, Keep::default());
+            // The first rank and the closing rank of every group, in every place that has a split of it in the range.
+            let mut ranks = BTreeMap::<(u32, u32), (Rank, Rank)>::new();
+            for (rank, split) in splits.iter().enumerate() {
+                let group = world.group_of_item[split.item as usize];
+                let places = if per_block { split.blocks.clone() } else { vec![0] };
+                for place in places {
+                    ranks.entry((place, group)).or_insert((rank as Rank, 0)).1 = rank as Rank + 1;
+                }
+            }
+            let cost = |(&(place, _), &(opens, closes)): (&(u32, u32), &(Rank, Rank))| {
+                // The scan holds a copy in every instance, and the keeper one more.
+                let (place, copies) = if per_block { (Place::Block(place), 1) } else { (Place::Whole, instances + 1) };
+                let bytes = nautilus_reduce::state_bytes(&output.reduction, place).unwrap() * copies as u64;
+                StateCost { opens, closes, bytes }
+            };
+            let expected: Vec<StateCost> = ranks.iter().map(cost).collect();
+            let outputs = [output];
+            let costs = nautilus_operators::state_costs(&outputs, splits, instances).unwrap();
+            assert_eq!(costs, expected, "seed {seed}, {}", design.0);
+            assert_eq!(nautilus_operators::groups(&outputs[0]), ranks.len() as u64, "seed {seed}, {}", design.0);
+            let closes: BTreeSet<Rank> = ranks.values().map(|(_, closes)| *closes).collect();
+            assert_eq!(nautilus_operators::closing_ranks(&outputs), closes, "seed {seed}, {}", design.0);
+        }
+    }
+}
+
+/// Whether an entry of a snapshot is the metric `name` of this output.
+fn is_of<T>((metric, labels, _): &(&'static str, telemetry::Labels, T), name: &str, output: usize) -> bool {
+    *metric == name && labels.iter().any(|(label, value)| *label == "output" && *value == output.to_string())
+}
+
+/// Every process counts a group as closed once in every place where it closes there, and once more where it merges
+/// the group, and that is the total it was told. The whole run records one `group.closed` for every group and place,
+/// by whoever made the result.
+#[test]
+fn closed_groups_are_counted_in_every_process_and_recorded_once_in_the_run() {
+    for seed in 0..60 {
+        let mut random = Random(seed);
+        let world = World::new(Kind::Images.grid(&mut random), false, &mut random);
+        let mut designs: Vec<Design> = vec![("all", vec![])];
+        designs.extend(world.by_cell(world.image().unwrap()));
+        let sinks: Vec<Keep> = designs.iter().map(|_| Keep::default()).collect();
+        let parts = world.parts(&designs, &sinks, 1 + random.below(4), 3, &mut random);
+        let mut processes = common::processes(&world.source, parts, true);
+        common::run(&mut processes, &mut random);
+
+        // How often each output, group and block has the event.
+        let mut events = BTreeMap::<(u64, u64, Option<u64>), usize>::new();
+        for process in &processes {
+            let recorded = process.recorded.as_ref().unwrap();
+            let read = recorded.run.read();
+            for output in 0..designs.len() {
+                let closed = read.iter().flat_map(|instance| &instance.counters);
+                let closed = closed.filter(|entry| is_of(entry, "output.groups_closed", output));
+                let closed: u64 = closed.map(|entry| entry.2).sum();
+                let total = read.iter().flat_map(|instance| &instance.gauges);
+                let total = total.filter(|entry| is_of(entry, "output.groups_total", output));
+                let total: Vec<u64> = total.map(|entry| entry.2.last).collect();
+                assert_eq!(total, [closed], "seed {seed}, output {output}");
+            }
+            for event in recorded.log.events().0.iter().filter(|event| event.name == "group.closed") {
+                let number = |field: &str| match event.fields.iter().find(|(name, _)| *name == field) {
+                    Some((_, Value::Number(number))) => Some(*number),
+                    Some((_, Value::Text(text))) => panic!("{field} is {text}, which is no number"),
+                    None => None,
+                };
+                *events.entry((number("output").unwrap(), number("group").unwrap(), number("block"))).or_default() += 1;
+                // A mark closes a group in the state stage, and the last part closes one in the merge stage.
+                assert_eq!(number("split").is_some(), event.operator_id == "state", "seed {seed}");
+            }
+        }
+        let mut expected = BTreeMap::new();
+        for split in &world.splits {
+            let group = world.group_of_item[split.item as usize] as u64;
+            // The first and the last output have one state per group, the second one per group and block.
+            expected.extend([((0, group, None), 1), ((2, group, None), 1)]);
+            expected.extend(split.blocks.iter().map(|block| ((1, group, Some(*block as u64)), 1)));
+        }
+        assert_eq!(events, expected, "seed {seed}");
+    }
 }

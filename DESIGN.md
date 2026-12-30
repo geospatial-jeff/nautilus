@@ -1,13 +1,14 @@
 # Nautilus: design
 
-nautilus runs computations over large arrays and tables on all cores of a machine, inside one memory limit.
-A Python program describes the computation. A compiled engine plans it, runs it on threads that share memory,
-and returns when the results are written. No Python code touches the data in between.
+nautilus runs computations over large arrays and tables on all cores of one machine or of several, inside a memory
+limit for each process. A Python program describes the computation. A compiled engine plans it, runs it on threads
+that share memory, and returns when the results are written. No Python code touches the data in between.
 
-The engine on `main` was built to be decentralized and entirely streaming. **This one is neither today.** A run is one
-process on one machine. It streams in that no stage waits for the whole input, but the input is listed before the run
-begins, and the results can be opened only when it ends. Both are to be built again on this engine, and
-"What attaches later" says where they fit. `IMPLEMENTATION_PLAN.md` says what is built and what is next.
+The engine on `main` was built to be decentralized and entirely streaming. **This one is not there yet.** A run can be
+divided among processes on several machines, which compute as equals, but the process that called `run` plans it,
+writes every output and ends it. A run streams in that no stage waits for the whole input, but the input is listed
+before the run begins, and the results can be opened only when it ends. "A run on several processes" says what is
+built, "What attaches later" where the rest fits, and `IMPLEMENTATION_PLAN.md` what is next.
 
 This document says why the engine is built this way, so that a change to one part does not break what another part
 relies on. Figures are measurements of 2026-12-28 on an Apple M2 Pro (8 fast and 4 slow cores). Where nothing else is
@@ -130,7 +131,7 @@ is dropped, the split has been folded everywhere. The lowest unfinished rank is 
   on what it holds of it: the scan its partial sums, an owner or merger the result. The advance has a ticket too,
   and the next stage is told only when that ticket is gone, that is, when everything sent because of it has been
   folded. Sums that the scan holds would be lost without an error if the advance began at the owners.
-- **The end of the input** is an advance to the last rank. There is no other end signal.
+- **The end of the input** is an advance to the last rank. Within a process there is no other end signal.
 - **A checkpoint,** which is not built yet, at rank `r`: splits from `r` on may be fetched but are held before the
   scan. When the mark is `r` and all advances are finished, nothing is under way, and every instance of every stage
   saves its state. The position of the input is the one number `r`. What the scan saved are partial results, which can
@@ -138,9 +139,10 @@ is dropped, the split has been folded everywhere. The lowest unfinished rank is 
 
 The usual design sends watermarks and barriers through the operators, among the data, and each operator with
 several inputs has to line them up. The first version of a probe built that way lost 92,761 of 335,102 rows
-without an error, when the input ended while a barrier was under way. Here no operator sees a barrier or counts
-its inputs. The price is a short pause at each checkpoint, while the threads finish what they have begun, and one count
-in the process that every split passes; a split is milliseconds of work, so the count is not a limit.
+without an error, when the input ended while a barrier was under way. Here no operator sees a barrier, and within a
+process none counts its inputs. The price is a short pause at each checkpoint, while the threads finish what they have
+begun, and one count in the process that every split passes; a split is milliseconds of work, so the count is not a
+limit.
 
 A probe ran the season with checkpoints like this, with the weekly sums held in the scan, and was killed 16 times,
 after different checkpoints and in both orders of reading. Every resumed run gave the reference result. The Parquet
@@ -153,7 +155,7 @@ Three rules keep the count honest, and breaking one loses data silently:
 2. A run is marked as failed **before** the ticket of the failing frame is dropped, and from then on it finishes no
    split, closes no group and commits no further output.
 3. Whoever sends a frame passes on the ticket of the frame being handled. The runtime does this; an operator has
-   no way to send without one.
+   no way to send within its process without one.
 
 ## Memory: one limit in bytes
 
@@ -184,6 +186,95 @@ believes it uses.
 for each output the one that reads group by group and within a group block row by block row. It takes the one that needs
 the fewest bytes at once. The season then has a few rows of tiles open and not whole months: what a checkpoint would
 save is 5 to 53 MB, where reading scene by scene makes it up to 232 MB, in the same time.
+
+## A run on several processes
+
+`run(outputs, daemons=[...])` divides one run among the process that called it and worker daemons, which wait on other
+machines for such calls. What is divided is the reading. Decoding is most of the work of a run, 25 of the season's 34
+thread-seconds, and it is the same work wherever it is done. So every process reads, decodes and folds a share of the
+splits, and only what a group has been folded to crosses between them: no pixel leaves the machine that read it.
+
+```
+calling process                                       each worker daemon
+  asks every daemon for its threads and memory
+  plans, orders the splits, deals them  --- job --->  opens the inputs itself, plans in the same order,
+                                                      compares its splits with the caller's, checks its memory
+                                        <-- ready --  (or refuses, and says why)
+  --- go ---> to all
+
+every process, on its range of the splits:
+
+  reader -> scan -> state --+--> encode            a group whose splits are all in this process
+                            |
+                            +--> merge --> encode  a group that the deal cut: every process that has a part of
+                                                   it sends the part to the one process that merges the group
+
+  encode --> sink                  in the calling process
+  encode --> the calling process   in a daemon: finished parts cross compressed and are written there
+```
+
+**The calling process plans once and deals the splits.** It orders them as for one process and gives each process one
+contiguous range of that order, in proportion to its threads. A plan cannot be sent as it is, because it holds open
+files, and a daemon needs the headers anyway to read its share. So each daemon opens the inputs itself and compares what
+it would read with the caller's plan: the names, the byte ranges and the sizes that the headers give, and the groups and
+keys that follow from them. A daemon that finds another layout refuses before a cell is read. The cells themselves are
+not compared, because that would take reading them all: two copies with one layout and other values pass, and their
+values end in one result. Each planning for itself with no caller was the design before this was built. It leaves two
+things undecided that one process can simply decide: which order to take, when the one that needs the least memory
+depends on how many threads a process has, and what holds when two machines list a folder differently.
+
+**A process gets a range of the order, not a set of blocks.** Inside its range a process counts ranks from zero, has
+its own mark and closes its groups by it, and computes its own memory: the runtime of one process runs a share
+unchanged. The order already brings the splits of a group together, so a group whose splits lie in one range never
+leaves its process, and only a group that a boundary cuts concerns two. Dealing by block would keep the pixels of a
+block on one machine, but then every group would be in every process.
+
+**A group that the deal cuts is merged in one of the processes that have a part of it.** Which one follows from the
+deal by a rule, so every process knows it without a message, and the merging is spread over the processes. Each
+process closes its part at its own mark and sends it there. The merger does not wait for a mark: it knows from the
+deal how many processes have splits of the group, each of them sends exactly one part, also if it found no cell, and
+the group is finished when the last part is in. This is the one place where an operator counts its inputs. It is safe
+where barriers were not, because the number is fixed before the first read, and because a process sends its part only
+when its own tickets say that the part is complete. A part that never comes leaves the group unfinished, and the run
+then fails instead of writing less.
+
+**Only the end of a run waits for other processes.** Before it, a process that is slow, or whose reader waits for
+memory, delays the groups it has a part of and nothing else. At the end each process tells the others when all its
+parts are sent, and a merger is told that the input has ended only when every other process has said so. A process
+without sinks then says when it has sent everything, and the calling process lets its sinks commit when all have said
+that. A payload that leaves a process leaves its ticket behind, and gets a new one where it arrives. So "done with a
+mark" is a statement about one process, and these two messages are what joins the processes.
+
+**No two processes can wait for each other.** Only readers wait, each for bytes of its own limit. What a process
+holds for others is set aside before the first read: the state of every group it merges, and room for payloads that
+have arrived and are not folded in yet. A process whose limit is too small for that refuses the job, with the sizes,
+as a run on one process refuses a limit that its state does not fit into. The bytes of a payload that is sent away
+stay paid for in the sender until the receiver has taken it in, and a receiver takes a payload from a connection only
+while it has room. So a receiver that is behind slows the reader of the sender and no thread that computes. Taking a
+payload in needs threads and room of the receiver and nothing of another process, so the wait of that reader always
+ends.
+
+**All sinks are in the calling process.** One place must make an output visible, a local path exists only where the
+call was made, and `collect` returns its table there. The other processes compress the parts they finish and send
+them; the calling process writes them. The price is that every byte of the results passes through one process. For
+the tables and arrays of groups that the target jobs write this is little beside the input. For an array as large as
+its input it is the limit of scaling out, and "What attaches later" says how it goes away.
+
+**A run fails as a whole.** The first error of any process, a connection that is lost and a request to stop in the
+calling process end the run everywhere, and nothing of its outputs appears, because the sinks commit only after every
+process has sent everything. An error that a daemon reports keeps its kind, so a file that cannot be read raises the
+same exception whichever process read it. `WorkerCrashed` is for a daemon that the run cannot have: one that is gone,
+that does not answer in time, or that is busy with another run. A daemon then waits for the next call. One that cannot
+end its job within ten seconds ends its own process instead, so that whatever started it starts a new one: a daemon that
+hangs would keep its port and its memory. Nothing is resumed, because nothing is saved yet.
+
+**A daemon does what a caller sends,** which includes reading any file that the plan names. So both ends of every
+connection prove that they know a shared secret before anything else is said, and a daemon does not start without one
+unless it listens on the local machine only. The proof does not hide what is sent afterwards; on a network that others
+can read, certificates on both ends encrypt it.
+
+Not measured yet: what a run gains from a second machine, and what a slow machine costs the others at the end of a
+run.
 
 ## Reading from a distant store
 
@@ -251,15 +342,17 @@ thread before, during and after a run, also after one that failed. So the report
 the account of an error are one mechanism. The compute threads do not wait for a reader, so in the middle of a run two
 numbers of a snapshot can be a frame apart. Halting the threads to make them fit would slow the run for figures that
 are out of date a moment later. The hardware figures come from a Python thread that reads them twice a second beside the
-run and sees no data.
+run and sees no data. In a run on several processes each daemon sends its snapshot to the calling process twice a
+second and once more at the end, so the report there has the rows of every process, each with the name of its process,
+and whoever asks for it still waits for nobody.
 
 **The live dashboard is one more reader,** in the process of the run. It serves the report of the moment as JSON, and the
 page draws only that, so a script can have every number that the page shows, and a saved report opens in the same page.
 
 **What listens beyond the local machine refuses to start without a secret,** so that nobody gets an open port by leaving
 something out. The address it listens on cannot be the protection: in a container a server has to listen on all
-interfaces, because it does not know the address at which others reach it. The dashboard is the only thing that listens
-today.
+interfaces, because it does not know the address at which others reach it. Two things listen: the dashboard and a
+worker daemon.
 
 **What happens at one moment is an event,** such as a group that closes or a request that is sent again. The log of
 events has a fixed size and counts what it drops, because a run can have more groups than anybody reads, and its record
@@ -270,7 +363,7 @@ from there, and a test fails on a metric that the engine records and nobody has 
 
 ## What is ours and what is borrowed
 
-Codecs, Parquet and HTTP are borrowed, because they are the same work for everybody and their cost dominates:
+Codecs, Parquet, HTTP and TLS are borrowed, because they are the same work for everybody and their cost dominates:
 inflating COG tiles is 25 of the season's 34 thread-seconds, zstd is 4.8 of the 5.6 ns per cell of the Zarr job.
 Arrow is the form in which tables enter and leave. The planner, the runtime, the state layouts and the memory
 accounting are ours, because the target jobs are decided there. So is the code that reads the headers of GeoTIFF and
@@ -313,37 +406,10 @@ now.
 | **Scenes that arrive over time** | The list of splits grows, and ranks are given in order of arrival. The operators do not change. More blocks stay open, so the state and the checkpoint are larger |
 | **Event time** | For a list, the planner computes the rank at which a group closes. For arriving data the source declares it: once it has seen a time later than the group's end plus the allowed delay, the group closes at the current rank. A scene that comes later is counted and reported, not dropped silently |
 | **Results kept up to date** | On an advance an owner may also send the current value of a group that is still open, to a sink that replaces what it wrote before |
-| **More instances after a restart** | State is saved per block or per range of key hashes, not per instance, so it can be dealt out again. The hash must then be the same in every version |
-| **Several machines** | Among equals, without a coordinator; the next section |
-
-### Several machines, none of them special
-
-The engine is to scale out as a decentralized system, so no machine may be one that all others depend on during a run:
-
-- Every machine computes the same plan from the same inputs. None hands out work.
-- A split belongs to a machine by a rule that each can evaluate for itself. Dividing by block keeps pixels on the
-  machine that read them, and only partial results travel.
-- Each machine counts progress and sends the others what has changed, as Timely Dataflow does, so each works out the
-  mark for itself. A machine that has not heard of a finished split takes it as unfinished, so its mark may be late but
-  is never wrong.
-- A frame that crosses to another machine keeps its ticket at the sender until the receiver is done with it and with all
-  it sent because of it.
-- A machine that is lost costs a resume from the last checkpoint, whichever machine it was.
-
-The operators fit this already: an instance is told a mark and not who worked it out, and partial results merge in any
-order. **The rest is unproven.** Nothing has been tried with two processes, and these questions are open, the first of
-them before all others:
-
-- **Can the graph block?** Today it cannot, because one reader pays for everything in rank order and nobody else
-  waits. A machine that receives state for splits read elsewhere has to pay for it on arrival, and may have to wait.
-- **What does each machine pay for, and in which order does it read?** The planner lists the state of all owners and
-  mergers for one reader. It has to know which of them live where, and the runtime has to be given ranks beside the
-  splits, since a machine reads only some of them.
-- **When is a stage done with a mark?** When it is done on all machines, because its last frames may cross.
-- **How does a run end?** One machine could cancel in the moment in which another commits. All must write to one store,
-  one commit must decide, and the others must learn of a failure and of a machine that is gone.
-- **When is a checkpoint?** At a moment at which nothing is under way on any machine, on which all have to agree.
-- **What does a slow machine cost the others?** Its mark decides how long they hold their groups open. Not measured.
+| **More instances or processes after a restart** | State is saved per group and per block or range of key hashes, not per instance or process, so it can be dealt out again. The hash must then be the same in every version |
+| **Outputs that every process writes** | To a store that all processes reach, each writes the chunks it finishes, and the sink in the calling process writes only the metadata, last. Nothing of the results then passes through one process. It needs writing to object storage, which one process cannot do yet either |
+| **A run that outlives a lost process** | A resume from the last checkpoint, with the splits dealt anew among the processes that are left. Among several processes a checkpoint needs a moment at which nothing is under way in any of them and nothing is in line between them, on which all have to agree; that is not designed |
+| **No process that the others need** | With outputs that every process writes and a run that outlives a lost process, the calling process is left with the plan and the word that ends the run. Whether another process may take those over is open |
 
 ## Known limits
 
@@ -352,7 +418,10 @@ them before all others:
 - The reader pays for all decoded blocks of a split at once, though a scan instance has only one or two of them in
   memory. A small limit therefore leaves threads idle: at 1 GB the engine took 4.9 s for the season with 0.62 GB
   resident, against 3.6 s at 2 GB.
-- Splits are folded in no fixed order, so sums of floats can differ in the last digits from run to run.
+- Splits are folded in no fixed order, so sums of floats can differ in the last digits from run to run, and between a
+  run on one process and on several.
+- In a run on several processes every process must reach the inputs under the same address, every result passes
+  through the calling process, and a daemon serves one run at a time.
 - One thread writes a Parquet output, its compression included. That is enough for tables of groups, not for large ones.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.

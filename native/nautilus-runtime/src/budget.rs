@@ -15,7 +15,9 @@ const LOOK: Duration = Duration::from_millis(50);
 /// exceeds the limit unseen.
 ///
 /// All bytes are in one of three places: the fixed ones, which stay; those of a split, which its [`Credit`] gives
-/// back; and those for state, which wait here until leases take them over and give them back.
+/// back; and those for state, which wait here until leases take them over and give them back. What a process of
+/// several holds for the others, the groups it merges and the payloads that have arrived, is among the fixed ones:
+/// nobody could wait for it without waiting for another process.
 pub(crate) struct Budget {
     limit: u64,
     fixed: u64,
@@ -67,8 +69,9 @@ impl Budget {
     /// Waits until the split of this rank, of `split` bytes, and the `state` that it opens fit, and takes them. `None`
     /// if the run has failed.
     ///
-    /// [`check`] has made sure that they fit once everything admitted before is done, which `is_idle` tells. If they
-    /// do not fit even then, nothing is left that could give bytes back, so this is an error and no wait without end.
+    /// [`check`] has made sure that they fit once everything admitted before is done and what was sent to other
+    /// processes has been taken in, which `is_idle` tells. If they do not fit even then, nothing is left that could
+    /// give bytes back, so this is an error and no wait without end.
     pub(crate) fn pay(
         self: &Arc<Self>,
         rank: Rank,
@@ -148,8 +151,9 @@ impl Account for Budget {
     }
 }
 
-/// Refuses a graph for which the reader could wait for ever: when split `r` is to be admitted and everything before it
-/// is done, the state that is still open and the split itself must fit beside the fixed bytes.
+/// Refuses a graph for which the reader could wait for ever: when split `r` is to be admitted, everything before it
+/// is done and nothing waits to be taken in by another process, the state that is still open and the split itself
+/// must fit beside the fixed bytes.
 pub(crate) fn check(graph: &Graph, limit: u64) -> Result<()> {
     let ranks = graph.splits.len();
     // How the open state changes when the split of a rank is admitted.

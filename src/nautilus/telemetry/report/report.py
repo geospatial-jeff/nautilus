@@ -5,6 +5,10 @@ The report is a tree of frozen dataclasses. The schema is treated as a public AP
 stored — ratios like rows/sec and busy % are computed on demand by the query helpers, never persisted,
 so warmup differences cannot create false regressions in a diff. (Selectivity is not computed here at
 all; it is emitted only as a derivation hint for consumers — see the markdown digest.)
+
+A run on several processes gives one report. ``operators`` keeps the rows of every process apart, each with its
+``node``. What is summed over the instances of a stage (the topology, ``edges``, ``summary.per_stage``) is summed over
+the processes as well, because a stage does the same work in each of them.
 """
 
 from __future__ import annotations
@@ -14,7 +18,9 @@ from typing import cast
 
 from nautilus.telemetry.model import EventRecord, InstanceSnapshot, Labels, Snapshot
 
-REPORT_SCHEMA_VERSION = 4  # v4: the native engine — stages, splits and one memory limit (v3: main)
+# v5: the rows and events of several processes — `node` on events and errors, the kind `transport`
+# (v4: the native engine — stages, splits and one memory limit; v3: main)
+REPORT_SCHEMA_VERSION = 5
 
 #: The numeric :class:`OperatorSummary` fields that :meth:`RunReport.ranked_by` may sort on.
 RANKABLE_FIELDS: frozenset[str] = frozenset(
@@ -28,8 +34,9 @@ RANKABLE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-#: The kinds of the instances that data passes through. Of the others there is one each: ``run`` for the run as a whole,
-#: ``store`` for what fetches the input, and ``process`` for the hardware figures.
+#: The kinds of the instances that data passes through. Of the others each process has one row: ``run`` for its part
+#: of the run as a whole, ``store`` for what fetches the input, ``transport`` for what it exchanges with the other
+#: processes of the run, and ``process`` for the hardware figures.
 STAGE_KINDS: frozenset[str] = frozenset({"source", "one_input", "sink"})
 
 
@@ -38,7 +45,8 @@ STAGE_KINDS: frozenset[str] = frozenset({"source", "one_input", "sink"})
 
 @dataclass(frozen=True, slots=True)
 class OperatorNode:
-    """A stage. Its ``num_subtasks`` instances do the same work side by side, each on one thread at a time."""
+    """A stage. Its ``num_subtasks`` instances, counted over all processes, do the same work side by side, each on one
+    thread at a time."""
 
     operator_id: str
     op_class: str
@@ -106,12 +114,17 @@ class OperatorStats:
 
 @dataclass(frozen=True, slots=True)
 class EdgeStats:
-    """What went into a stage, over all its instances. Splits reach the first stage from ``reader``."""
+    """What went into a stage, over all its instances. Splits reach the first stage from ``reader``.
+
+    Each process has a queue of its own in front of a stage. One entry stands for those of all processes.
+    """
 
     src_operator_id: str
     dst_operator_id: str
     batches_received_total: int
     rows_received_total: int
+    #: The most that waited at one time in one process. The queues of two processes are not added up, because their
+    #: highest levels need not fall together.
     max_queue_depth: int
 
 
@@ -126,6 +139,9 @@ class ErrorRecord:
     at_micros: int
     batch_rows: int | None
     split: int | None
+    #: The process that recorded it. A run on several processes has one record of an error from each process whose
+    #: part the error ended.
+    node: str = "local"
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,9 +150,11 @@ class RunMeta:
     started_at_micros: int
     ended_at_micros: int
     wall_micros: int
+    #: The versions are those of the process that called :func:`nautilus.run`.
     nautilus_version: str
     python_version: str
     config_digest: str
+    #: ``threads``, ``cores`` and ``memory_limit_bytes`` are sums over the processes of the run.
     threads: int
     cores: int
     memory_limit_bytes: int
@@ -159,7 +177,7 @@ class OperatorSummary:
 
 @dataclass(frozen=True, slots=True)
 class StageSummary:
-    """All instances of a stage together, and of the busiest one its busy time."""
+    """All instances of a stage together, those of every process, and of the busiest one its busy time."""
 
     operator_id: str
     num_subtasks: int
@@ -181,8 +199,9 @@ class RunSummary:
     total_rows_in: int
     #: Rows, or cells of arrays, that all outputs together have.
     total_rows_out: int
+    #: An error that ended the parts of several processes counts once for each of them.
     total_errors: int
-    #: How long the reader held back the next split for the memory limit.
+    #: How long the readers held back the next split for the memory limit of their process, added up.
     memory_wait_micros: int
     #: In the order in which data passes them.
     per_stage: tuple[StageSummary, ...]
@@ -231,13 +250,27 @@ class RunReport:
 
     # --- Query helpers: sort / filter / project. They surface facts; they never diagnose. --------
 
-    def operator(self, operator_id: str, subtask_index: int = 0) -> OperatorStats | None:
-        """One instance of a stage, or ``run``, ``store`` or ``process``."""
+    @property
+    def nodes(self) -> tuple[str, ...]:
+        """The processes that the report has rows of, the calling process first: ``local``, then the worker daemons
+        of the run as ``worker-<i>@<host>``."""
+        return tuple(dict.fromkeys(o.node for o in self.operators))
+
+    def operator(
+        self, operator_id: str, subtask_index: int = 0, node: str | None = None
+    ) -> OperatorStats | None:
+        """One instance of a stage, or the row ``run``, ``store``, ``transport`` or ``process``.
+
+        ``node`` names the process, as :attr:`nodes` lists them. Without it the first process that has such a row
+        is taken, which is the calling process if it has one.
+        """
         return next(
             (
                 o
                 for o in self.operators
-                if o.operator_id == operator_id and o.subtask_index == subtask_index
+                if o.operator_id == operator_id
+                and o.subtask_index == subtask_index
+                and node in (None, o.node)
             ),
             None,
         )
@@ -248,11 +281,13 @@ class RunReport:
         )
 
     def total(self, name: str) -> int:
-        """A counter of the catalog, summed over all instances and labels. 0 if nothing recorded it."""
+        """A counter of the catalog, summed over all instances of all processes and all labels. 0 if nothing recorded
+        it."""
         return sum(_point_total(o.counters, name) for o in self.operators)
 
     def peak(self, name: str) -> float | None:
-        """The largest value that a gauge of the catalog had in any instance. ``None`` if nothing recorded it."""
+        """The largest value that a gauge of the catalog had in any instance of any process. ``None`` if nothing
+        recorded it."""
         return max(
             (g.max for o in self.operators for g in o.gauges if g.name == name), default=None
         )
@@ -372,28 +407,62 @@ def _stage_summary(instances: list[OperatorStats]) -> StageSummary:
     )
 
 
+def _stages(operators: tuple[OperatorStats, ...]) -> dict[str, list[OperatorStats]]:
+    """The instances of each stage over all processes, the stages in the order in which data passes them.
+
+    The rows of one process have that order, but a process can be without a stage that another has: only some
+    merge, and only the calling process has sinks. So a stage that the processes before did not have is put behind
+    the stage that it follows in its own process.
+    """
+    order: list[str] = []
+    stages: dict[str, list[OperatorStats]] = {}
+    # The stage of the last row of each process.
+    before: dict[str, str] = {}
+    for o in operators:
+        if o.kind not in STAGE_KINDS:
+            continue
+        if o.operator_id not in stages:
+            follows = before.get(o.node)
+            order.insert(order.index(follows) + 1 if follows is not None else 0, o.operator_id)
+        stages.setdefault(o.operator_id, []).append(o)
+        before[o.node] = o.operator_id
+    return {name: stages[name] for name in order}
+
+
 def _build_edges(
     operators: tuple[OperatorStats, ...], per_stage: tuple[StageSummary, ...]
 ) -> tuple[EdgeStats, ...]:
-    """The figures of each queue, which is labelled with the stages on both sides of it."""
+    """The figures of the queues, which are labelled with the stages on both sides of them: one entry for the
+    queues of all processes that have the same two stages."""
     received = {stage.operator_id: stage for stage in per_stage}
-    edges = []
+    order = list(received)
+    deepest: dict[tuple[str, str], int] = {}
     for o in operators:
         for g in o.gauges:
-            if g.name == "edge.queue_depth":
-                labels = dict(g.labels)
-                stage = received[labels["edge_dst"]]
-                edges.append(
-                    EdgeStats(
-                        src_operator_id=labels["edge_src"],
-                        dst_operator_id=stage.operator_id,
-                        batches_received_total=stage.batches_in_total,
-                        rows_received_total=stage.rows_in_total,
-                        max_queue_depth=int(g.max),
-                    )
-                )
-    order = list(received)
-    return tuple(sorted(edges, key=lambda e: order.index(e.dst_operator_id)))
+            if g.name != "edge.queue_depth":
+                continue
+            labels = dict(g.labels)
+            src, dst = labels["edge_src"], labels["edge_dst"]
+            if dst not in received:
+                continue
+            at = order.index(dst)
+            # A process names the stage before in its own list of stages, also when no process has an instance of
+            # that one, as with the merge stage of a run in which no group has splits in two processes. The entry
+            # then names the stage before that has instances. `reader` in front of the first stage is none.
+            if at > 0 and src not in received:
+                src = order[at - 1]
+            deepest[src, dst] = max(deepest.get((src, dst), 0), int(g.max))
+    # By the stage that receives; `sorted` keeps two queues in front of one stage in the order of the rows.
+    return tuple(
+        EdgeStats(
+            src_operator_id=src,
+            dst_operator_id=dst,
+            batches_received_total=received[dst].batches_in_total,
+            rows_received_total=received[dst].rows_in_total,
+            max_queue_depth=depth,
+        )
+        for (src, dst), depth in sorted(deepest.items(), key=lambda edge: order.index(edge[0][1]))
+    )
 
 
 def _build_topology(stages: dict[str, list[OperatorStats]]) -> Topology | None:
@@ -424,6 +493,7 @@ def _build_errors(events: tuple[EventRecord, ...]) -> tuple[ErrorRecord, ...]:
                 at_micros=ev.at_micros,
                 batch_rows=_opt_int(f.get("batch_rows")),
                 split=_opt_int(f.get("split")),
+                node=ev.node,
             )
         )
     return tuple(errors)
@@ -435,12 +505,8 @@ def _opt_int(v: object) -> int | None:
 
 def build_report(snapshot: Snapshot, *, meta: RunMeta) -> RunReport:
     """Aggregate what the engine has recorded into one immutable :class:`RunReport`."""
-    # The snapshot has the instances of one stage after the other, in the order in which data passes them.
     operators = tuple(_operator_stats(s) for s in snapshot.instances)
-    stages: dict[str, list[OperatorStats]] = {}
-    for o in operators:
-        if o.kind in STAGE_KINDS:
-            stages.setdefault(o.operator_id, []).append(o)
+    stages = _stages(operators)
     per_stage = tuple(_stage_summary(of) for of in stages.values())
     edges = _build_edges(operators, per_stage)
     events = tuple(sorted(snapshot.events, key=lambda e: (e.at_micros, e.seq)))
@@ -458,7 +524,8 @@ def build_report(snapshot: Snapshot, *, meta: RunMeta) -> RunReport:
         total_errors=sum(o.error_count for o in operators),
         memory_wait_micros=total("memory.wait_micros"),
         per_stage=per_stage,
-        # The run, store and process rows are not dataflow stages; report.operator("process") and the like have them.
+        # The run, store, transport and process rows are not dataflow stages; report.operator("process") and the like
+        # have them.
         per_operator=tuple(_operator_summary(o) for o in operators if o.kind in STAGE_KINDS),
         deepest_queue=max(
             ((f"{e.src_operator_id}->{e.dst_operator_id}", e.max_queue_depth) for e in edges),

@@ -95,6 +95,7 @@ fn a_burst_of_short_frames_loses_none() {
         fixed_bytes: 0,
         outputs: vec![],
         store: Store::new(1),
+        remote: None,
     };
     let start = Instant::now();
     let limits = Limits { threads: 12, memory: 500 };

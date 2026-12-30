@@ -13,6 +13,13 @@ import measure
 
 _TIMEOUT_S = 600
 
+#: For each line, the name of its input in the line's folder of ``TARGETS_DATA``, and what a run goes
+#: through.
+LINES = {
+    "parquet": ("input", ("rows", 1 << 28)),
+    "zarr": ("input.zarr", ("cells", 240 * 721 * 1440)),
+}
+
 
 def main(folder: pathlib.Path, programs: dict[str, str], source: str, size: tuple[str, int]) -> int:
     parser = argparse.ArgumentParser(description=f"Measure the {folder.name} line.")

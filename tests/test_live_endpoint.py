@@ -109,7 +109,7 @@ def test_concurrent_polls_never_race(gate: Gate) -> None:
             for _ in range(SCENES):
                 gate.permits.release()
                 docs = await asyncio.gather(*[_report(url) for _ in range(4)])
-                assert all(doc["schema_version"] == 4 for doc in docs)
+                assert all(doc["schema_version"] == 5 for doc in docs)
             await _until(url, lambda doc: doc["status"] == "completed")
         finally:
             await _end(task)

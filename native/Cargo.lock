@@ -45,6 +45,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
+ "arrow-ipc",
  "arrow-ord",
  "arrow-row",
  "arrow-schema",
@@ -1264,6 +1265,7 @@ dependencies = [
  "nautilus-cog",
  "nautilus-core",
  "nautilus-expr",
+ "nautilus-net",
  "nautilus-operators",
  "nautilus-parquet",
  "nautilus-reduce",
@@ -1271,6 +1273,7 @@ dependencies = [
  "nautilus-store",
  "nautilus-zarr",
  "parquet",
+ "serde",
  "serde_json",
  "tempfile",
  "zstd",
@@ -1283,6 +1286,26 @@ dependencies = [
  "nautilus-core",
  "proptest",
  "serde_json",
+]
+
+[[package]]
+name = "nautilus-net"
+version = "0.2.0"
+dependencies = [
+ "arrow",
+ "aws-lc-rs",
+ "bytes",
+ "crossbeam-channel",
+ "nautilus-core",
+ "nautilus-runtime",
+ "nautilus-store",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

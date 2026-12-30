@@ -11,9 +11,10 @@ use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{Float64Type, Int32Type, Int64Type};
 use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
-use nautilus_engine::{Options, Snapshot, run};
+use nautilus_engine::{Figures, Options, Snapshot, run, run_on};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+use common::cluster::Daemons;
 use common::{Random, document, registry, tiff};
 
 /// Tiles of red and nir; those of scl are half as wide.
@@ -32,6 +33,12 @@ fn chunk(group: &Path, array: &str, month: usize, [row, column]: [usize; 2], byt
 fn of_outputs(record: &Snapshot, stage: &str, name: &str) -> [u64; 2] {
     let counters = || record.of(stage).flat_map(|of| &of.counters).filter(|(found, ..)| *found == name);
     ["0", "1"].map(|output| counters().filter(|(_, labels, _)| labels[0].1 == output).map(|(.., value)| value).sum())
+}
+
+/// The cells that the scan of a worker daemon has read.
+fn rows_in(figures: &Figures) -> u64 {
+    let counters = figures.instances.iter().filter(|row| row.operator_id == "scan").flat_map(|row| &row.counters);
+    counters.filter(|(name, ..)| name == "operator.rows_in").map(|(.., value)| value).sum()
 }
 
 #[test]
@@ -91,7 +98,10 @@ fn equals_a_loop_over_all_pixels() {
         Constant::Raster(Arc::new(Labels::new(&fields, [rows, columns], Some(0)).unwrap())),
     ];
 
-    for threads in [1, 3, 8] {
+    // On one process, and on one that has one or two worker daemons beside it.
+    for (threads, others) in [(1, 0), (3, 0), (8, 0), (2, 1), (2, 2)] {
+        let daemons = Daemons::start(others);
+        let cluster = daemons.cluster();
         let out = tempfile::tempdir().unwrap();
         let (group, file) = (out.path().join("monthly.zarr"), out.path().join("weekly.parquet"));
         let mut plan = document("season");
@@ -101,21 +111,28 @@ fn equals_a_loop_over_all_pixels() {
         plan["outputs"][1]["sink"]["write_parquet"]["path"] = file.to_str().into();
         let options = Options { threads: Some(threads), memory: None };
         let registry = registry();
-        run(&plan.to_string(), &constants, options, &registry, &mut || false).unwrap();
+        run_on(&plan.to_string(), &constants, options, &cluster, &registry, &mut || false).unwrap();
         let record = registry.snapshot();
-        let last = |name| record.gauge("run", name).unwrap().last;
-        assert_eq!((last("memory.unreturned_bytes"), last("state.groups_open")), (0, 0));
-        assert_eq!(record.counter("scan", "operator.rows_in"), (scenes.len() * rows * columns) as u64);
-        // The number of groups is per block for the months.
-        let (months, cells) = (monthly.len() as u64, (rows * columns) as u64);
-        // The filter of both outputs is the same. That some pixels are in no field shows only in the groups.
-        let kept: u64 = monthly.values().flatten().map(|cell| cell.1 as u64).sum();
-        assert_eq!(of_outputs(&record, "scan", "output.rows_kept"), [kept; 2]);
-        assert_eq!(of_outputs(&record, "sink", "output.rows_written"), [months * cells, weekly.len() as u64]);
-        let weeks = scenes.iter().map(|scene| scene.1).collect::<std::collections::BTreeSet<_>>().len() as u64;
-        assert_eq!(of_outputs(&record, "state", "output.groups_closed"), [months * 4, weeks]);
-        let files = fs::metadata(&file).unwrap().len();
-        assert_eq!(of_outputs(&record, "sink", "output.bytes_written")[1], files);
+        // Every split is read by one process, whichever it is dealt to.
+        let workers = cluster.figures.read();
+        assert!(workers.iter().all(|figures| figures.status == "completed"), "{others} daemons");
+        let read = record.counter("scan", "operator.rows_in") + workers.iter().map(rows_in).sum::<u64>();
+        assert_eq!(read, (scenes.len() * rows * columns) as u64, "{others} daemons");
+        // The calling process records its own part. Alone, that is the whole run.
+        if others == 0 {
+            let last = |name| record.gauge("run", name).unwrap().last;
+            assert_eq!((last("memory.unreturned_bytes"), last("state.groups_open")), (0, 0));
+            // The number of groups is per block for the months.
+            let (months, cells) = (monthly.len() as u64, (rows * columns) as u64);
+            // The filter of both outputs is the same. That some pixels are in no field shows only in the groups.
+            let kept: u64 = monthly.values().flatten().map(|cell| cell.1 as u64).sum();
+            assert_eq!(of_outputs(&record, "scan", "output.rows_kept"), [kept; 2]);
+            assert_eq!(of_outputs(&record, "sink", "output.rows_written"), [months * cells, weekly.len() as u64]);
+            let weeks = scenes.iter().map(|scene| scene.1).collect::<std::collections::BTreeSet<_>>().len() as u64;
+            assert_eq!(of_outputs(&record, "state", "output.groups_closed"), [months * 4, weeks]);
+            let files = fs::metadata(&file).unwrap().len();
+            assert_eq!(of_outputs(&record, "sink", "output.bytes_written")[1], files);
+        }
 
         let attributes: serde_json::Value =
             serde_json::from_slice(&fs::read(group.join("zarr.json")).unwrap()).unwrap();

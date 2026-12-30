@@ -10,8 +10,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
-/// Writes the rows in the order in which groups finish. The one instance also compresses, which is enough for a table
-/// of groups and would not be for a large one.
+/// Writes the rows in the order in which their parts arrive; nothing sorts them. The one instance also compresses,
+/// which is enough for a table of groups and would not be for a large one.
 pub struct FileWriter {
     target: PathBuf,
     staged: PathBuf,
@@ -59,12 +59,18 @@ impl Sink for FileWriter {
         Ok(Box::new(Rows))
     }
 
+    fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
+        Ok(Box::new(Rows))
+    }
+
     fn encoder_bytes(&self) -> u64 {
         0
     }
 
     fn add(&mut self, part: Encoded) -> Result<()> {
-        let Encoded::Table(table) = part else { return Err(Error::internal("a Parquet file got a written part")) };
+        let Encoded::Table(table) = part else {
+            return Err(Error::internal("a Parquet file got a part that is no table"));
+        };
         if self.writer.is_none() {
             let file = BufWriter::new(File::create(&self.staged).map_err(|e| self.failed(e))?);
             let how = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
@@ -102,6 +108,7 @@ impl Drop for FileWriter {
     }
 }
 
+/// The encoder of every process of a run, with the sink or without it: a table goes on to the sink as it is.
 struct Rows;
 
 impl Encoder for Rows {

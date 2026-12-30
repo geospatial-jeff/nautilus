@@ -2,6 +2,7 @@
 """The season with nautilus."""
 
 import os
+from typing import Any
 
 import job as jobs
 import pyarrow as pa
@@ -41,7 +42,14 @@ def main() -> None:
         weekly.write_parquet(job.out / "field_week.parquet"),
     ]
     memory = int(os.environ.get("SEASON_MEMORY_LIMIT", 2_000_000_000))
-    result = nt.run(outputs, memory=memory)
+    # Set by scale_out.py alone. Without them the run has one thread per core, on this process.
+    options: dict[str, Any] = {}
+    if "SEASON_THREADS" in os.environ:
+        options["threads"] = int(os.environ["SEASON_THREADS"])
+    if "SEASON_DAEMONS" in os.environ:
+        daemons = [daemon.rpartition(":") for daemon in os.environ["SEASON_DAEMONS"].split(",")]
+        options["daemons"] = [(host, int(port)) for host, _, port in daemons]
+    result = nt.run(outputs, memory=memory, **options)
     if "SEASON_REPORT" in os.environ:
         print(result.telemetry.to_json(), flush=True)
 

@@ -206,6 +206,7 @@ async def serve_graph(
     threads: int | None = None,
     memory: int | str | None = None,
     telemetry: TelemetryConfig | None = None,
+    daemons: list[tuple[str, int]] | None = None,
     host: str = "127.0.0.1",
     port: int = 8787,
     linger: bool = True,
@@ -215,8 +216,9 @@ async def serve_graph(
     on_failed: Callable[[Exception, str], None] = _print_failure,
 ) -> None:
     """Serve a live dashboard while running ``graph``: the outputs that :func:`nautilus.run` takes, or a
-    :class:`nautilus.Dataset`, whose rows are computed and dropped. ``threads``, ``memory`` and ``telemetry`` are those
-    of :func:`nautilus.run`.
+    :class:`nautilus.Dataset`, whose rows are computed and dropped. ``threads``, ``memory``, ``telemetry`` and
+    ``daemons`` are those of :func:`nautilus.run`. With ``daemons`` the dashboard shows the worker daemons as well,
+    each as it was when it last sent its figures.
 
     When the run is over this keeps serving the final report (with ``linger``) until cancelled. ``max_seconds`` caps
     the whole session, the run included. Cancellation (Ctrl-C from the CLI) and ``max_seconds`` end a run that is
@@ -239,9 +241,22 @@ async def serve_graph(
 
     def compute() -> None:
         if isinstance(graph, Dataset):
-            graph.run(threads=threads, memory=memory, telemetry=telemetry, registry=registry)
+            graph.run(
+                threads=threads,
+                memory=memory,
+                telemetry=telemetry,
+                registry=registry,
+                daemons=daemons,
+            )
         else:
-            run(graph, threads=threads, memory=memory, telemetry=telemetry, registry=registry)
+            run(
+                graph,
+                threads=threads,
+                memory=memory,
+                telemetry=telemetry,
+                registry=registry,
+                daemons=daemons,
+            )
 
     run_task = asyncio.create_task(asyncio.to_thread(compute))
     failure: Exception | None = None

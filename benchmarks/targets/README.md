@@ -63,14 +63,43 @@ busy they were: close to four times the wall time, a run measures the server and
 season are the pixels of all three bands in the window. `peak_rss_bytes` and `peak_footprint_bytes` are for
 the whole process, imports included; `measure.py` says how the two differ.
 
+## What dividing a run costs
+
+nautilus can divide a run among the process that calls it and worker daemons. `scale_out.py` measures what
+the division itself costs, with `engine_job.py` of a line and daemons that it starts on this machine:
+
+```sh
+ENV/bin/python benchmarks/targets/scale_out.py parquet --daemons 1 2 3 --threads 2
+ENV/bin/python benchmarks/targets/scale_out.py season --daemons 1 2 --threads 4 --scale M --delay-ms 25
+```
+
+A program `PxT` is `P` processes, the calling one included, with `T` threads each (`--threads`). Daemons on
+the same machine add no cores, so the run to compare `3x2` with is `1x6`, one process with the same six
+threads, and the runner times that one too. The difference between the two is what the run pays for
+planning in every process, for the connections, for merging the groups that lie in two processes, and for
+results that cross to the calling process. What a second machine gains takes a second machine to measure,
+and this runner does not do it.
+
+Every run gets daemons of its own. Starting them is not timed, but what they use is in the record:
+`cpu_seconds` includes theirs, and `other_cores_busy` does not count it. `peak_rss_bytes` and
+`peak_footprint_bytes` are the sum over all processes. For the Parquet and Zarr lines that sum adds the
+peak of the calling process to the largest sum of the daemons, sampled 20 times a second, so it can be
+above what the processes held at any one moment.
+
+`--memory BYTES` is the limit of each process. Without it the processes of the season get 2 GB each, and
+those of the other lines half of the machine's memory each. `within_memory_limit` of the season compares
+the sum with the limits of all processes together.
+
 ## What `engine_job.py` must do
 
 It runs in the environment that runs the runner, so install nautilus there.
 
 ### `parquet/engine_job.py`
 
-Defines `job(source: str)`. `source` is a directory of `*.parquet` files with the columns `key` (int64),
-`value` (float64) and `unused` (int64, not needed). There are no nulls.
+Defines `job(source: str, **options)`. `source` is a directory of `*.parquet` files with the columns `key`
+(int64), `value` (float64) and `unused` (int64, not needed). There are no nulls. The line's runner gives no
+`options`. `scale_out.py` gives `threads`, and `memory` and `daemons` when it has them, as `nautilus.run`
+takes them; the job passes them to its run.
 
 Returns one row per key, in any order, as a `pyarrow.Table` or any object with `__arrow_c_stream__`:
 
@@ -82,9 +111,9 @@ Returns one row per key, in any order, as a `pyarrow.Table` or any object with `
 
 ### `zarr/engine_job.py`
 
-Defines `job(source: str)`. `source` is a Zarr v3 group with `temperature` (float32, dimensions `time`,
-`latitude`, `longitude`, one zstd chunk per time step) and a coordinate array per dimension. There are no
-missing cells.
+Defines `job(source: str, **options)`, with `options` as for the Parquet line. `source` is a Zarr v3 group
+with `temperature` (float32, dimensions `time`, `latitude`, `longitude`, one zstd chunk per time step) and a
+coordinate array per dimension. There are no missing cells.
 
 Returns one row per latitude, in any order, in the same forms:
 
@@ -93,7 +122,8 @@ Returns one row per latitude, in any order, in the same forms:
 | `latitude` | float64 | the values of the array `latitude`, unchanged |
 | `mean` | float64 | mean over time and longitude, within 1e-9 relative; adding in float32 misses this |
 
-A `job` that starts other processes is refused, because the runner would not see their memory.
+A `job` that starts other processes is refused, because the runner would not see their memory. The daemons
+of `scale_out.py` are started by that runner, which measures them.
 
 ### `season/engine_job.py`
 
@@ -106,8 +136,10 @@ environment:
 | `SEASON_BASE_URL` | the address to put before `/` and a band's `key` from the manifest |
 | `SEASON_OUT` | an empty directory for the outputs |
 | `SEASON_MEMORY_LIMIT` | bytes; set only when the runner got `--memory-limit` |
+| `SEASON_THREADS` | threads of the process; set only by `scale_out.py` |
+| `SEASON_DAEMONS` | `host:port,...` of worker daemons to divide the run among; set only by `scale_out.py`, for a run with daemons |
 
-`job.load()` in `season/job.py` reads all but the last. The program may use it, and `field_raster` from
+`job.load()` in `season/job.py` reads the first three. The program may use it, and `field_raster` from
 `season/user_code.py`, before its plan starts.
 
 For each scene it reads the window of `red` and `nir` (uint16) and of `scl` (uint8). `scl` has half the

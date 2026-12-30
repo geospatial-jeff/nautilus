@@ -4,8 +4,9 @@ on:
   push:
   pull_request:
 
-# The test of the image: builds it, runs the job of docker-compose.yml in a container with limited cores and memory,
-# and checks the report that the job leaves on the mounted volume.
+# The test of the image: builds it, runs the job of docker-compose.yml across three containers with limited cores and
+# memory, two worker daemons and the process that calls them, and checks the report that the job leaves on the mounted
+# volume.
 # Separate from the base CI so a Docker-less contributor's run is unaffected; the GitHub-hosted ubuntu
 # runner ships Docker and the compose plugin.
 jobs:

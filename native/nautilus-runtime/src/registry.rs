@@ -3,12 +3,15 @@
 //! It is made before the run by whoever wants to read it, so it is there whatever becomes of the run: a run that
 //! fails leaves behind what was counted until then. [`RecorderRegistry::snapshot`] may be called from any thread at
 //! any time. It loads the numbers and stops nobody, see [`nautilus_core::telemetry`].
+//!
+//! A registry holds what one process records. In a run on several processes each has its own, and whoever wants the
+//! figures of the whole run puts their snapshots together.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use nautilus_core::telemetry::{
-    EventLog, EventRecord, GaugeData, InstanceSnapshot, RunRecorder, StoreRecorder, Tier, Value,
+    EventLog, EventRecord, GaugeData, InstanceSnapshot, RunRecorder, StoreRecorder, Tier, TransportRecorder, Value,
 };
 use nautilus_core::{Error, ErrorKind, Rank, Result};
 
@@ -66,7 +69,8 @@ pub struct Snapshot {
     pub outputs: Vec<String>,
     /// What `explain` says about the run, once it is planned.
     pub plan: String,
-    /// The instances of all stages in order, then the run, then the store. Empty if nothing is recorded.
+    /// The instances of all stages in order, then the run, then the store, then in a run on several processes the
+    /// transport. Empty if nothing is recorded.
     pub instances: Vec<InstanceSnapshot>,
     /// Oldest first.
     pub events: Vec<EventRecord>,
@@ -75,7 +79,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The recorders of a stage, or the one of `run` or `store`.
+    /// The recorders of a stage, or the one of `run`, `store` or `transport`.
     pub fn of<'a>(&'a self, operator_id: &'a str) -> impl Iterator<Item = &'a InstanceSnapshot> {
         self.instances.iter().filter(move |instance| instance.operator_id == operator_id)
     }
@@ -100,6 +104,8 @@ pub struct RecorderRegistry {
     store: Option<Arc<StoreRecorder>>,
     /// `None` until the run is planned, because only then is it known which instances there are.
     run: OnceLock<Arc<RunRecorder>>,
+    /// Empty in a run on one process, and until the other processes of the run are known.
+    transport: OnceLock<Arc<TransportRecorder>>,
     facts: Mutex<Facts>,
 }
 
@@ -139,12 +145,36 @@ impl RecorderRegistry {
     pub fn new(tier: Tier, event_log_capacity: usize) -> Arc<RecorderRegistry> {
         let log = Arc::new(EventLog::new(tier, event_log_capacity));
         let store = (tier > Tier::Off).then(|| Arc::new(StoreRecorder::new(log.clone())));
-        Arc::new(RecorderRegistry { tier, log, store, run: OnceLock::new(), facts: Mutex::default() })
+        let (run, transport) = (OnceLock::new(), OnceLock::new());
+        Arc::new(RecorderRegistry { tier, log, store, run, transport, facts: Mutex::default() })
     }
 
     /// The recorder for the store, which is made before the run is planned.
     pub fn store(&self) -> Option<Arc<StoreRecorder>> {
         self.store.clone()
+    }
+
+    /// The tier up to which this registry records. A run on several processes tells it to the other processes, which
+    /// then record as much.
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    /// How many events the log keeps, as [`RecorderRegistry::new`] was given it.
+    pub fn event_log_capacity(&self) -> usize {
+        self.log.capacity()
+    }
+
+    /// The recorder of the traffic with the other processes, made at the first call. `None` at [`Tier::Off`]. A run
+    /// on one process never calls this, and its snapshot has no such row.
+    ///
+    /// `names` has one name per process of the run, in their order, as [`TransportRecorder::new`] takes them. Those of
+    /// a later call are not looked at.
+    pub fn transport(&self, names: &[String]) -> Option<Arc<TransportRecorder>> {
+        if self.tier == Tier::Off {
+            return None;
+        }
+        Some(self.transport.get_or_init(|| Arc::new(TransportRecorder::new(names, self.log.clone()))).clone())
     }
 
     /// Says that a run begins, with its plan. A registry serves one run, because its numbers are never set back.
@@ -276,6 +306,7 @@ impl RecorderRegistry {
             run.level("memory.resident_bytes", &[], Some(resident));
         }
         snapshot.instances.push(store.read());
+        snapshot.instances.extend(self.transport.get().map(|transport| transport.read()));
         // A run that was cancelled has a cause and no error.
         if let Some((instance, exc_type)) = failure
             && snapshot.status != Status::Cancelled
@@ -305,4 +336,37 @@ fn process_bytes() -> [GaugeData; 2] {
         // The two come from different calls, and the peak can be a few percent below a sample.
         GaugeData { last: resident, min: resident, max: memory::peak_resident_bytes().max(resident) },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(registry: &RecorderRegistry) -> Vec<&'static str> {
+        registry.snapshot().instances.iter().map(|row| row.operator_id).collect()
+    }
+
+    #[test]
+    fn only_a_run_on_several_processes_has_the_row_of_the_transport() {
+        let registry = RecorderRegistry::new(Tier::Counters, 8);
+        assert_eq!(rows(&registry), ["run", "store"]);
+
+        let names = ["local", "worker-0@a"].map(String::from);
+        let transport = registry.transport(&names).unwrap();
+        transport.peers[1].frames_received.add(3);
+        assert_eq!(rows(&registry), ["run", "store", "transport"]);
+        let labels = vec![("peer", "worker-0@a".to_string())];
+        let frames = ("transport.frames_received", labels, 3);
+        assert!(registry.snapshot().of("transport").any(|row| row.counters.contains(&frames)));
+        // The same recorder, whatever the names of a later call.
+        let again = registry.transport(&[]).unwrap();
+        assert!(Arc::ptr_eq(&transport, &again) && again.peers.len() == 2);
+    }
+
+    #[test]
+    fn nothing_records_the_transport_when_recording_is_off() {
+        let registry = RecorderRegistry::new(Tier::Off, 8);
+        assert!(registry.transport(&["local".to_string()]).is_none());
+        assert!(registry.snapshot().instances.is_empty());
+    }
 }

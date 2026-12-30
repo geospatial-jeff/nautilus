@@ -9,9 +9,9 @@
   <a href="https://geospatial-jeff.github.io/nautilus/"><strong>Documentation</strong></a>
 </p>
 
-nautilus computes over large arrays and tables on all cores of one machine, inside a memory limit that you set. You
-describe the computation in Python. A compiled engine plans it, reads and computes on threads that share memory, and
-returns when the result is complete. No Python code runs in between.
+nautilus computes over large arrays and tables on all cores of one machine or of several, inside a memory limit that
+you set. You describe the computation in Python. A compiled engine plans it, reads and computes on threads that share
+memory, and returns when the result is complete. No Python code runs in between.
 
 This finds, for a stack of satellite images, the largest vegetation index of every pixel and month, and the mean per
 field and week. Both results come from one pass over the images:
@@ -70,13 +70,30 @@ nautilus task "make this pipeline faster" --on jobs:totals
 
 Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).
 
+## Running on several machines
+
+A run is one process unless you name worker daemons. Then it is divided among your process and them: each reads and
+computes a share of the input, and your process writes the outputs.
+
+```bash
+# on each machine: a daemon that waits for runs, under the name at which the other daemons reach it
+nautilus worker --listen 0.0.0.0:9000 --advertise worker-0
+# where the outputs are to be written: the same pipeline, divided among this process and the daemons
+nautilus run jobs:totals --daemons worker-0:9000,worker-1:9000
+```
+
+In Python the daemons are an argument: `nt.run(outputs, daemons=[("worker-0", 9000), ("worker-1", 9000)])`. Every
+machine must find the inputs under the same path or address, and all need the same secret in
+`NAUTILUS_CLUSTER_SECRET`, without which a daemon listens only on its own machine.
+[`docs/deployment.md`](docs/deployment.md) has the rest.
+
 ## Running in a container
 
 The `Dockerfile` builds an image with the engine and the `nautilus` command, and `docker-compose.yml` runs a job with it
-that makes its own input:
+on three containers, two worker daemons and the process that calls them. The job makes its own input:
 
 ```bash
-docker compose up --build      # builds the image, runs the job, leaves its report in .compose-out/
+docker compose up --build      # builds the image, starts the daemons, runs the job, leaves its report in .compose-out/
 ```
 
 [`docs/deployment.md`](docs/deployment.md) says how to run your own pipeline in it and on Kubernetes.
@@ -98,10 +115,10 @@ read, and `nt.explain(outputs)` shows what the engine would do with one that can
 [DSL reference](docs/dsl-reference.md) has every verb and its rules.
 
 On an Apple M2 Pro the three jobs are faster than the short programs a user could write instead, such as DuckDB or a
-numpy loop. [`benchmarks/targets/`](benchmarks/targets/README.md) has the jobs and the programs, and
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) the figures and what is built next. [`DESIGN.md`](DESIGN.md) says
-why the engine is built the way it is. The earlier engine, written in Python, is on the branch `main`, and the published
-documentation describes that one until this branch is merged.
+numpy loop. What a second machine adds has not been measured. [`benchmarks/targets/`](benchmarks/targets/README.md) has
+the jobs and the programs, and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) the figures and what is built next.
+[`DESIGN.md`](DESIGN.md) says why the engine is built the way it is. The earlier engine, written in Python, is on the
+branch `main`, and the published documentation describes that one until this branch is merged.
 
 ## Build and test
 

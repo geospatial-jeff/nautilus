@@ -57,6 +57,8 @@ class EventRecord:
     operator_id: str
     name: str
     fields: tuple[tuple[str, object], ...]
+    #: The process that recorded it, named as the ``node`` of its rows is. ``seq`` counts per process.
+    node: str = "local"
 
     def as_dict(self) -> dict[str, object]:
         return dict(self.fields)
@@ -64,7 +66,10 @@ class EventRecord:
 
 @dataclass(frozen=True, slots=True)
 class InstanceSnapshot:
-    """A frozen, picklable point-in-time read of one instance's instruments."""
+    """A frozen, picklable point-in-time read of one instance's instruments.
+
+    ``operator_id``, ``subtask_index`` and ``node`` together name one row of a snapshot.
+    """
 
     operator_id: str
     op_class: str
@@ -107,9 +112,14 @@ def read_snapshot(raw: Mapping[str, Any]) -> Snapshot:
         )
         for one in raw["instances"]
     )
-    events = tuple(
-        EventRecord(**{**one, "fields": tuple(sorted(one["fields"].items()))})
-        for one in raw["events"]
-    )
+    events = tuple(_event(one) for one in raw["events"])
     outputs = tuple(raw["outputs"])
     return Snapshot(**{**raw, "outputs": outputs, "instances": instances, "events": events})
+
+
+def _event(raw: Mapping[str, Any]) -> EventRecord:
+    fields = dict(raw["fields"])
+    # The engine names the process of an event among its fields, and only for an event of a worker daemon. Here the
+    # name is no field: the catalog declares the fields of an event, and where it was recorded is none of them.
+    node = str(fields.pop("node", "local"))
+    return EventRecord(**{**raw, "fields": tuple(sorted(fields.items())), "node": node})

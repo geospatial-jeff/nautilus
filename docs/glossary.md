@@ -41,16 +41,20 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Sink** — The end of the graph: it consumes the result of one output (`Sink`; for `write_parquet`,
   `write_zarr` and `collect`). It writes under another name and makes the output visible in one step at
   the end, so an incomplete output cannot be opened.
-- **Stage** — One of the four steps that the engine divides every run into (`Stage`). **scan** decodes,
+- **Stage** — One of the steps that the engine divides every run into (`Stage`). **scan** decodes,
   filters and computes, and folds state that is small; **state** folds what the scan sends or merges what
-  it folded; **encode** compresses; **sink** writes.
+  it folded; **encode** compresses; **sink** writes. A run on several processes has a fifth between state
+  and encode, **merge**, which adds up what several processes have folded of one group. Every process has
+  the same stages, except that only the calling process has the sink.
 - **Edge** — The way from one stage to a later one (`To`). A frame goes either to a certain instance,
-  because that one holds the state it belongs to, or to whichever instance is free first.
+  because that one holds the state it belongs to, or to whichever instance is free first. In a run on
+  several processes that instance may be in another process.
 - **Instance (subtask)** — One parallel copy of an operator. A stage runs
   as that many independent instances, each handling a subset of the data on one thread at a time, numbered
   from zero. The scan and encode have one per thread, state has one per owner or merger, and the sink stage
-  one per output.
-- **Parallelism (`threads`)** — The number of threads that compute.
+  one per output. Each process of a run has its own.
+- **Parallelism (`threads`)** — The number of threads that compute in a process. A run on several
+  processes computes on the threads of all of them, and each has the number that it was started with.
 
 ## From graph to run (compile)
 
@@ -76,11 +80,13 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Compile (lowering)** — The one-time step that turns a plan document into a physical plan, done by the
   **planner** (`planner::plan`). It opens the headers of the files, checks names and types, chooses a
   layout for every key, puts the splits in order and computes how much memory the state needs. It runs
-  once, before the first split is read.
+  once, before the first split is read. In a run on several processes each process compiles for itself,
+  in the order that the calling process chose, and a worker daemon that finds other splits than the calling
+  process refuses the run.
 - **Physical plan** — The runnable result of compiling: the splits in rank order, and for each output its
   expressions, the layout of its state, who holds it and when each group closes (`PhysicalPlan`).
   `nt.explain` prints it. It holds opened sources and sinks, so unlike the plan document it cannot be
-  serialized.
+  serialized: a worker daemon is sent the plan document.
 
 ## Frames — what moves between stages
 
@@ -102,15 +108,19 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Dropped** — Said of a cell that a `filter` did not keep (`Chunk::selected`). It is no row at all, so
   nothing counts it.
 - **Rank** — The place of a split in the order in which the planner has them read, counted from 0 (`Rank`).
+  A process of a run on several counts the splits of its own range from 0.
 - **Ticket** — What ties a frame to its cause, a split or an advance (`Ticket`). Whatever is sent while a
   frame is handled carries the same ticket. When the last copy of a split's ticket is gone, the split is
   finished: all of it has been folded.
-- **Mark** — The lowest rank that is not finished. Everything before it is in the state.
+- **Mark** — The lowest rank that is not finished. Everything before it is in the state. Each process of
+  a run has its own mark, for its own splits.
 - **Advance (control frame)** — Tells every instance of a stage that the mark has passed the end of one or
   more groups, so that they close and send on what they hold. The next stage is told only when
   everything that the one before sent because of it has been handled.
 - **EOS (end of stream)** — The advance to the last mark. There is no other signal for the end of the
-  input. The job is done once all sinks have handled it, and made their outputs visible.
+  input. The job is done once all sinks have handled it, and made their outputs visible. In a run on
+  several processes a merger gets it only when every other process has sent all its parts, and the sinks
+  only when every other process has sent all that it compressed.
 
 ## Time
 
@@ -144,7 +154,16 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Owner** — The one instance of the state stage that holds the state of a block, when the result
   has a value per pixel (`HeldBy::Owners`). The scan sends it the cells.
 - **Merger** — The one instance of the state stage that adds up what the instances of the scan have folded,
-  when the state is small enough for each of them to have a copy (`HeldBy::Scan`).
+  when the state is small enough for each of them to have a copy (`HeldBy::Scan`). In a run on several
+  processes also an instance of the merge stage, which adds up the parts of the groups whose home it is
+  (`MergerSpec`).
+- **Part** — What one process has folded of a group that the deal cut. A process closes it at its own
+  mark and sends it to the home of the group. A process that found no cell of the group sends an empty
+  part, so that the home can count.
+- **Home (of a group)** — The process that merges a group whose splits lie in several processes. It is
+  one of those processes, by a rule that all compute from the deal, so no message says which. The group is
+  finished when the home has the part of each of them. A group whose splits all lie in one process is
+  finished there and has no home.
 - **Reduction** — The state of one `group_by` in one place, an instance of the scan, a merger or an owner,
   with the code that folds, merges and finishes it (`Reduction`).
 - **Lease** — The bytes that were paid for a piece of state. It travels with the state and gives the bytes
@@ -154,35 +173,69 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 *Source: `native/nautilus-runtime` (the data path), `native/nautilus-engine` (the call that runs it).*
 
-- **Compute thread** — One of the `threads` of a run. It takes an instance that has a frame waiting, lets
+- **Compute thread** — One of the `threads` of a process. It takes an instance that has a frame waiting, lets
   it handle the frame, and looks for the next. No thread belongs to an operator.
 - **Mailbox** — The queue of frames in front of an instance. The instances of a stage in which any of them
   may take a frame share one. It has no limit of its own, because the reader limits what is under way.
 - **Reader** — The thread that admits the splits in rank order, each when its bytes and the state it opens
-  fit into the memory limit.
-- **Memory limit (`memory`)** — The bytes that the whole process may use, the Python interpreter
+  fit into the memory limit. Each process of a run has one, for its own splits.
+- **Memory limit (`memory`)** — The bytes that a whole process may use, the Python interpreter
   included. What the process holds already and the buffers of all threads are set aside before the first
-  read; splits and state are paid for out of the rest.
+  read; splits and state are paid for out of the rest. Each process of a run has its own limit. In a run on
+  several, a process also sets aside the state of the groups whose home it is, and room for what other
+  processes send it.
 - **Backpressure** — Flow control in which a slow consumer slows its producers. A split gives its bytes back
   only when it is finished, so while the compute threads are behind, the next split does not fit and the
   reader waits.
 - **Out** — What an operator sends through during a call (`Out`). It puts the ticket of the frame being
   handled on everything that is sent, and never waits.
-- **Runner (driver)** — The function that executes a job: it plans, opens the sinks, builds the four
+- **Runner (driver)** — The function that executes a job: it plans, opens the sinks, builds the
   stages and hands them to the runtime (`nautilus_engine::run`). Python calls it once per run and releases
   the interpreter lock (GIL) until it returns.
+- **Calling process** — The process in which `nt.run` or `nautilus run` was called. It is the whole run,
+  unless `daemons` names worker daemons. Then it plans, deals the splits, computes a share like every other
+  process, and alone has the sinks. The report calls it `local`.
+- **Worker daemon** — A long-lived process that `nautilus worker` starts and that takes part in the runs
+  that name it, one run at a time. It runs no Python of the pipeline: it is sent the plan document, opens
+  the inputs itself and computes its share on its own threads, inside its own memory limit. The report
+  calls it `worker-<i>@<host>`, by its place in the roster and its advertised address.
+- **Roster** — The worker daemons of a run, as the `host:port` at which the calling process dials each
+  (`daemons` of `nt.run`, `--daemons`). The place of a daemon in it is its number.
+- **Deal** — How the splits of a run are divided among its processes: each gets one contiguous range of
+  the rank order, of a size in proportion to its threads. The calling process deals once, before the first
+  read. A group whose splits lie in two ranges is *cut* by the deal; see **Home**.
+- **Share** — What one process of a run on several has to do: its range of the splits, where the parts
+  of the groups that the deal cut go, and the groups whose home it is (`Share`).
 
 ## Cross-worker connections
 
-The native engine runs in one process on one machine, so no edge crosses workers. It uses all cores with
-threads that share memory (see **Parallelism**). Workers on several machines and the connections between
-them are part of the Python engine on the branch `main`.
+A run on one process has none. Between the processes of a run on several, the calling process has a
+connection to every worker daemon and every daemon one to every other. What crosses them is the job and
+the words that start and end a run, the parts of groups that the deal cut, and compressed results on their
+way to the calling process. No cell crosses: every process decodes what it reads.
+
+- **Bind address** — The interface and port on which a worker daemon listens. A daemon has two: the one
+  that the calling process dials (`--listen`), and one for the other daemons, on a port that the system
+  picks (`--bind`).
+- **Advertised address** — The host under which a worker daemon tells the other daemons to dial it
+  (`--advertise`). It differs from the bind address when a daemon listens on all interfaces: `0.0.0.0` is
+  where it listens, and its DNS name is where others find it.
+- **Cluster secret** — What both ends of every connection prove to know before anything else is said
+  (`NAUTILUS_CLUSTER_SECRET`). A daemon reads whatever files a plan names, so without a secret it listens
+  only on the local machine. The proof does not encrypt; certificates on both ends do
+  (`NAUTILUS_CLUSTER_TLS_CERT`, `_KEY`, `_CA`).
+- **Room** — The bytes that a process sets aside for payloads of other processes that have arrived and are
+  not folded in or written yet. A process takes a payload from a connection only while it has room, and the
+  sender keeps the payload's bytes paid for until then, so a receiver that is behind slows the reader of
+  the sender.
 
 ## Processing guarantees
 
 - **Fail-fast** — On an unhandled error the whole job stops and the error is raised, rather than
   being silently swallowed. Only a request to a server is tried again before it counts as an error. A
-  run that fails before its sinks finish leaves no output.
+  run that fails before its sinks finish leaves no output. In a run on several processes the first error
+  of any of them, or a worker daemon that is lost, stops the job in all (`WorkerCrashed` for a daemon that
+  the run cannot have: lost, silent or busy).
 - **Exactly-once** — Each record affects state exactly once even across failures. Within a run every split
   is folded once. Across failures it takes checkpoints, so today a run that failed starts again from the
   beginning. **(not built.)**
@@ -206,3 +259,6 @@ the full catalog of metrics is in [`telemetry-reference.md`](telemetry-reference
   (`nautilus.RunResult`; `result.telemetry`).
 - **RunReport** — The structured telemetry a run produces, with a JSON form and a markdown digest
   meant to be read by a coding agent (`result.telemetry`). The exception of a run that failed has one too.
+- **`node` (of a report)** — The process that a row, an event or an error of a report comes from: `local`
+  for the calling process, `worker-<i>@<host>` for a worker daemon. It is not a **Node** of the plan
+  document.

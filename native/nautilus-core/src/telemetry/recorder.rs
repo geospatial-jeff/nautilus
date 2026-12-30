@@ -27,7 +27,8 @@ pub struct RunRecorder {
     pub paid_bytes: Gauge,
     /// What is still paid for after the last thread has ended.
     pub unreturned_bytes: Gauge,
-    /// Groups whose state is paid for and that have not closed. The reader adds, the owners take away.
+    /// Groups whose state is paid for and that have not closed. The reader adds, the instances of the state stage take
+    /// away.
     pub groups_open: Arc<Gauge>,
     splits: u64,
     /// Per output.
@@ -80,7 +81,8 @@ pub struct InstanceRecorder {
     batch_rows: Histogram,
     state_bytes: Gauge,
     of_stage: Arc<Gauge>,
-    groups_open: Arc<Gauge>,
+    /// [`RunRecorder::groups_open`], for the stage whose groups the reader counts there; `None` for every other.
+    groups_open: Option<Arc<Gauge>>,
     log: Arc<EventLog>,
     operator_id: &'static str,
     op_class: &'static str,
@@ -104,17 +106,23 @@ pub struct OutputRecorder {
 impl RunRecorder {
     /// Recorders for the stages, each given as name, class of its operators and number of instances. `groups` has the
     /// number of groups that will close per output.
+    ///
+    /// The kind of an instance follows from the name of its stage: `source` for `scan`, `sink` for `sink`, and
+    /// `one_input` for every other.
     pub fn new(
         stages: impl ExactSizeIterator<Item = (&'static str, &'static str, usize)>,
         splits: u64,
         groups: Vec<u64>,
         log: Arc<EventLog>,
     ) -> Self {
-        let (last, groups_open) = (stages.len().saturating_sub(1), Arc::new(Gauge::default()));
+        let groups_open = Arc::new(Gauge::default());
         // A run whose input has no split opens none, and has this level too.
         groups_open.set(0);
-        let stage = |(at, (operator_id, op_class, instances)): (usize, (&'static str, &'static str, usize))| {
+        let stage = |(operator_id, op_class, instances): (&'static str, &'static str, usize)| {
             let state_bytes = Arc::new(Gauge::default());
+            // Only for the state stage does the reader count a group as open when it admits the group's first split.
+            // A merger closes groups of other processes' splits too, which the reader here has never counted.
+            let groups_open = (operator_id == "state").then(|| groups_open.clone());
             let instance = |subtask_index| InstanceRecorder {
                 batches_in: Counter::default(),
                 rows_in: Counter::default(),
@@ -136,9 +144,10 @@ impl RunRecorder {
                 log: log.clone(),
                 operator_id,
                 op_class,
-                kind: match at {
-                    0 => "source",
-                    at if at == last => "sink",
+                // Not by the place of the stage: the last stage of a process without sinks is no sink.
+                kind: match operator_id {
+                    "scan" => "source",
+                    "sink" => "sink",
                     _ => "one_input",
                 },
                 subtask_index,
@@ -147,7 +156,7 @@ impl RunRecorder {
             StageRecorder { operator_id, queue_depth: Gauge::default(), state_bytes, instances }
         };
         RunRecorder {
-            stages: stages.enumerate().map(stage).collect(),
+            stages: stages.map(stage).collect(),
             splits_admitted: Counter::default(),
             splits_done: Counter::default(),
             advances: Counter::default(),
@@ -217,10 +226,13 @@ impl InstanceRecorder {
         if bytes > before { self.of_stage.add(bytes - before) } else { self.of_stage.sub(before - bytes) }
     }
 
-    /// Counts groups of an output that have closed.
+    /// Counts groups of an output that have closed in this instance: their state was turned into a result, or sent
+    /// to the merger of another instance.
     pub fn closed(&self, output: usize, groups: u64) {
         self.outputs[output].groups_closed.add(groups);
-        self.groups_open.sub(groups);
+        if let Some(open) = &self.groups_open {
+            open.sub(groups);
+        }
     }
 
     /// Records an event of this stage.
@@ -354,5 +366,155 @@ impl StoreRecorder {
         all.level("io.capacity", &[], self.capacity.data());
         all.distribution("io.request_micros", &self.request_micros);
         all
+    }
+}
+
+/// What this process has exchanged with the other processes of a run. Whoever holds the connections writes it, from
+/// its own threads: an addition or two per frame.
+#[derive(Debug)]
+pub struct TransportRecorder {
+    /// One per process of the run, in their order. That of this process itself is never written.
+    pub peers: Vec<PeerRecorder>,
+    log: Arc<EventLog>,
+}
+
+/// The traffic with one other process. A frame is one message on the connection: a payload, or a word such as "taken
+/// in" or "closed".
+#[derive(Debug, Default)]
+pub struct PeerRecorder {
+    /// Bytes of the frames written to the connection.
+    pub bytes_sent: Counter,
+    /// Bytes of the frames read from the connection.
+    pub bytes_received: Counter,
+    /// Frames written to the connection.
+    pub frames_sent: Counter,
+    /// Frames read from the connection.
+    pub frames_received: Counter,
+    /// Time spent turning payloads into the bytes of frames.
+    pub encode_nanos: Counter,
+    /// Time spent turning the bytes of frames into payloads.
+    pub decode_nanos: Counter,
+    /// Bytes of payloads sent to this peer that it has not taken in yet.
+    pub waiting_bytes: Gauge,
+    /// The value of the label `peer`.
+    name: String,
+}
+
+impl TransportRecorder {
+    /// One entry per process of the run, in their order; the entry of this process itself stays unused. A name is
+    /// the value of the label `peer` under which the figures of that process are read.
+    pub fn new(names: &[String], log: Arc<EventLog>) -> TransportRecorder {
+        let peers = names.iter().map(|name| PeerRecorder { name: name.clone(), ..PeerRecorder::default() }).collect();
+        TransportRecorder { peers, log }
+    }
+
+    /// Records an event of the traffic between processes.
+    pub fn event(&self, tier: Tier, name: &'static str, fields: impl FnOnce() -> Vec<(&'static str, Value)>) {
+        self.log.record(tier, "transport", name, fields);
+    }
+
+    /// The numbers now, as one row in which every series has the label `peer`. A peer with which nothing was
+    /// exchanged is left out, and with it the entry of this process.
+    pub fn read(&self) -> InstanceSnapshot {
+        let mut all = InstanceSnapshot {
+            operator_id: "transport",
+            op_class: "Transport",
+            kind: "transport",
+            ..Default::default()
+        };
+        for peer in &self.peers {
+            let traffic = [&peer.bytes_sent, &peer.bytes_received, &peer.frames_sent, &peer.frames_received];
+            let [bytes_sent, bytes_received, frames_sent, frames_received] = traffic.map(Counter::value);
+            if bytes_sent + bytes_received + frames_sent + frames_received == 0 {
+                continue;
+            }
+            let labels = [("peer", peer.name.as_str())];
+            // All of them, also those that are 0, so that a peer with traffic has the same series in every snapshot.
+            all.count_with("transport.bytes_sent", &labels, bytes_sent);
+            all.count_with("transport.bytes_received", &labels, bytes_received);
+            all.count_with("transport.frames_sent", &labels, frames_sent);
+            all.count_with("transport.frames_received", &labels, frames_received);
+            all.count_with("transport.encode_micros", &labels, peer.encode_nanos.value() / 1000);
+            all.count_with("transport.decode_micros", &labels, peer.decode_nanos.value() / 1000);
+            all.level("transport.waiting_bytes", &labels, peer.waiting_bytes.data());
+        }
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(stages: &[(&'static str, &'static str, usize)]) -> RunRecorder {
+        let log = Arc::new(EventLog::new(Tier::Counters, 8));
+        RunRecorder::new(stages.iter().copied(), 0, vec![1], log)
+    }
+
+    #[test]
+    fn the_kind_of_an_instance_follows_the_name_of_its_stage() {
+        // A process without sinks: its last stage compresses and writes nothing.
+        let stages = [("scan", "Scan", 2), ("state", "Keeper", 1), ("merge", "Merger", 1), ("encode", "Encode", 2)];
+        let kinds: Vec<_> = run(&stages).read().iter().map(|row| (row.operator_id, row.kind)).collect();
+        let expected = [
+            ("scan", "source"),
+            ("scan", "source"),
+            ("state", "one_input"),
+            ("merge", "one_input"),
+            ("encode", "one_input"),
+            ("encode", "one_input"),
+            ("run", "run"),
+        ];
+        assert_eq!(kinds, expected);
+        let with_sinks = run(&[("scan", "Scan", 1), ("encode", "Encode", 1), ("sink", "Write", 1)]);
+        assert_eq!(with_sinks.read()[2].kind, "sink");
+    }
+
+    #[test]
+    fn a_merger_closes_groups_that_the_reader_never_counted_as_open() {
+        let recorder = run(&[("scan", "Scan", 1), ("state", "Keeper", 1), ("merge", "Merger", 1)]);
+        recorder.groups_open.add(1);
+        recorder.stages[1].instances[0].closed(0, 1);
+        // In a debug build a level below 0 would panic here.
+        recorder.stages[2].instances[0].closed(0, 1);
+        assert_eq!(recorder.groups_open.value(), 0);
+        let closed = |stage: usize| recorder.stages[stage].instances[0].read().counters;
+        let of_output = ("output.groups_closed", vec![("output", "0".to_string())], 1);
+        assert!(closed(1).contains(&of_output) && closed(2).contains(&of_output));
+    }
+
+    #[test]
+    fn only_peers_with_traffic_are_read() {
+        let names = ["local", "worker-0@a", "worker-1@b"].map(String::from);
+        let log = Arc::new(EventLog::new(Tier::CountersPlusEvents, 8));
+        let recorder = TransportRecorder::new(&names, log.clone());
+        assert_eq!(recorder.peers.len(), 3);
+        let row = recorder.read();
+        assert_eq!((row.operator_id, row.op_class, row.kind), ("transport", "Transport", "transport"));
+        assert!(row.counters.is_empty() && row.gauges.is_empty());
+
+        let peer = &recorder.peers[2];
+        peer.frames_sent.add(2);
+        peer.bytes_sent.add(300);
+        peer.encode_nanos.add(4_500);
+        peer.waiting_bytes.add(200);
+        peer.waiting_bytes.sub(200);
+        let row = recorder.read();
+        let labels = vec![("peer", "worker-1@b".to_string())];
+        let expected = [
+            ("transport.bytes_sent", 300),
+            ("transport.bytes_received", 0),
+            ("transport.frames_sent", 2),
+            ("transport.frames_received", 0),
+            ("transport.encode_micros", 4),
+            ("transport.decode_micros", 0),
+        ];
+        assert_eq!(row.counters, expected.map(|(name, value)| (name, labels.clone(), value)));
+        let waiting = super::super::GaugeData { last: 0, min: 0, max: 200 };
+        assert_eq!(row.gauges, [("transport.waiting_bytes", labels, waiting)]);
+
+        recorder.event(Tier::CountersPlusEvents, "tick", || vec![("peer", "worker-1@b".into())]);
+        let (events, _) = log.events();
+        assert_eq!((events[0].operator_id, events[0].name), ("transport", "tick"));
     }
 }

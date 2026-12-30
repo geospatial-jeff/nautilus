@@ -86,6 +86,7 @@ fn graph(fails_at: Option<u64>) -> Graph {
         fixed_bytes: memory::resident_bytes(),
         outputs: vec![],
         store: Store::new(1),
+        remote: None,
     }
 }
 

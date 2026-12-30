@@ -29,6 +29,9 @@ pub struct PhysicalPlan {
     pub fixed_bytes: u64,
     /// The state that the reader pays for, as `nautilus_operators::state_costs` computes it from the rest.
     pub state: Vec<StateCost>,
+    /// `None` for a run on one process. Otherwise this plan is one process's part of the run: `splits`, the closing
+    /// ranks in `outputs` and `state` are those of its own splits alone, with ranks counted from its first.
+    pub share: Option<Share>,
 }
 
 /// One output of a plan.
@@ -61,7 +64,7 @@ pub struct OutputColumns {
 /// is [`NEVER`] for a group without a split.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldBy {
-    /// Every instance of the scan folds its own copy, and one merger adds them up. For state that is small.
+    /// Every instance of the scan folds its own copy, and one keeper adds them up. For state that is small.
     Scan {
         /// Per group.
         closes: Arc<[Rank]>,
@@ -268,10 +271,61 @@ pub enum Function {
 /// The place of a reduction, which decides the size of its state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// All blocks: an instance of the scan, or the merger.
+    /// All blocks: an instance of the scan, or the keeper.
     Whole,
     /// The owner of this block.
     Block(BlockId),
+}
+
+/// What one process of a run on several processes has to know beside its own splits. The planner of every process
+/// works it out from the same splits and the same division of them, so all agree without a word.
+///
+/// A group whose splits all lie in one process is finished there, as in a run on one process. A group with splits in
+/// several is closed in each of them at that process's own mark, and merged in one, its *home*: every process that has
+/// splits of it sends the home's merger one part, its state or [`Payload::NoState`](crate::Payload::NoState).
+#[derive(Clone, Debug)]
+pub struct Share {
+    /// This process, counted from 0, the process that called the run and has the sinks.
+    pub process: usize,
+    /// How many processes the run has.
+    pub processes: usize,
+    /// Where a closed state goes: per output, then per place in the order of the state stage's instances, then per
+    /// group.
+    pub routes: Vec<Vec<Arc<[Route]>>>,
+    /// The instances of the merge stage of this process, in their order.
+    pub mergers: Vec<MergerSpec>,
+}
+
+impl Share {
+    /// How many other processes the run has.
+    pub fn others(&self) -> usize {
+        self.processes - 1
+    }
+}
+
+/// Where the state of a group goes when it closes in one place of one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Nowhere: this process finishes the group, because no other has splits of it.
+    Here,
+    /// To the group's home, because other processes have splits of it too.
+    Merger {
+        /// The home. It may be the process that sends.
+        process: u32,
+        /// The instance of its merge stage.
+        instance: u32,
+    },
+}
+
+/// One instance of the merge stage: the home of some groups of one output in one place.
+#[derive(Clone, Debug)]
+pub struct MergerSpec {
+    /// The output.
+    pub output: usize,
+    /// The place, as that of the instances of the state stage that send to it.
+    pub place: Place,
+    /// Per group, from how many processes a part comes; 0 for a group whose home is not here.
+    pub parts: Arc<[u32]>,
 }
 
 #[cfg(test)]

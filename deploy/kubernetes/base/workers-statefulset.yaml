@@ -1,0 +1,92 @@
+# The worker daemons: one long-lived `nautilus worker` per pod, as in docker-compose.yml. A StatefulSet and not a
+# Deployment, so that each pod has a fixed name that the Job can list before the pods exist. On which nodes the pods run
+# is set by the overlay (intra-node or cross-node): a daemon does not know which machine it is on.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nautilus-worker
+  labels:
+    app.kubernetes.io/name: nautilus
+    app.kubernetes.io/component: worker
+spec:
+  serviceName: nautilus-workers
+  replicas: 4 # keep in sync with NAUTILUS_DAEMONS in kustomization.yaml
+  podManagementPolicy: Parallel # no daemon needs another one to start
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nautilus
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nautilus
+        app.kubernetes.io/component: worker
+    spec:
+      initContainers:
+        # Every process of a run opens the input itself, under the same address. The input of the smoke test is the
+        # same wherever it is made, so each pod writes a copy of its own before the daemon starts, and the smoke test
+        # needs no volume that all nodes can mount. Loading the pipeline is what writes it.
+        - name: bench-input
+          image: nautilus:latest
+          command: ["python", "-c", "from nautilus.pipelines import load_pipeline; load_pipeline('bench-keyed')"]
+          envFrom:
+            - configMapRef:
+                name: bench-input
+          volumeMounts:
+            - name: bench
+              mountPath: /bench
+          # The same as the daemon's, so that the pod keeps guaranteed QoS and asks for no more than the daemon does.
+          resources:
+            requests:
+              cpu: "3"
+              memory: 4Gi
+            limits:
+              cpu: "3"
+              memory: 4Gi
+      containers:
+        - name: worker
+          image: nautilus:latest # override to your registry via the kustomization `images:` transformer
+          # --listen: where the Job dials. --advertise: the host at which the other daemons reach this one, the pod IP,
+          # which routes from pod to pod across nodes. --bind 0.0.0.0: the listener for them accepts on all interfaces.
+          # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half
+          # of the memory of the node.
+          args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB"]
+          ports:
+            - name: control
+              containerPort: 9000
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # Both ends of every connection prove that they know this secret; create it once (see ../README.md). A
+            # daemon refuses to listen on all interfaces without it.
+            - name: NAUTILUS_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nautilus-cluster-secret
+                  key: secret
+          # A connection to the port, which is all that `nautilus worker --healthcheck` makes as well. The kubelet makes
+          # it without starting a process in the pod, which would take CPU from a run every two seconds.
+          readinessProbe:
+            tcpSocket:
+              port: control
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - name: bench
+              mountPath: /bench
+              readOnly: true
+          resources:
+            # Guaranteed QoS (requests == limits) so CPU throttling or eviction never skews a measurement. The daemon
+            # starts one thread per whole CPU of limits.cpu. Size to your nodes; the node of the intra-node overlay
+            # must fit replicas x this.
+            requests:
+              cpu: "3"
+              memory: 4Gi
+            limits:
+              cpu: "3"
+              memory: 4Gi
+      volumes:
+        - name: bench
+          emptyDir: {}

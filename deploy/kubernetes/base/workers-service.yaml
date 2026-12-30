@@ -1,0 +1,22 @@
+# Headless service: gives each daemon pod of the StatefulSet a stable DNS name (nautilus-worker-N.nautilus-workers), at
+# which the Job dials it. The daemons do not reach each other through this service: each listens for the others on a
+# port that the system picks when it starts and advertises its pod IP, so those connections go from pod to pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nautilus-workers
+  labels:
+    app.kubernetes.io/name: nautilus
+    app.kubernetes.io/component: worker
+spec:
+  clusterIP: None
+  # The name of a pod resolves also while the pod is not ready, so a daemon does not lose its name when a probe finds
+  # it too busy to answer.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: nautilus
+    app.kubernetes.io/component: worker
+  ports:
+    - name: control
+      port: 9000
+      targetPort: control

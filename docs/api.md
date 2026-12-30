@@ -133,6 +133,27 @@ What `result.telemetry` is. The [telemetry reference](telemetry-reference.md) ha
       heading_level: 2
       show_root_heading: true
 
+## `nautilus.cluster`
+
+What a program needs for a run on several processes besides `daemons` of `nautilus.run`.
+[Deployment](deployment.md#several-machines) says what the machines of such a run need.
+
+::: nautilus.cluster.run_daemon
+    options:
+      heading_level: 3
+      show_root_heading: true
+
+::: nautilus.cluster.healthcheck
+    options:
+      heading_level: 3
+      show_root_heading: true
+
+### `WorkerCrashed`
+
+`nautilus.cluster.WorkerCrashed` is the `RuntimeError` that a run raises when it cannot have a worker daemon: the
+daemon, or the connection to it, is lost during the run, the daemon does not answer in time, or it is busy with another
+run. The compiled engine defines it, so it has no entry of its own here.
+
 ## `nautilus.testing`
 
 ::: nautilus.testing

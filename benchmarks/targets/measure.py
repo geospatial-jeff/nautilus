@@ -15,8 +15,9 @@ import pathlib
 import resource
 import statistics
 import sys
+import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import psutil
@@ -79,8 +80,48 @@ def descendants(pid: int) -> list[int]:
     return [each for child in found[: max(n, 0)] for each in (child, *descendants(child))]
 
 
+class PeakMemory(threading.Thread):
+    """Samples processes and their descendants 20 times a second, and keeps the largest sums."""
+
+    def __init__(self, pids: Sequence[int]) -> None:
+        super().__init__(daemon=True)
+        self._pids = list(pids)
+        self._done = threading.Event()
+        self.rss = self.footprint = 0
+
+    def run(self) -> None:
+        while not self._done.wait(0.05):
+            pids = [each for pid in self._pids for each in (pid, *descendants(pid))]
+            found = [usage for pid in pids if (usage := process_usage(pid))]
+            if not found:
+                continue
+            # The kernel keeps the exact peak of one process. Peaks of several need not coincide.
+            footprint = (
+                found[0].peak_footprint if len(found) == 1 else sum(u.footprint for u in found)
+            )
+            self.rss = max(self.rss, sum(usage.rss for usage in found))
+            self.footprint = max(self.footprint, footprint)
+
+    def stop(self) -> None:
+        self._done.set()
+        self.join()
+
+
 def cpu_seconds(usage: resource.struct_rusage) -> float:
     return usage.ru_utime + usage.ru_stime
+
+
+def cpu_of(pids: Iterable[int]) -> float:
+    """CPU seconds that these processes have used since each started, without those of processes that
+    they started. A process that is gone counts as 0."""
+    total = 0.0
+    for pid in pids:
+        try:
+            times = psutil.Process(pid).cpu_times()
+        except psutil.Error:
+            continue
+        total += times.user + times.system
+    return total
 
 
 def machine_cpu_seconds() -> float:
@@ -117,19 +158,24 @@ def warm_files(paths: Iterable[pathlib.Path]) -> None:
 # --- rounds ---
 
 
-def options(parser: argparse.ArgumentParser, folder: pathlib.Path, programs: dict[str, str]) -> Any:
-    """Parse the command line and keep the programs it asks for: ``programs`` maps a name to a file of
-    ``folder``, and ``engine_job.py`` joins them as ``engine`` once it exists."""
-    if (folder / "engine_job.py").exists():
-        programs = programs | {"engine": "engine_job.py"}
+def round_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options that :func:`rounds` reads: how many runs count, and which do."""
     parser.add_argument("--runs", type=int, default=3, help="runs of each program that must count")
-    parser.add_argument("--only", choices=programs, help="run one program instead of all")
     parser.add_argument(
         "--max-other-cores",
         type=float,
         default=MAX_OTHER_CORES,
         help="repeat a run during which other programs used more cores than this",
     )
+
+
+def options(parser: argparse.ArgumentParser, folder: pathlib.Path, programs: dict[str, str]) -> Any:
+    """Parse the command line and keep the programs it asks for: ``programs`` maps a name to a file of
+    ``folder``, and ``engine_job.py`` joins them as ``engine`` once it exists."""
+    if (folder / "engine_job.py").exists():
+        programs = programs | {"engine": "engine_job.py"}
+    round_options(parser)
+    parser.add_argument("--only", choices=programs, help="run one program instead of all")
     parsed = parser.parse_args()
     parsed.programs = {
         name: folder / file for name, file in programs.items() if parsed.only in (None, name)
@@ -141,14 +187,15 @@ def rounds(
     parsed: Any,
     line: str,
     size: tuple[str, int],
-    run: Callable[[str, pathlib.Path], dict[str, Any]],
+    run: Callable[[str, Any], dict[str, Any]],
     about: dict[str, Any] | None = None,
 ) -> int:
     """Run the programs in turns, print one JSON line for each and return the exit status: 1 when a result
     was wrong or a program failed.
 
-    ``run`` returns one run's record. ``size`` is what a run goes through, as (unit, number). A program
-    with a wrong result stops at once; a run on a busy machine is repeated.
+    ``run`` is called with a name of ``parsed.programs`` and what that maps it to, and returns one run's
+    record. ``size`` is what a run goes through, as (unit, number). A program with a wrong result stops at
+    once; a run on a busy machine is repeated.
     """
     records: dict[str, list[dict[str, Any]]] = {name: [] for name in parsed.programs}
     repeated = dict.fromkeys(records, 0)

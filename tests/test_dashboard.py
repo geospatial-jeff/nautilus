@@ -35,6 +35,8 @@ def test_dashboard_html_asks_only_for_metrics_that_exist() -> None:
     asked = set(re.findall(rf'"((?:{groups})\.[a-z_]+)"', html))
     assert {"run.splits_admitted", "output.groups_closed", "io.requests"} <= asked
     assert {"memory.paid_bytes", "runtime.step_micros", "process.cpu_percent"} <= asked
+    # Of a run on several processes: what each sent the others.
+    assert {"transport.bytes_sent", "transport.waiting_bytes"} <= asked
     assert asked <= set(METRIC_SPECS)
 
 

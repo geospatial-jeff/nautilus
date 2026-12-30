@@ -8,7 +8,7 @@ hide:
 
 # Nautilus
 
-<p class="hero-tagline">Computes over large arrays and tables on all cores of one machine, inside a memory limit that you set — describe the computation in Python, and a compiled engine runs it.</p>
+<p class="hero-tagline">Computes over large arrays and tables on all cores of one machine or of several, inside a memory limit that you set — describe the computation in Python, and a compiled engine runs it.</p>
 
 [Get started](getting-started.md){ .md-button .md-button--primary }
 [Design](design.md){ .md-button }
@@ -37,7 +37,8 @@ stations.agg(mean=col("temperature").mean()).collect(threads=4)
 
     ---
 
-    Any free thread runs whichever stage has work — no Python code runs between the start and the result.
+    Any free thread runs whichever stage has work — no Python code runs between the start and the result. Worker
+    daemons add the cores of other machines to the same run.
 
     [:octicons-arrow-right-24: Concepts](design.md)
 

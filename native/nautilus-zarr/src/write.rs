@@ -1,13 +1,21 @@
 //! A reduction with one value per cell as a group with one array per aggregate.
+//!
+//! [`Sink::encoder_elsewhere`] and [`Encoder::store`] divide the work of [`Encoder::encode`] between two processes.
+//! What must hold for that:
+//!
+//! - **A chunk has the same bytes and the same path whichever process compressed it.** `Compress` alone decides
+//!   both; the two encoders differ only in what they do with a compressed chunk.
+//! - **Nothing is written outside the staged folder,** whatever paths a part from another process names.
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
+use bytes::Bytes;
 use nautilus_core::{
     BlockGrid, Encoded, Encoder, Error, Result, ResultData, ResultPart, Shape, Sink, ValueType, Values,
 };
@@ -104,6 +112,18 @@ impl GroupWriter {
     fn failed(&self, error: io::Error) -> Error {
         Error::io(format!("{}: {error}", self.target.display()))
     }
+
+    /// What an encoder of either kind compresses with.
+    fn compress(&self) -> Result<Compress> {
+        Ok(Compress {
+            grid: self.grid.clone(),
+            is_grouped: !self.keys.is_empty(),
+            arrays: self.arrays.clone(),
+            zstd: zstd::bulk::Compressor::new(LEVEL)?,
+            whole: vec![],
+            buffer: vec![],
+        })
+    }
 }
 
 impl Sink for GroupWriter {
@@ -125,15 +145,11 @@ impl Sink for GroupWriter {
     }
 
     fn encoder(&self) -> Result<Box<dyn Encoder>> {
-        Ok(Box::new(Chunks {
-            root: self.staged.clone(),
-            grid: self.grid.clone(),
-            is_grouped: !self.keys.is_empty(),
-            arrays: self.arrays.clone(),
-            zstd: zstd::bulk::Compressor::new(LEVEL)?,
-            whole: vec![],
-            buffer: vec![],
-        }))
+        Ok(Box::new(Chunks { root: self.staged.clone(), compress: self.compress()? }))
+    }
+
+    fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
+        Ok(Box::new(ChunksElsewhere { compress: self.compress()? }))
     }
 
     fn encoder_bytes(&self) -> u64 {
@@ -148,6 +164,11 @@ impl Sink for GroupWriter {
         match part {
             Encoded::Written { .. } => Ok(()),
             Encoded::Table(_) => Err(Error::unsupported("writing a table as Zarr; write it as Parquet")),
+            // Taking it in here would commit an output without these chunks: only `Encoder::store` writes them.
+            Encoded::Files { name, .. } => Err(Error::internal(format!(
+                "{}: the chunks of block {name} came from another process and were not stored",
+                self.target.display()
+            ))),
         }
     }
 
@@ -186,8 +207,84 @@ impl Drop for GroupWriter {
     }
 }
 
+/// The encoder of the process that has the sink.
 struct Chunks {
+    /// The staged folder.
     root: PathBuf,
+    compress: Compress,
+}
+
+impl Encoder for Chunks {
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+        let (root, mut written) = (&self.root, 0);
+        let (name, cells) = self.compress.chunks(part, |path, bytes| {
+            written += bytes.len() as u64;
+            write(root, &path, bytes)
+        })?;
+        Ok(Encoded::Written { name, bytes: written, cells })
+    }
+
+    fn store(&mut self, part: Encoded) -> Result<Encoded> {
+        let Encoded::Files { name, files, cells } = part else {
+            return Err(Error::internal("a Zarr group got a part from another process that is not compressed chunks"));
+        };
+        // Before the first write, so that a part that is refused leaves nothing.
+        if let Some((path, _)) = files.iter().find(|(path, _)| !stays_below(path)) {
+            let message = format!("a chunk of block {name} from another process has the path {path:?}");
+            return Err(Error::internal(format!("{message}, which does not lie below the output")));
+        }
+        let mut written = 0;
+        for (path, bytes) in &files {
+            write(&self.root, path, bytes)?;
+            written += bytes.len() as u64;
+        }
+        Ok(Encoded::Written { name, bytes: written, cells })
+    }
+}
+
+/// The encoder of a process that does not have the sink.
+struct ChunksElsewhere {
+    compress: Compress,
+}
+
+impl Encoder for ChunksElsewhere {
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+        let mut files = Vec::with_capacity(self.compress.arrays.len());
+        let (name, cells) = self.compress.chunks(part, |path, bytes| {
+            // A copy, because the buffer is as large as a chunk can get and is used again for the next array.
+            files.push((path, Bytes::copy_from_slice(bytes)));
+            Ok(())
+        })?;
+        Ok(Encoded::Files { name, files, cells })
+    }
+
+    /// Always an error. The default would pass the part on as if it were written, and this process has no place to
+    /// write it to.
+    fn store(&mut self, _part: Encoded) -> Result<Encoded> {
+        Err(Error::internal("a process without the sink of a Zarr group was asked to store a part of it"))
+    }
+}
+
+/// Writes a chunk at `path` below `root`, and the folders above it that are not there yet.
+fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
+    let path = root.join(path);
+    let failed = |e: io::Error| Error::io(format!("{}: {e}", path.display()));
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).map_err(failed)?;
+    }
+    fs::write(&path, bytes).map_err(failed)
+}
+
+/// Whether `path`, joined to a folder, names a file inside it. A path that begins at a root or has a `..` could name
+/// one outside; an empty name or a `.` is in no path that `Compress::chunks` makes.
+fn stays_below(path: &str) -> bool {
+    let is_name = |name: &str| !matches!(name, "" | "." | "..");
+    // The names decide it where `/` is the only separator. `components` also knows the drives and the `\` of Windows.
+    path.split('/').all(is_name) && Path::new(path).components().all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Makes the chunks of a block: one per array, compressed and not written.
+struct Compress {
     grid: Arc<BlockGrid>,
     /// Whether the first dimension of the arrays is that of the groups.
     is_grouped: bool,
@@ -195,11 +292,21 @@ struct Chunks {
     zstd: zstd::bulk::Compressor<'static>,
     /// A chunk that the end of the array cuts, filled up to its whole size.
     whole: Vec<u8>,
+    /// The compressed chunk of one array.
     buffer: Vec<u8>,
 }
 
-impl Encoder for Chunks {
-    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+impl Compress {
+    /// Compresses the block of `part` and calls `on_chunk` once per array, in the order of the arrays, with the path
+    /// of the chunk below the staged folder (`<array>/c/<name>`) and its bytes. Returns the name of the block, which
+    /// is its place in the arrays, and the number of its cells.
+    ///
+    /// The lease of the part is dropped when the last `on_chunk` has returned.
+    fn chunks(
+        &mut self,
+        part: ResultPart,
+        mut on_chunk: impl FnMut(String, &[u8]) -> Result<()>,
+    ) -> Result<(String, u64)> {
         let ResultData::Block { group, block, columns, .. } = part.data else {
             return Err(Error::unsupported("writing a table as Zarr; write it as Parquet"));
         };
@@ -208,7 +315,6 @@ impl Encoder for Chunks {
         name.extend(result_dimensions(&self.grid).map(|at| place[at].to_string()));
         let shape: Vec<_> = result_dimensions(&self.grid).map(|at| block_shape[at]).collect();
         let (shape, name) = (Shape::new(&shape), name.join("/"));
-        let mut written = 0;
         for ((array, info), mut column) in self.arrays.iter().zip(columns) {
             if column.values.value_type() != info.value_type || column.values.len() != shape.cells() {
                 let (cells, value_type) = (column.values.len(), column.values.value_type().name());
@@ -233,15 +339,9 @@ impl Encoder for Chunks {
             }
             self.buffer.resize(zstd::zstd_safe::compress_bound(cells.len()), 0);
             let bytes = self.zstd.compress_to_buffer(cells, &mut self.buffer[..])?;
-            let path = self.root.join(array).join("c").join(&name);
-            let failed = |e: io::Error| Error::io(format!("{}: {e}", path.display()));
-            if let Some(folder) = path.parent() {
-                fs::create_dir_all(folder).map_err(failed)?;
-            }
-            fs::write(&path, &self.buffer[..bytes]).map_err(failed)?;
-            written += bytes as u64;
+            on_chunk(format!("{array}/c/{name}"), &self.buffer[..bytes])?;
         }
-        Ok(Encoded::Written { name, bytes: written, cells: shape.cells() as u64 })
+        Ok((name, shape.cells() as u64))
     }
 }
 

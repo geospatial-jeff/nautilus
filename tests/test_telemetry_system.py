@@ -1,5 +1,6 @@
 """Hardware sampling flows through the existing seam and degrades gracefully."""
 
+import json
 import sys
 import time
 from typing import NamedTuple
@@ -88,6 +89,38 @@ def test_without_psutil_there_is_no_row_and_no_thread(monkeypatch: pytest.Monkey
     assert sampler._thread is None
     sampler.stop()
     assert sampler.snapshot() is None
+
+
+def test_the_row_for_a_worker_daemon_is_json_with_whole_numbers() -> None:
+    sampler = SystemSampler(proc=_FakeProc(), psutil_mod=_FakePsutil())
+    # Asked before the first sample, it reads the levels, and not what is measured from one sample to the next.
+    first = sampler.row_json()
+    assert first is not None
+    assert {name for name, _, _ in json.loads(first)["gauges"]} == {
+        "process.rss_bytes",
+        "process.num_threads",
+        "process.num_fds",
+        "host.mem_percent",
+    }
+    sampler.sample_once()
+    sampler.sample_once()
+    text = sampler.row_json()
+    assert text is not None
+    row = json.loads(text)
+    # The fields of `Row` in native/nautilus-engine/src/figures.rs, which reads this text.
+    gauges = {name: (labels, levels) for name, labels, levels in row.pop("gauges")}
+    about = {"operator_id": "process", "op_class": "SystemSampler", "kind": "process"}
+    assert row == about | {"subtask_index": 0, "counters": [], "histograms": []}
+    assert gauges["process.rss_bytes"] == ([], [123_456, 123_456, 123_456])
+    # 55.5 percent, which the engine holds as a whole number.
+    assert gauges["host.mem_percent"] == ([], [56, 56, 56])
+    assert all(type(level) is int for _, levels in gauges.values() for level in levels)
+    assert {"process.cpu_percent", "host.cpu_percent", "host.net_bytes_sent"} <= set(gauges)
+
+
+def test_without_psutil_a_worker_daemon_has_no_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "psutil", None)  # makes `import psutil` raise
+    assert SystemSampler().row_json() is None
 
 
 def test_denied_readings_are_omitted_not_fatal() -> None:

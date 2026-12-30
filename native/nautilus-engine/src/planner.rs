@@ -7,7 +7,15 @@
 //! The planner refuses what no stage can do. What a single crate cannot do, that crate says itself, while it is asked
 //! for a type or a size here, and the message gets the verb in front. So there is one place that knows each rule, and
 //! the refusal still comes before anything is read or created.
+//!
+//! In a run on several processes each of them plans by itself from the same document, and all must arrive at the
+//! same splits, groups and layouts; [`deal::digest`](crate::deal::digest) is compared to make sure. So nothing here
+//! may depend on the process that plans: not its threads, not a clock, not the order of a hash map. The one decision
+//! that does depend on the threads is the order of the splits, which is why only the calling process takes it and the
+//! others are given its leader ([`Part::Worker`]).
 
+use std::convert::Infallible;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,23 +37,55 @@ use crate::order::{self, Leader};
 /// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
 const WIDEST_RANGE: i64 = 1 << 22;
 
-/// A plan that can run, and what `explain` has to know beside it.
+/// How a process takes part in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part<'a> {
+    /// The only process.
+    Alone,
+    /// Process 0 of several. It plans the whole run as if it were alone, and [`deal::cut`](crate::deal::cut) then
+    /// makes the plan that of its own part.
+    Caller,
+    /// Another process of several. It has no sinks, and it must order the splits as the calling process did.
+    Worker {
+        /// The leader that the calling process chose.
+        leader: Leader,
+    },
+    /// Never made. No part borrows anything yet, and this keeps the lifetime that callers write.
+    #[doc(hidden)]
+    Borrowed(Infallible, PhantomData<&'a ()>),
+}
+
+/// A plan that can run, and what `explain` and [`deal::cut`](crate::deal::cut) have to know beside it.
 #[derive(Debug)]
 pub struct Planned {
     /// The plan.
     pub physical: PhysicalPlan,
     /// Who decided the order of its splits.
     pub leader: Leader,
+    /// Blocks of the source's grid, which [`deal::cut`](crate::deal::cut) needs to set the closing ranks anew.
+    pub blocks: u32,
 }
 
 /// Plans for this many instances of the scan. Reads headers through `fetch` and creates nothing.
-pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: usize) -> Result<Planned> {
+///
+/// The plan is that of the whole run, whatever `part` is. With [`Part::Worker`] the targets of the outputs are not
+/// checked, because only process 0 writes them and the paths are those of its machine, and the splits are put into
+/// the order of the given leader instead of the one that [`order::arrange`] would choose for these instances.
+pub fn plan(
+    plan: &Plan,
+    constants: &[Constant],
+    fetch: &dyn Fetch,
+    instances: usize,
+    part: Part<'_>,
+) -> Result<Planned> {
     let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
     let node = &plan.nodes[names::source_of(plan, first.input)];
     if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
         return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
     }
-    check_targets(plan)?;
+    if !matches!(part, Part::Worker { .. }) {
+        check_targets(plan)?;
+    }
     let Opened { source, window, unused } = open(node, &names::used(plan), constants, fetch)?;
     let names = Names::new(plan, constants, &*source, unused);
     let planner = Planner { names, constants, source: &*source, window };
@@ -73,13 +113,29 @@ pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: u
 
     let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
     let mut outputs = outputs.collect::<Result<Vec<_>>>()?;
-    let leader = order::arrange(&mut splits, &mut outputs, grid.blocks(), instances)?;
+    let blocks = grid.blocks();
+    let leader = if let Part::Worker { leader } = part {
+        // The number comes from another process, and `order::sort` would panic on one that is no output.
+        if let Leader::Output(at) = leader
+            && at >= outputs.len()
+        {
+            return Err(Error::internal(format!(
+                "the calling process orders the splits by output {at}, and the plan has {}",
+                outputs.len()
+            )));
+        }
+        order::sort(&mut splits, &outputs, leader);
+        order::close(&splits, &mut outputs, blocks);
+        leader
+    } else {
+        order::arrange(&mut splits, &mut outputs, blocks, instances)?
+    };
     let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
     let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
     let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
     drop(planner);
-    let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state };
-    Ok(Planned { physical, leader })
+    let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share: None };
+    Ok(Planned { physical, leader, blocks })
 }
 
 /// A source, and what only the planner asks of one kind.
@@ -340,7 +396,7 @@ impl Planner<'_> {
         let place = if has_cells { Place::Block(0) } else { Place::Whole };
         nautilus_reduce::state_bytes(&reduction, place)
             .map_err(|e| e.at(format!("group_by {}", names(&reduction.keys).join(", "))))?;
-        // `order::arrange` fills in the closing ranks.
+        // `order::close` fills in the closing ranks.
         let held = if has_cells { HeldBy::Owners { closes: vec![] } } else { HeldBy::Scan { closes: Arc::new([]) } };
         let per_cell = |verb: &str| {
             let keys = names(&reduction.keys).join(", ");

@@ -3,6 +3,9 @@
 The commands run on ``jobs.py``, a module that the fixture ``pipelines`` writes into the working folder, as a user would,
 or on built-in pipelines, whose inputs go to the temporary folder of the test. No test opens a browser.
 The exact exit codes and the ``BadParameter`` messages are part of what is tested.
+
+``worker`` is tested up to the call of the engine, which a fixture replaces, so that nothing listens. One test starts
+real daemons, those of ``tests/test_cluster_daemon.py``, in the working folder and runs the commands on them.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Iterator
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -23,10 +27,16 @@ from typer.core import TyperArgument, TyperGroup
 from typer.testing import CliRunner
 
 import nautilus
+import test_cluster_daemon
+from nautilus import _native
 from nautilus.bench import load_baseline
-from nautilus.cli import _memory, _tier, app
+from nautilus.cli import _memory, _parse_daemons, _split_host_port, _tier, app
 from nautilus.pipelines import EXAMPLES
 from nautilus.telemetry import METRIC_SPECS, Tier, live
+from test_cluster_daemon import SETTINGS, Daemons
+
+no_settings = test_cluster_daemon.no_settings  # the fixture
+served = test_cluster_daemon.served  # the fixture
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -95,7 +105,10 @@ def _norm(text: str) -> str:
 
 @pytest.fixture
 def pipelines(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[pathlib.Path]:
-    """The working folder, with ``jobs.py`` and a small input: ten keys whose totals are 10 to 19."""
+    """The working folder, with ``jobs.py`` and a small input: ten keys whose totals are 10 to 19. No setting of the
+    environment names daemons for the runs."""
+    for name in SETTINGS:
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "jobs.py").write_text(JOBS)
     keys = list(range(10))
     pq.write_table(
@@ -229,6 +242,8 @@ def test_a_pipeline_that_does_not_load_exits_2(command: list[str], spec: str, me
         (["run", "jobs:totals", "--memory", "1MB"], "the limit is 1.0 MB"),
         (["explain", "jobs:wrong_name"], "group_by: there is no column [key]"),
         (["task", "make it faster", "--on", "jobs:no_file"], "read_parquet: "),
+        (["run", "jobs:totals", "--daemons", " , "], "daemons roster is empty"),
+        (["explain", "jobs:totals", "--daemons", " , "], "daemons roster is empty"),
     ],
 )
 def test_what_the_engine_refuses_exits_1_with_its_message(command: list[str], message: str) -> None:
@@ -265,6 +280,8 @@ def test_a_run_that_fails_exits_1_with_the_message_of_the_engine(pipelines: path
         (["--memory", "2 bogus"], "memory must be bytes or text such as '2GB' or '512MiB'"),
         (["--save", "absent/report.json"], "there is no directory absent"),
         (["--threads", "0"], "Invalid value for '--threads'"),
+        (["--daemons", "worker-0"], "expected HOST:PORT, got 'worker-0'"),
+        (["--daemons", "worker-0:9000,worker-1:http"], "invalid port in 'worker-1:http'"),
     ],
 )
 def test_a_wrong_option_exits_2_before_anything_runs(
@@ -469,6 +486,175 @@ def test_dashboard_and_serve_say_what_they_cannot_read(pipelines: pathlib.Path) 
     for name in ("absent.json", "text.json"):
         result = runner.invoke(app, ["serve", "--report", name])
         assert result.exit_code == 1 and "could not read a report from" in result.stderr
+
+
+def test_host_and_port_are_split_at_the_last_colon() -> None:
+    assert _split_host_port("worker-0:9000") == ("worker-0", 9000)
+    assert _split_host_port("127.0.0.1:0") == ("127.0.0.1", 0)
+    for value in ("worker-0", ":9000", ""):
+        with pytest.raises(typer.BadParameter) as refused:
+            _split_host_port(value)
+        assert refused.value.message == f"expected HOST:PORT, got {value!r}"
+    for value in ("worker-0:", "worker-0:http", "worker-0:65536", "worker-0:-1", "worker-0: 80"):
+        with pytest.raises(typer.BadParameter) as refused:
+            _split_host_port(value)
+        assert refused.value.message == f"invalid port in {value!r}"
+
+
+def test_daemons_come_from_the_option_or_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NAUTILUS_DAEMONS", raising=False)
+    assert _parse_daemons(None) is None and _parse_daemons("") is None
+    both = [("worker-0", 9000), ("worker-1", 9001)]
+    assert _parse_daemons("worker-0:9000, worker-1:9001,") == both
+    monkeypatch.setenv("NAUTILUS_DAEMONS", "worker-2:9002")
+    assert _parse_daemons(None) == [("worker-2", 9002)]
+    assert _parse_daemons("worker-0:9000") == [("worker-0", 9000)]
+    # Nothing between the commas is a roster without daemons, which the run refuses.
+    assert _parse_daemons(" , ") == []
+
+
+@pytest.mark.usefixtures("pipelines", "no_browser")
+@pytest.mark.parametrize(
+    "command", [["run"], ["explain"], ["dashboard", "--port", "0", "--no-linger"]]
+)
+def test_settings_of_a_cluster_that_cannot_be_used(
+    command: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing is dialled: the settings are read first.
+    daemons = ["jobs:totals", "--daemons", "127.0.0.1:9"]
+    monkeypatch.setenv("NAUTILUS_CLUSTER_SECRET", "short")
+    secret = runner.invoke(app, [*command, *daemons])
+    assert secret.exit_code == 2
+    assert "cluster secret is 5 bytes; use at least 16" in secret.stderr
+    assert "could not run pipeline" not in secret.stderr
+    monkeypatch.delenv("NAUTILUS_CLUSTER_SECRET")
+    monkeypatch.setenv("NAUTILUS_CLUSTER_TLS_CERT", "node.crt")
+    files = runner.invoke(app, [*command, *daemons])
+    assert files.exit_code == 1
+    assert "could not run pipeline 'jobs:totals': TLS is half-configured" in files.stderr
+
+
+@pytest.mark.usefixtures("no_browser")
+def test_the_commands_divide_a_run_among_daemons(pipelines: pathlib.Path) -> None:
+    nodes = ["local", "worker-0@127.0.0.1", "worker-1@127.0.0.1"]
+    # In the working folder, where the daemons find `input.parquet` under the name that `jobs.py` gives it.
+    with Daemons(pipelines / "logs", cwd=pipelines) as started:
+        roster = ",".join(f"{host}:{port}" for host, port in started.roster)
+        result = runner.invoke(app, ["run", "jobs:write", "--daemons", roster, "--show", "json"])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.stdout)
+        assert list(dict.fromkeys(row["node"] for row in report["operators"])) == nodes
+        written = pq.read_table(pipelines / "totals.parquet").sort_by("key")
+        assert written["total"].to_pylist() == [10.0 + key for key in range(10)]
+
+        summary = runner.invoke(app, ["run", "jobs:totals"], env={"NAUTILUS_DAEMONS": roster})
+        assert summary.exit_code == 0, summary.output
+        assert "output (first 5 of 10 rows)" in _norm(summary.stdout)
+        # The limit of the summary is the sum of the limits of the three processes.
+        assert "in one process, limit" in _norm(summary.stdout)
+        assert "for all 3" in _norm(summary.stdout)
+
+        dashboard = ["dashboard", "jobs:totals", "--no-linger", "--port", "0"]
+        shown = runner.invoke(app, [*dashboard, "--daemons", roster])
+        assert shown.exit_code == 0, shown.output
+        assert "running 'jobs:totals' (across 2 daemons) · press Ctrl-C" in _norm(shown.stdout)
+
+        # Last, because a daemon that was only asked is free a moment after the command has ended, and not before.
+        explained = runner.invoke(app, ["explain", "jobs:totals", "--daemons", roster])
+        assert explained.exit_code == 0, explained.output
+        assert "run on 3 processes" in explained.stdout and nodes[2] in explained.stdout
+    alone = runner.invoke(app, dashboard)
+    assert alone.exit_code == 0, alone.output
+    assert "running 'jobs:totals' · press Ctrl-C to stop" in _norm(alone.stdout)
+
+
+@pytest.mark.usefixtures("no_settings")
+def test_worker_must_be_told_which_host_to_advertise(served: list[Any]) -> None:
+    result = runner.invoke(app, ["worker"])
+    assert result.exit_code == 2
+    assert "--advertise is required (or set $NAUTILUS_ADVERTISE_HOST)" in _norm(result.stderr)
+    assert served == []
+
+
+@pytest.mark.usefixtures("no_settings")
+def test_worker_refuses_what_is_unsafe_before_it_listens(
+    served: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = ["worker", "--advertise", "worker-0"]
+    refused = "refusing to bind '0.0.0.0' (a non-loopback interface) without a cluster secret"
+    # Without options a daemon listens for every machine, on both of its ports.
+    for options in ([], ["--listen", "127.0.0.1:0"], ["--bind", "127.0.0.1"]):
+        exposed = runner.invoke(app, [*worker, *options])
+        assert exposed.exit_code == 2 and refused in _norm(exposed.stderr)
+    local = ["--listen", "127.0.0.1:0", "--bind", "127.0.0.1"]
+    nowhere = runner.invoke(app, ["worker", "--advertise", "0.0.0.0", *local])
+    assert nowhere.exit_code == 2
+    assert "worker advertised non-routable host '0.0.0.0'" in _norm(nowhere.stderr)
+    monkeypatch.setenv("NAUTILUS_CLUSTER_TLS_KEY", "node.key")
+    half = runner.invoke(app, [*worker, *local])
+    assert half.exit_code == 2 and "TLS is half-configured" in _norm(half.stderr)
+    assert served == []
+
+
+@pytest.mark.usefixtures("no_settings")
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--listen", "9000"], "expected HOST:PORT, got '9000'"),
+        (["--listen", "127.0.0.1:http"], "invalid port in '127.0.0.1:http'"),
+        (["--memory", "2 bogus"], "memory must be bytes or text such as '2GB' or '512MiB'"),
+        (["--threads", "0"], "Invalid value for '--threads'"),
+        (["--healthcheck", "worker-0"], "expected HOST:PORT, got 'worker-0'"),
+    ],
+)
+def test_a_wrong_option_of_worker_exits_2(
+    served: list[Any], options: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["worker", "--advertise", "worker-0", *options])
+    assert result.exit_code == 2
+    assert message in _norm(result.output)
+    assert served == []
+
+
+@pytest.mark.usefixtures("no_settings")
+def test_worker_serves_with_its_options_and_prints_where_it_listens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    def serve(*given: Any, sample: Any, on_bound: Any) -> None:
+        """What the engine does up to its first run, on a port that it chose."""
+        calls.append(given)
+        on_bound(4711)
+
+    monkeypatch.setattr(_native, "serve", serve)
+    monkeypatch.setenv("NAUTILUS_ADVERTISE_HOST", "worker-7")
+    local = ["worker", "--listen", "127.0.0.1:0", "--bind", "127.0.0.1"]
+    result = runner.invoke(app, [*local, "--threads", "3", "--memory", "1GB"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "listening on 127.0.0.1:4711\n"
+    # The option comes before the environment.
+    assert runner.invoke(app, [*local, "--advertise", "worker-8"]).exit_code == 0
+    assert calls == [
+        ("127.0.0.1", 0, "127.0.0.1", "worker-7", 3, 10**9, None, None),
+        ("127.0.0.1", 0, "127.0.0.1", "worker-8", None, None, None, None),
+    ]
+
+    def taken(*given: Any, **named: Any) -> None:
+        raise OSError("Address already in use")
+
+    monkeypatch.setattr(_native, "serve", taken)
+    failed = runner.invoke(app, local)
+    assert failed.exit_code == 1
+    assert "could not serve on 127.0.0.1:0: Address already in use" in _norm(failed.stderr)
+
+
+def test_worker_healthcheck_says_whether_a_daemon_listens() -> None:
+    # It needs no host to advertise and no secret, because it only connects.
+    with socket.create_server(("127.0.0.1", 0)) as listening:
+        address = f"127.0.0.1:{listening.getsockname()[1]}"
+        assert runner.invoke(app, ["worker", "--healthcheck", address]).exit_code == 0
+    assert runner.invoke(app, ["worker", "--healthcheck", address]).exit_code == 1
 
 
 def test_catalog_lists_every_metric() -> None:

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int32Array, StringArray};
-use nautilus_core::physical::{Aggregate, Function, KeyLayout, Labels, Place, ReductionSpec};
+use nautilus_core::physical::{Aggregate, Function, KeyLayout, Labels, NEVER, Place, ReductionSpec};
 use nautilus_core::{
     Axis, BlockGrid, Chunk, Column, Rank, Reduction, Result, ResultPart, Shape, Strip, ValueType, Values, each_type,
 };
@@ -173,9 +173,12 @@ impl Case {
     }
 
     /// The whole result, folded in up to 4 instances in a random order, whose states are merged in a random order.
+    /// Each group is merged in one of the two ways there are: in an instance that closes it at its mark, or in one
+    /// that no mark closes and that gives it up by its number, as the merger of several processes does.
     pub fn run(&self, random: &mut Random) -> Result<Vec<ResultPart>> {
         // Group `g` closes at mark `g + 1`.
         let closes: Arc<[Rank]> = (1..=self.spec.groups as Rank).collect();
+        let never: Arc<[Rank]> = vec![NEVER; self.spec.groups as usize].into();
         let places = match self.by_cell() {
             true => (0..self.spec.grid.blocks()).map(Place::Block).collect(),
             false => vec![Place::Whole],
@@ -196,8 +199,23 @@ impl Case {
                 self.fold(random, item, block, &mut *instances[instance])?;
             }
             let mut last = instances.pop().unwrap_or_else(|| unreachable!());
+            let mut by_number = build(&self.spec, place, never.clone())?;
             for mark in 1..=self.spec.groups as Rank {
                 random.shuffle(&mut instances);
+                if random.one_in(2) {
+                    for instance in instances.iter_mut().chain([&mut last]) {
+                        for state in instance.close(mark)? {
+                            by_number.merge(state)?;
+                        }
+                    }
+                    let group = (mark - 1) as u32;
+                    if let Some(state) = by_number.take(group) {
+                        assert_eq!((state.group, state.lease.bytes()), (group, 0));
+                        results.push(by_number.finish(state)?);
+                    }
+                    assert!(by_number.take(group).is_none() && by_number.state_bytes() == 0);
+                    continue;
+                }
                 for instance in &mut instances {
                     for state in instance.close(mark)? {
                         last.merge(state)?;

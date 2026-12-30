@@ -2,17 +2,20 @@
 
 A :class:`SystemSampler` periodically reads process CPU/memory/fd/thread gauges and host CPU/memory and network
 gauges, and hands them to the registry as one more instance (``operator_id="process"``), so the readings reach the
-report with no special-casing.
+report with no special-casing. A worker daemon has no registry: it hands the same row to the engine as JSON
+(:meth:`SystemSampler.row_json`), and the engine sends it to the calling process with what it has recorded itself.
 
 ``psutil`` is imported lazily and every call is guarded: if the library is absent or a reading is denied, that gauge
 is omitted (not zeroed) and sampling continues.
 
-This is the only Python code that may run while the engine computes: one thread, for well under a millisecond per
-interval. It takes nothing from the engine and hands nothing to it.
+This is the only Python code that may run while the engine computes: the sampling thread, for well under a millisecond
+per interval, and in a worker daemon :meth:`SystemSampler.row_json`, which the engine calls each time the daemon sends
+what it has recorded. It reads nothing of the engine and changes nothing in it.
 """
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -29,7 +32,12 @@ def _guard(fn: Callable[[], None]) -> None:
 
 
 class SystemSampler:
-    """Samples this process and its host between :meth:`start` and :meth:`stop`. Serves one run."""
+    """Samples this process and its host between :meth:`start` and :meth:`stop`.
+
+    A registry makes one for its run. A worker daemon makes one for all its runs, so the lowest and highest level of
+    a gauge there can be from before a run. The calling process does not show those: ``Others::set`` in
+    ``native/nautilus-engine/src/figures.rs`` says what it shows in their place.
+    """
 
     def __init__(
         self, *, interval_micros: int = 500_000, proc: Any = None, psutil_mod: Any = None
@@ -77,6 +85,37 @@ class SystemSampler:
         if not gauges:
             return None
         return InstanceSnapshot("process", "SystemSampler", "process", 0, "local", gauges=gauges)
+
+    def row_json(self) -> str | None:
+        """:meth:`snapshot` as JSON, for the argument ``sample`` of ``_native.serve``; ``None`` if no reading succeeds.
+
+        The engine reads the text as a ``Row`` of ``native/nautilus-engine/src/figures.rs``, so the keys are the
+        fields of that struct, and every level is rounded to a whole number, which is all a ``Row`` holds. The row
+        has no node: the engine knows which process it comes from.
+        """
+        row = self.snapshot()
+        if row is None:
+            # Asked within the first interval, by a run that began as soon as the daemon did. Not the CPU and the
+            # network: the sampling thread measures them from one of its samples to the next.
+            self.sample_once(sample_cpu=False)
+            row = self.snapshot()
+        if row is None:
+            return None
+        gauges = [
+            [name, [list(label) for label in labels], [max(0, round(level)) for level in levels]]
+            for (name, labels), levels in row.gauges.items()
+        ]
+        return json.dumps(
+            {
+                "operator_id": row.operator_id,
+                "op_class": row.op_class,
+                "kind": row.kind,
+                "subtask_index": row.subtask_index,
+                "counters": [],
+                "gauges": gauges,
+                "histograms": [],
+            }
+        )
 
     def sample_once(self, *, sample_cpu: bool = True) -> None:
         """One fully-guarded sample. Records whatever psutil readings succeed. ``sample_cpu`` is for the readings that

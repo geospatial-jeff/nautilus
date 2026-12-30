@@ -1,4 +1,7 @@
-//! A dataset in memory, and a run on one thread that takes every step in a random order that the runtime allows.
+//! A dataset in memory, and a run on one thread that takes every step in a random order that the runtime allows: of
+//! one process, or of several that send each other the parts of their groups.
+
+#![allow(dead_code)] // each test file compiles this module for itself
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
-use nautilus_core::physical::{NEVER, PhysicalOutput, StateCost};
+use nautilus_core::physical::{HeldBy, MergerSpec, NEVER, PhysicalOutput, Place, Route, Share, StateCost};
+use nautilus_core::telemetry::{EventLog, InstanceRecorder, RunRecorder, Tier};
 use nautilus_core::{
     Account, Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Encoded, Encoder, FetchedSplit, Lease, Out,
     Payload, Rank, Result, ResultData, ResultPart, SchemaColumn, Shape, Sink, Source, Split, Stage, To, Values, Varies,
@@ -145,44 +149,95 @@ pub struct Kept {
     pub parts: Vec<ResultData>,
     pub added: usize,
     pub committed: bool,
+    /// What processes without the sink have encoded and its process has not stored, under the name that crosses. A
+    /// real encoder sends compressed bytes. Here the cells wait in the memory that the processes of a test share.
+    crossing: BTreeMap<String, ResultData>,
+    /// How many parts processes without the sink have encoded.
+    encoded_elsewhere: u64,
 }
 
-/// A sink that keeps the parts as the owners and mergers sent them.
+/// A sink that keeps the parts as the state stage and the mergers made them.
 #[derive(Clone, Debug, Default)]
-pub struct Keep(pub Arc<Mutex<Kept>>);
+pub struct Keep {
+    pub kept: Arc<Mutex<Kept>>,
+    /// Whether this is what a process without the sink has of it. That gives encoders and nothing else.
+    elsewhere: bool,
+}
+
+impl Keep {
+    /// This sink as a process without sinks has it.
+    pub fn elsewhere(&self) -> Keep {
+        Keep { kept: self.kept.clone(), elsewhere: true }
+    }
+}
 
 impl Sink for Keep {
     fn open(&mut self) -> Result<()> {
+        assert!(!self.elsewhere, "a process without the sink opens it");
         Ok(())
     }
     fn encoder(&self) -> Result<Box<dyn Encoder>> {
+        assert!(!self.elsewhere, "a process without the sink asks for the encoder of the sink's process");
         Ok(Box::new(self.clone()))
+    }
+    fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
+        Ok(Box::new(Elsewhere(self.kept.clone())))
     }
     fn encoder_bytes(&self) -> u64 {
         0
     }
-    fn add(&mut self, _: Encoded) -> Result<()> {
-        let mut kept = self.0.lock().unwrap();
+    fn add(&mut self, part: Encoded) -> Result<()> {
+        assert!(!self.elsewhere, "a process without the sink adds to it");
+        assert!(!matches!(part, Encoded::Files { .. }), "a part of another process reached the sink and is not stored");
+        let mut kept = self.kept.lock().unwrap();
         assert!(!kept.committed);
         kept.added += 1;
         Ok(())
     }
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
-        let mut kept = self.0.lock().unwrap();
+        assert!(!self.elsewhere, "a process without the sink commits it");
+        let mut kept = self.kept.lock().unwrap();
         assert!(!kept.committed && kept.added >= kept.parts.len(), "committed twice or before the last part");
         kept.committed = true;
         Ok(None)
     }
 }
 
+/// The encoder of the sink's process.
 impl Encoder for Keep {
     fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
-        self.0.lock().unwrap().parts.push(part.data);
+        self.kept.lock().unwrap().parts.push(part.data);
+        Ok(Encoded::Written { name: String::new(), bytes: 0, cells: 0 })
+    }
+    fn store(&mut self, part: Encoded) -> Result<Encoded> {
+        let Encoded::Files { name, .. } = part else { panic!("only what an encoder elsewhere made is stored") };
+        let mut kept = self.kept.lock().unwrap();
+        let data = kept.crossing.remove(&name).expect("a part is stored once");
+        kept.parts.push(data);
         Ok(Encoded::Written { name: String::new(), bytes: 0, cells: 0 })
     }
 }
 
-/// What the reader has paid for state, what was taken over, and what came back.
+/// The encoder of a process without the sink, see [`Kept::crossing`].
+struct Elsewhere(Arc<Mutex<Kept>>);
+
+impl Encoder for Elsewhere {
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+        // An encoder drops the lease when it is done with the cells, and that is too early here.
+        assert_eq!(part.lease.bytes(), 0, "the lease of a part must last until the sink's process has the part");
+        let cells = match &part.data {
+            ResultData::Table(table) => table.num_rows(),
+            ResultData::Block { shape, .. } => shape.cells(),
+        };
+        let mut kept = self.0.lock().unwrap();
+        kept.encoded_elsewhere += 1;
+        let name = kept.encoded_elsewhere.to_string();
+        kept.crossing.insert(name.clone(), part.data);
+        Ok(Encoded::Files { name, files: vec![], cells: cells as u64 })
+    }
+}
+
+/// What the reader of one process has paid for state, what was taken over, and what came back.
 #[derive(Default)]
 struct Ledger {
     paid: u64,
@@ -197,15 +252,30 @@ impl Account for Returned {
     }
 }
 
-/// Records what one call sends.
-struct Recorder<'a> {
+/// A payload that a call sends to another process, as [`Out::send_away`] gets it.
+pub struct Away {
+    pub process: usize,
+    pub to: To,
+    pub output: usize,
+    pub payload: Payload,
+    pub lease: Lease,
+}
+
+/// The run's side of one call. It keeps what the call sends, and the run passes it on when the call has returned.
+struct Call<'a> {
     sent: RefCell<Vec<(To, usize, Payload)>>,
+    away: RefCell<Vec<Away>>,
     ledger: &'a Ledger,
     tables: &'a RefCell<Vec<RecordBatch>>,
+    recorder: Option<&'a InstanceRecorder>,
 }
-impl Out for Recorder<'_> {
+impl Out for Call<'_> {
     fn send(&self, to: To, output: usize, payload: Payload) -> Result<()> {
         self.sent.borrow_mut().push((to, output, payload));
+        Ok(())
+    }
+    fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()> {
+        self.away.borrow_mut().push(Away { process, to, output, payload, lease });
         Ok(())
     }
     fn lease(&self, bytes: u64) -> Lease {
@@ -215,12 +285,26 @@ impl Out for Recorder<'_> {
     fn publish(&self, _: usize, table: RecordBatch) {
         self.tables.borrow_mut().push(table);
     }
+    fn recorder(&self) -> Option<&InstanceRecorder> {
+        self.recorder
+    }
 }
 
+/// What a frame was caused by. A cause is open as long as a frame of it waits.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Cause {
-    Split(Rank),
-    Advance(usize, Rank),
+    /// A split of a process, by its rank there.
+    Split(usize, Rank),
+    /// That a stage of a process was told a mark.
+    Advance(usize, usize, Rank),
+    /// A payload that another process sent to this process. The number tells them apart.
+    Remote(usize, u64),
+}
+
+impl Cause {
+    fn is_remote(self) -> bool {
+        matches!(self, Cause::Remote(..))
+    }
 }
 
 enum Work {
@@ -228,8 +312,9 @@ enum Work {
     Advance(Rank),
 }
 
-/// Something that waits for an instance, or for any of its stage.
+/// Something that waits for an instance of a process, or for any of its stage.
 struct Frame {
+    process: usize,
     stage: usize,
     instance: Option<usize>,
     work: Work,
@@ -237,104 +322,254 @@ struct Frame {
 }
 
 enum Step {
-    Admit,
+    /// The reader of this process admits its next split.
+    Admit(usize),
     Handle,
-    Tell(usize, Rank),
+    /// A stage of a process is told a mark.
+    Tell(usize, usize, Rank),
 }
 
-/// Runs the splits, which are in rank order, through the stages. Always one of the steps that the contract of
-/// [`nautilus_core::operator`] allows next is taken, whichever `random` says: a split is admitted, any payload that
-/// waits is handled by any instance it may go to, or a stage is told of a mark, not always the first it could be told.
-///
-/// Checks that what is given back for state was paid before, and that in the end everything is. Returns the tables
-/// that sinks published.
-pub fn run(
-    stages: &mut [Stage],
-    splits: &[Split],
-    closes: &BTreeSet<Rank>,
-    state: &[StateCost],
-    random: &mut Random,
-) -> Vec<RecordBatch> {
-    let tables = RefCell::default();
-    let end = splits.len() as Rank;
-    let marks: BTreeSet<Rank> = closes.iter().copied().chain([end]).collect();
-    let (mut ledger, mut next) = (Ledger::default(), 0);
-    let (mut frames, mut open) = (Vec::<Frame>::new(), BTreeMap::<Cause, usize>::new());
-    let mut told: Vec<Option<Rank>> = vec![None; stages.len()];
-    let ahead = 1 + random.below(12) as Rank;
-    loop {
-        let unfinished = |mark: Rank| open.range(Cause::Split(0)..Cause::Split(mark)).next().is_some();
-        let mut steps: Vec<_> = frames.iter().map(|_| Step::Handle).collect();
-        let first_open = open.keys().find_map(|cause| if let Cause::Split(rank) = cause { Some(*rank) } else { None });
-        if next < end && next < first_open.unwrap_or(next) + ahead {
-            steps.push(Step::Admit);
+/// One process of a run.
+pub struct Process {
+    pub stages: Vec<Stage>,
+    /// Its splits, in rank order.
+    pub splits: Vec<Split>,
+    /// The ranks at which a group closes here.
+    pub closes: BTreeSet<Rank>,
+    /// What its reader pays for state.
+    pub state: Vec<StateCost>,
+    /// `None` if it records nothing.
+    pub recorded: Option<Recorded>,
+}
+
+/// The recorders of one process, and the log that has their events.
+pub struct Recorded {
+    pub run: RunRecorder,
+    pub log: Arc<EventLog>,
+}
+
+/// How far one process is.
+struct Side {
+    ledger: Ledger,
+    /// The rank of the split that its reader admits next.
+    next: Rank,
+    /// The number of its splits, which is its last mark.
+    end: Rank,
+    /// The marks that its stages are told.
+    marks: BTreeSet<Rank>,
+    /// Per stage the last mark it was told.
+    told: Vec<Option<Rank>>,
+    /// How many splits beyond the first unfinished one its reader admits.
+    ahead: Rank,
+}
+
+impl Side {
+    fn new(process: &Process, random: &mut Random) -> Side {
+        let end = process.splits.len() as Rank;
+        Side {
+            ledger: Ledger::default(),
+            next: 0,
+            end,
+            marks: process.closes.iter().copied().chain([end]).collect(),
+            told: vec![None; process.stages.len()],
+            ahead: 1 + random.below(12) as Rank,
         }
-        for stage in 0..stages.len() {
-            // One mark at a time, and only what the stage before is done with.
-            let is_done =
-                |stage: usize| told[stage].is_none_or(|mark| !open.contains_key(&Cause::Advance(stage, mark)));
-            let ready = |mark: &Rank| match stage {
-                0 => *mark <= next && !unfinished(*mark),
-                _ => told[stage - 1] >= Some(*mark) && is_done(stage - 1),
-            };
-            if is_done(stage) {
-                let ready = marks.iter().copied().filter(|mark| Some(*mark) > told[stage]).filter(ready);
-                steps.extend(ready.map(|mark| Step::Tell(stage, mark)));
+    }
+}
+
+/// The lowest rank of a process's splits that is not finished.
+fn first_open(open: &BTreeMap<Cause, usize>, process: usize) -> Option<Rank> {
+    open.keys().find_map(|cause| match cause {
+        Cause::Split(of, rank) if *of == process => Some(*rank),
+        _ => None,
+    })
+}
+
+/// Whether a stage is done with the last mark it was told, and so is everything that it sent because of it.
+fn is_done(open: &BTreeMap<Cause, usize>, side: &Side, process: usize, stage: usize) -> bool {
+    side.told[stage].is_none_or(|mark| !open.contains_key(&Cause::Advance(process, stage, mark)))
+}
+
+/// Whether the other processes let a stage of `process` be told its last mark, by the rule of the runtime: the stage
+/// that receives their parts waits until each has sent all its parts, and the stages after it until nothing of the
+/// others is under way and, where the sinks are, until each has sent everything.
+fn others_allow(
+    gathers: Option<usize>,
+    sides: &[Side],
+    open: &BTreeMap<Cause, usize>,
+    frames: &[Frame],
+    process: usize,
+    stage: usize,
+) -> bool {
+    let Some(gathers) = gathers.filter(|gathers| stage >= *gathers) else { return true };
+    let is_over = |other: usize, stage: usize| {
+        let side = &sides[other];
+        side.told[stage] == Some(side.end) && is_done(open, side, other, stage)
+    };
+    let mut others = (0..sides.len()).filter(|other| *other != process);
+    if stage == gathers {
+        // In the runtime a part lies in the inbox of its merger before the word that all parts are sent, and the
+        // merger handles its inbox in order. Here frames are handled in any order, so the mark waits for the parts.
+        let is_part = |frame: &Frame| (frame.process, frame.stage) == (process, stage) && frame.cause.is_remote();
+        return others.all(|other| is_over(other, gathers - 1)) && !frames.iter().any(is_part);
+    }
+    let under_way = open.keys().any(|cause| matches!(cause, Cause::Remote(to, _) if *to == process));
+    !under_way && (process != 0 || others.all(|other| is_over(other, sides[other].told.len() - 1)))
+}
+
+/// The stage that a payload goes to, and the instance if it names one.
+fn target(to: To) -> (usize, Option<usize>) {
+    match to {
+        To::Instance { stage, instance } => (stage, Some(instance)),
+        To::Any { stage } => (stage, None),
+    }
+}
+
+/// Runs the splits of every process through its stages. Process 0 has the sinks. Always one of the steps that the
+/// contract of [`nautilus_core::operator`] allows next is taken, whichever `random` says: a split is admitted, any
+/// payload that waits is handled by any instance it may go to, or a stage is told of a mark, not always the first it
+/// could be told. What one process sends to another waits there like every other payload, and what the sender paid
+/// for it comes back when the receiver is done with it.
+///
+/// Checks for every process that what is given back for state was paid before, and that in the end everything is.
+/// Returns the tables that sinks published.
+pub fn run(processes: &mut [Process], random: &mut Random) -> Vec<RecordBatch> {
+    let tables = RefCell::default();
+    // The stage that receives the parts of other processes.
+    let gathers = processes[0].stages.iter().position(|stage| stage.name == "merge");
+    assert!(gathers.is_some() || processes.len() == 1, "several processes need the merge stage");
+    let mut sides: Vec<Side> = processes.iter().map(|process| Side::new(process, random)).collect();
+    let (mut frames, mut open) = (Vec::<Frame>::new(), BTreeMap::<Cause, usize>::new());
+    // What a process paid for a payload that it sent away, until the receiver is done with the payload.
+    let mut held = BTreeMap::<Cause, (usize, Lease)>::new();
+    let mut sent_away = 0;
+    loop {
+        let mut steps: Vec<_> = frames.iter().map(|_| Step::Handle).collect();
+        for (process, side) in sides.iter().enumerate() {
+            let first_open = first_open(&open, process);
+            if side.next < side.end && side.next < first_open.unwrap_or(side.next) + side.ahead {
+                steps.push(Step::Admit(process));
+            }
+            for stage in 0..side.told.len() {
+                // One mark at a time, and only what the stage before is done with.
+                if !is_done(&open, side, process, stage) {
+                    continue;
+                }
+                let ready = |mark: &Rank| match stage {
+                    0 => *mark <= side.next && first_open.is_none_or(|rank| rank >= *mark),
+                    _ => side.told[stage - 1] >= Some(*mark) && is_done(&open, side, process, stage - 1),
+                };
+                // The other processes hold back only the last mark.
+                let allowed =
+                    |mark: &Rank| *mark < side.end || others_allow(gathers, &sides, &open, &frames, process, stage);
+                let marks = side.marks.iter().copied().filter(|mark| Some(*mark) > side.told[stage]);
+                steps.extend(marks.filter(ready).filter(allowed).map(|mark| Step::Tell(process, stage, mark)));
             }
         }
         if steps.is_empty() {
             break;
         }
         match steps.swap_remove(random.below(steps.len())) {
-            Step::Admit => {
-                ledger.paid += state.iter().filter(|cost| cost.opens == next).map(|cost| cost.bytes).sum::<u64>();
-                let split = Arc::new(splits[next as usize].clone());
-                let work = Work::Data(0, Payload::Split(FetchedSplit { split, bytes: vec![] }));
-                frames.push(Frame { stage: 0, instance: None, work, cause: Cause::Split(next) });
-                open.insert(Cause::Split(next), 1);
-                next += 1;
-            }
-            Step::Tell(stage, mark) => {
-                told[stage] = Some(mark);
-                let cause = Cause::Advance(stage, mark);
-                for instance in 0..stages[stage].instances.len() {
-                    frames.push(Frame { stage, instance: Some(instance), work: Work::Advance(mark), cause });
+            Step::Admit(process) => {
+                let (of, side) = (&processes[process], &mut sides[process]);
+                let costs: Vec<_> = of.state.iter().filter(|cost| cost.opens == side.next).collect();
+                side.ledger.paid += costs.iter().map(|cost| cost.bytes).sum::<u64>();
+                // The reader counts a group as open when it pays for the group's state.
+                if let Some(recorded) = &of.recorded {
+                    recorded.run.groups_open.add(costs.len() as u64);
                 }
-                open.insert(cause, stages[stage].instances.len());
+                let split = Arc::new(of.splits[side.next as usize].clone());
+                let work = Work::Data(0, Payload::Split(FetchedSplit { split, bytes: vec![] }));
+                let cause = Cause::Split(process, side.next);
+                frames.push(Frame { process, stage: 0, instance: None, work, cause });
+                open.insert(cause, 1);
+                side.next += 1;
+            }
+            Step::Tell(process, stage, mark) => {
+                sides[process].told[stage] = Some(mark);
+                let cause = Cause::Advance(process, stage, mark);
+                let instances = processes[process].stages[stage].instances.len();
+                for instance in 0..instances {
+                    frames.push(Frame { process, stage, instance: Some(instance), work: Work::Advance(mark), cause });
+                }
+                // A merge stage may have no instance, and is then done with the mark at once.
+                if instances > 0 {
+                    open.insert(cause, instances);
+                }
             }
             Step::Handle => {
-                let Frame { stage, instance, work, cause } = frames.swap_remove(random.below(frames.len()));
+                let Frame { process, stage, instance, work, cause } = frames.swap_remove(random.below(frames.len()));
+                let Process { stages, recorded, .. } = &mut processes[process];
                 let instance = instance.unwrap_or_else(|| random.below(stages[stage].instances.len()));
-                let out = Recorder { sent: RefCell::default(), ledger: &ledger, tables: &tables };
+                let recorder = recorded.as_ref().map(|recorded| &recorded.run.stages[stage].instances[instance]);
+                let (sent, away) = (RefCell::default(), RefCell::default());
+                let out = Call { sent, away, ledger: &sides[process].ledger, tables: &tables, recorder };
                 let operator = &mut stages[stage].instances[instance];
                 match work {
                     Work::Data(output, payload) => operator.on_data(output, payload, &out).unwrap(),
                     Work::Advance(mark) => operator.on_advance(mark, &out).unwrap(),
                 }
-                for (to, output, payload) in out.sent.into_inner() {
-                    let (to, instance) = match to {
-                        To::Instance { stage, instance } => (stage, Some(instance)),
-                        To::Any { stage } => (stage, None),
-                    };
+                let (sent, away) = (out.sent.into_inner(), out.away.into_inner());
+                for (to, output, payload) in sent {
+                    let (to, instance) = target(to);
                     assert!(to > stage && stages[to].keyed == instance.is_some(), "stage {stage} sent to {to}");
-                    frames.push(Frame { stage: to, instance, work: Work::Data(output, payload), cause });
+                    frames.push(Frame { process, stage: to, instance, work: Work::Data(output, payload), cause });
                     *open.get_mut(&cause).unwrap() += 1;
+                }
+                for Away { process: other, to, output, payload, lease } in away {
+                    let (to, instance) = target(to);
+                    let fits = processes.get(other).and_then(|other| other.stages.get(to));
+                    let fits = fits.is_some_and(|stage| stage.keyed == instance.is_some());
+                    assert!(
+                        gathers.is_some() && other != process && to >= stage && fits,
+                        "stage {stage} of process {process} sent to stage {to} of process {other}"
+                    );
+                    match &payload {
+                        Payload::State(state) => assert_eq!(state.lease.bytes(), 0, "a state crossed with its lease"),
+                        Payload::NoState { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {}
+                        other => panic!("{other:?} cannot cross to another process"),
+                    }
+                    sent_away += 1;
+                    let cause = Cause::Remote(other, sent_away);
+                    let work = Work::Data(output, payload);
+                    frames.push(Frame { process: other, stage: to, instance, work, cause });
+                    open.insert(cause, 1);
+                    held.insert(cause, (process, lease));
                 }
                 let left = open.get_mut(&cause).unwrap();
                 *left -= 1;
                 if *left == 0 {
                     open.remove(&cause);
-                    if let Cause::Advance(3, mark) = cause {
-                        let due: u64 = state.iter().filter(|cost| cost.closes <= mark).map(|cost| cost.bytes).sum();
-                        assert!(ledger.returned.0.load(Relaxed) >= due, "the state of a finished group is not free");
+                    match cause {
+                        // The receiver is done with the payload, so the sender gets back what it paid for it.
+                        Cause::Remote(..) => drop(held.remove(&cause)),
+                        Cause::Advance(of, stage, mark) if stage + 1 == processes[of].stages.len() => {
+                            let closed = processes[of].state.iter().filter(|cost| cost.closes <= mark);
+                            let due: u64 = closed.map(|cost| cost.bytes).sum();
+                            // What another process has not taken in yet is rightly not back.
+                            let away = held.values().filter(|(sender, _)| *sender == of);
+                            let away: u64 = away.map(|(_, lease)| lease.bytes()).sum();
+                            let back = sides[of].ledger.returned.0.load(Relaxed);
+                            assert!(back + away >= due, "the state of a finished group is not free");
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        assert!(ledger.returned.0.load(Relaxed) <= ledger.paid, "more came back than was paid");
+        for side in &sides {
+            assert!(side.ledger.returned.0.load(Relaxed) <= side.ledger.paid, "more came back than was paid");
+        }
     }
-    assert!(frames.is_empty() && next == end && told.iter().all(|mark| *mark == Some(end)), "the run hangs");
-    assert_eq!((ledger.paid, ledger.paid), (ledger.taken.into_inner(), ledger.returned.0.load(Relaxed)));
+    assert!(frames.is_empty() && held.is_empty(), "the run hangs");
+    for (process, side) in processes.iter().zip(sides) {
+        assert!(side.next == side.end && side.told.iter().all(|mark| *mark == Some(side.end)), "the run hangs");
+        let Ledger { paid, taken, returned } = side.ledger;
+        assert_eq!((paid, paid), (taken.into_inner(), returned.0.load(Relaxed)), "paid, taken over and given back");
+        if let Some(recorded) = &process.recorded {
+            assert_eq!(recorded.run.groups_open.value(), 0, "a group that the reader counted as open has not closed");
+        }
+    }
     tables.into_inner()
 }
 
@@ -347,21 +582,111 @@ pub fn closes(splits: &[Split], group_of_item: &[u32], groups: u32, counts: impl
     closes.into()
 }
 
-/// Builds the stages of `outputs`, runs them, and returns what each sink got.
-pub fn results(
-    source: &Memory,
-    splits: &[Split],
-    outputs: Vec<(PhysicalOutput, Keep)>,
-    instances: usize,
-    random: &mut Random,
-) -> Vec<Kept> {
-    let (outputs, sinks): (Vec<_>, Vec<_>) = outputs.into_iter().unzip();
+/// Every place where groups of an output close, with the closing ranks there, in the order of the state stage.
+fn places(held: &HeldBy) -> Vec<(Place, &Arc<[Rank]>)> {
+    match held {
+        HeldBy::Scan { closes } => vec![(Place::Whole, closes)],
+        HeldBy::Owners { closes } => (0..).map(Place::Block).zip(closes).collect(),
+    }
+}
+
+/// The share of every process, from the outputs as each process has them: the same outputs, with the closing ranks
+/// of its own splits.
+///
+/// A group that closes in one process is finished there. One that closes in several has its home in the process at
+/// `(group + place) % n` of those `n`, counted in rising order, where `place` counts the places of the output. The
+/// mergers of a process are in the order of the outputs and, within one, of the places.
+pub fn shares(outputs: &[&[PhysicalOutput]]) -> Vec<Share> {
+    let processes = outputs.len();
+    let share = |process| Share { process, processes, routes: vec![], mergers: vec![] };
+    let mut shares: Vec<Share> = (0..processes).map(share).collect();
+    for (number, output) in outputs[0].iter().enumerate() {
+        let groups = output.reduction.groups as usize;
+        let of_process: Vec<_> = outputs.iter().map(|outputs| places(&outputs[number].held)).collect();
+        let mut routes = vec![vec![]; processes];
+        for (index, (place, _)) in of_process[0].iter().enumerate() {
+            let closes = |process: usize, group: usize| of_process[process][index].1[group] != NEVER;
+            // Per group its home and the number of its parts, if it closes in several processes.
+            let home = |group: usize| {
+                let all: Vec<usize> = (0..processes).filter(|process| closes(*process, group)).collect();
+                (all.len() > 1).then(|| (all[(group + index) % all.len()], all.len() as u32))
+            };
+            let homes: Vec<Option<(usize, u32)>> = (0..groups).map(home).collect();
+            let mut instance_of = vec![None; processes];
+            for (process, share) in shares.iter_mut().enumerate() {
+                let parts = |home: &Option<(usize, u32)>| match home {
+                    Some((at, parts)) if *at == process => *parts,
+                    _ => 0,
+                };
+                let parts: Vec<u32> = homes.iter().map(parts).collect();
+                if parts.iter().any(|parts| *parts > 0) {
+                    instance_of[process] = Some(share.mergers.len() as u32);
+                    share.mergers.push(MergerSpec { output: number, place: *place, parts: parts.into() });
+                }
+            }
+            for (process, routes) in routes.iter_mut().enumerate() {
+                let route = |group: usize| match homes[group] {
+                    Some((home, _)) if closes(process, group) => {
+                        Route::Merger { process: home as u32, instance: instance_of[home].unwrap() }
+                    }
+                    _ => Route::Here,
+                };
+                routes.push((0..groups).map(route).collect::<Arc<[Route]>>());
+            }
+        }
+        shares.iter_mut().zip(routes).for_each(|(share, routes)| share.routes.push(routes));
+    }
+    shares
+}
+
+/// What one process of a run gets.
+pub struct Part {
+    /// Its splits, in rank order.
+    pub splits: Vec<Split>,
+    /// The outputs with the closing ranks of these splits. A process other than the first has sinks that only give
+    /// encoders ([`Keep::elsewhere`]).
+    pub outputs: Vec<PhysicalOutput>,
+    /// Instances of its scan.
+    pub instances: usize,
+}
+
+/// Builds the stages of every process. One part is a run on one process; of several, the first has the sinks, which
+/// are opened here. `records` says whether the instances record what they do.
+pub fn processes(source: &Memory, parts: Vec<Part>, records: bool) -> Vec<Process> {
     let wanted = Wanted { columns: source.schema.columns.iter().map(|column| column.name.clone()).collect() };
-    let state = nautilus_operators::state_costs(&outputs, splits, instances).unwrap();
-    let closes = nautilus_operators::closing_ranks(&outputs);
     let source: Arc<dyn Source> = Arc::new(source.clone());
-    let mut stages = nautilus_operators::stages(&source, &wanted, outputs, instances, splits.len()).unwrap();
-    run(&mut stages, splits, &closes, &state, random);
-    let taken = sinks.iter().map(|sink| std::mem::take(&mut *sink.0.lock().unwrap()));
-    taken.inspect(|kept| assert!(kept.committed)).collect()
+    let outputs: Vec<&[PhysicalOutput]> = parts.iter().map(|part| &part.outputs[..]).collect();
+    let shares: Vec<Option<Share>> =
+        if parts.len() > 1 { shares(&outputs).into_iter().map(Some).collect() } else { vec![None] };
+    let build = |(number, (mut part, share)): (usize, (Part, Option<Share>))| {
+        let state = nautilus_operators::state_costs(&part.outputs, &part.splits, part.instances).unwrap();
+        let closes = nautilus_operators::closing_ranks(&part.outputs);
+        // A group whose home is here closes once more, in its merger.
+        let merged = |output: usize| {
+            let mergers = share.iter().flat_map(|share| &share.mergers).filter(|merger| merger.output == output);
+            mergers.map(|merger| merger.parts.iter().filter(|parts| **parts > 0).count() as u64).sum::<u64>()
+        };
+        let groups = part.outputs.iter().enumerate();
+        let groups: Vec<u64> = groups.map(|(at, output)| nautilus_operators::groups(output) + merged(at)).collect();
+        if number == 0 {
+            part.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
+        }
+        let splits = part.splits.len();
+        let stages = nautilus_operators::stages(&source, &wanted, part.outputs, part.instances, splits, share.as_ref());
+        let stages = stages.unwrap();
+        let recorded = records.then(|| {
+            let log = Arc::new(EventLog::new(Tier::CountersPlusEvents, 1 << 16));
+            let of_stages = stages.iter().map(|stage| (stage.name, stage.op_class, stage.instances.len()));
+            Recorded { run: RunRecorder::new(of_stages, splits as u64, groups, log.clone()), log }
+        });
+        Process { stages, splits: part.splits, closes, state, recorded }
+    };
+    parts.into_iter().zip(shares).enumerate().map(build).collect()
+}
+
+/// Builds the stages of every process, runs them, and returns what each sink got.
+pub fn results(source: &Memory, parts: Vec<Part>, sinks: &[Keep], random: &mut Random) -> Vec<Kept> {
+    run(&mut processes(source, parts, false), random);
+    let taken = sinks.iter().map(|sink| std::mem::take(&mut *sink.kept.lock().unwrap()));
+    taken.inspect(|kept| assert!(kept.committed && kept.crossing.is_empty(), "a part did not reach its sink")).collect()
 }

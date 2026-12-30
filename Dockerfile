@@ -1,5 +1,6 @@
-# The nautilus image. A run is one process on one machine, so there is one role: the container is the `nautilus`
-# command, it computes on the cores and in the memory that the container is given, and it exits with the run.
+# The nautilus image. The container is the `nautilus` command, and it computes on the cores and in the memory that the
+# container is given. One image serves both roles of a run on several machines, because a daemon must have the engine
+# of the version that calls it: `nautilus run ...` exits with the run, `nautilus worker ...` is a daemon that stays.
 
 # The engine is compiled here, on the base that the image below uses, so that both have the same libc and Python.
 FROM python:3.14-slim AS build
@@ -31,8 +32,9 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
 # image that starts FROM this one.
 WORKDIR /app
 
-# What `docker stop` and Kubernetes send. nautilus ends a run on Ctrl-C and removes the unfinished outputs; as the first
-# process of a container it would ignore the usual SIGTERM and be killed after the grace period.
+# What `docker stop` and Kubernetes send. nautilus ends a run on Ctrl-C and removes the unfinished outputs, and a
+# daemon stops on it; as the first process of a container it would ignore the usual SIGTERM and be killed after the
+# grace period.
 STOPSIGNAL SIGINT
 
 ENTRYPOINT ["nautilus"]

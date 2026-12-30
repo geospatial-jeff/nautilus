@@ -217,6 +217,7 @@ impl Job {
             fixed_bytes: self.fixed_bytes,
             outputs: vec![GraphOutput::default(); self.outputs.len()],
             store: Store::new(self.remote.unwrap_or(1)),
+            remote: None,
         };
         (graph, ledger)
     }
@@ -309,6 +310,7 @@ pub fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sink
         fixed_bytes: 0,
         outputs: vec![],
         store: Store::new(4),
+        remote: None,
     }
 }
 

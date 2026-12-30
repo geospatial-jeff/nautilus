@@ -264,6 +264,7 @@ class Dataset:
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
+        daemons: list[tuple[str, int]] | None = None,
     ) -> RunResult:
         """Run the plan and return its rows and the report about the run. For the arguments see :func:`run`."""
         return run(
@@ -273,6 +274,7 @@ class Dataset:
             telemetry=telemetry,
             sink=sink,
             registry=registry,
+            daemons=daemons,
         )
 
     def collect(
@@ -283,6 +285,7 @@ class Dataset:
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
+        daemons: list[tuple[str, int]] | None = None,
     ) -> pa.Table:
         """Run the plan and return its rows as a ``pyarrow.Table``, in no promised order.
 
@@ -291,7 +294,12 @@ class Dataset:
         ``nautilus.run``. The report goes only to ``sink``; :meth:`run` returns it beside the rows.
         """
         result = self.run(
-            threads=threads, memory=memory, telemetry=telemetry, sink=sink, registry=registry
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            sink=sink,
+            registry=registry,
+            daemons=daemons,
         )
         return result.to_table()
 
@@ -303,6 +311,7 @@ class Dataset:
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
+        daemons: list[tuple[str, int]] | None = None,
     ) -> RunResult:
         """:meth:`run` for a program with an event loop. See :func:`run_async`."""
         return await run_async(
@@ -312,6 +321,7 @@ class Dataset:
             telemetry=telemetry,
             sink=sink,
             registry=registry,
+            daemons=daemons,
         )
 
     def _then(
@@ -553,17 +563,28 @@ def run(
     telemetry: TelemetryConfig | None = None,
     sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
+    daemons: list[tuple[str, int]] | None = None,
 ) -> RunResult:
     """Compute all outputs in one run and return its result when they are complete.
 
     The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of a
     ``read_`` function with equal arguments, which for ``read_cog`` means the same ``pyarrow.Table`` object.
 
-    ``threads`` is the number of threads that compute; one per core if left out. ``memory`` is a limit on the whole
-    process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
+    ``threads`` is the number of threads that compute in this process; one per core if left out. ``memory`` is a limit
+    on the whole of this process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
 
-    An error or Ctrl-C ends the run, and then there is no output. The end of a run is the exception, when the outputs
-    are made visible one after the other: Ctrl-C raises after all of them are there, and an error leaves those that are.
+    ``daemons`` divides the run among this process and worker daemons, which ``nautilus worker`` starts: a list of the
+    ``(host, port)`` that each listens on. The plan goes to them with the tables and rasters in it, and every process
+    reads its part of the input itself. So each must find the inputs under the paths and URLs that the plan names, and
+    a relative path is a file in the working folder of each. Only this process writes the outputs. A daemon keeps the
+    threads and the memory limit that it was started with. The connections are protected by the secret in
+    ``NAUTILUS_CLUSTER_SECRET`` and by the certificates in ``NAUTILUS_CLUSTER_TLS_CERT``, ``_KEY`` and ``_CA``, if they
+    are set; the daemons must have the same settings.
+
+    An error or Ctrl-C ends the run in every process, and then there is no output. The end of a run is the exception,
+    when the outputs are made visible one after the other: Ctrl-C raises after all of them are there, and an error
+    leaves those that are. What goes wrong in a daemon raises here as the exception that it would be in this process,
+    with the name of the worker in front of its message.
 
     The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
     ``telemetry`` says how much is recorded; see ``TelemetryConfig``. ``sink`` is handed the report of every run, also
@@ -572,20 +593,29 @@ def run(
     Raises:
         TypeError: An argument is of the wrong kind.
         ValueError: The plan is wrong, such as a column that the files do not have; an output exists already; a file
-            is damaged; or a sum or a count does not fit its type.
+            is damaged; a sum or a count does not fit its type; ``daemons`` is empty; or a daemon has another secret,
+            or finds inputs of another layout than this process.
         NotImplementedError: The engine cannot do this yet, outputs from different inputs included.
-        MemoryError: The plan cannot stay inside ``memory``. Raised before any data is read, with a list of what it needs.
-        OSError: A file or an address cannot be read or written.
+        MemoryError: The plan cannot stay inside ``memory``, or the part of a daemon inside the limit of that daemon.
+            Raised before any data is read, with a list of what it needs.
+        OSError: A file or an address cannot be read or written, or a daemon does not answer.
+        nautilus.cluster.WorkerCrashed: A daemon, or the connection to it, was lost during the run; a daemon did not
+            answer in time; or a daemon is busy: it takes part in one run at a time. It is a ``RuntimeError``.
+        nautilus.security.secret.SecretError: ``NAUTILUS_CLUSTER_SECRET`` cannot be read or is too short. It is a
+            ``RuntimeError``.
     """
     document, constants = _plan(outputs)
     limit = _bytes(memory)
+    roster, secret, tls = _cluster(daemons)
     config = telemetry or DEFAULT_CONFIG
     registry = registry or RecorderRegistry()
-    recorder, sampler = registry._begin(config, document, threads=threads, memory=limit)
+    recorder, sampler = registry._begin(
+        config, document, threads=threads, memory=limit, daemons=roster
+    )
     try:
         if sampler is not None:
             sampler.start()
-        tables = _native.run(document, constants, threads, limit, recorder)
+        tables = _native.run(document, constants, threads, limit, recorder, roster, secret, tls)
     except BaseException as error:
         if sampler is not None:
             sampler.stop()
@@ -613,6 +643,7 @@ async def run_async(
     telemetry: TelemetryConfig | None = None,
     sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
+    daemons: list[tuple[str, int]] | None = None,
 ) -> RunResult:
     """:func:`run` on a thread of its own, so that the event loop stays free. Takes and raises the same.
 
@@ -632,6 +663,7 @@ async def run_async(
             telemetry=telemetry,
             sink=sink,
             registry=registry,
+            daemons=daemons,
         )
     )
     try:
@@ -647,7 +679,11 @@ async def run_async(
 
 
 def explain(
-    outputs: Sequence[Output], *, threads: int | None = None, memory: int | str | None = None
+    outputs: Sequence[Output],
+    *,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    daemons: list[tuple[str, int]] | None = None,
 ) -> str:
     """What the engine would do for ``run`` with the same arguments, as text for a person to read.
 
@@ -655,8 +691,12 @@ def explain(
     reads headers but no data and writes nothing, so for a plan that you ``collect`` any path will do:
     ``explain([totals.write_parquet("any")])``. A ``memory`` that is too small is no error here. Otherwise a plan that
     cannot run raises what ``run`` raises.
+
+    With ``daemons`` the text also names the processes and the part of the input that each would read. The daemons are
+    asked for their threads and their memory limits, so they must be running; they read nothing and start nothing.
     """
-    return _native.explain(*_plan(outputs), threads, _bytes(memory))
+    document, constants = _plan(outputs)
+    return _native.explain(document, constants, threads, _bytes(memory), *_cluster(daemons))
 
 
 def plan(outputs: Sequence[Output]) -> dict[str, Any]:
@@ -777,6 +817,40 @@ def _refuse_twice(names: Sequence[str]) -> None:
 def _type_name(type: pa.DataType) -> str:
     """An Arrow type as ``nautilus._expr.VALUE_TYPES`` names it, or by its own name if no cell can have it."""
     return {"float": "float32", "double": "float64"}.get(str(type), str(type))
+
+
+def _cluster(
+    daemons: Sequence[object] | None,
+) -> tuple[list[tuple[str, int]] | None, bytes | None, tuple[str, str, str] | None]:
+    """What the engine needs to reach ``daemons``: the roster, the cluster secret and the certificate files.
+
+    All three are ``None`` for a run on this process alone, for which no setting is read.
+    """
+    if daemons is None:
+        return None, None, None
+    if not daemons:
+        raise ValueError("daemons roster is empty")
+    roster: list[tuple[str, int]] = []
+    for daemon in daemons:
+        # A list counts as a pair, because that is what a roster read from JSON holds. A bool is no port.
+        if not (
+            isinstance(daemon, tuple | list)
+            and len(daemon) == 2
+            and isinstance(daemon[0], str)
+            and type(daemon[1]) is int
+        ):
+            raise TypeError(f"daemons: expected pairs such as ('worker-0', 9000), not {daemon!r}")
+        host, port = daemon
+        if not 0 < port < 65536:
+            raise ValueError(f"daemons: {port} is no port; a port is between 1 and 65535")
+        if (host, port) in roster:
+            # A daemon serves one caller at a time, so it would close the second connection of this run.
+            raise ValueError(f"daemons: {host}:{port} is there twice")
+        roster.append((host, port))
+    # Here, because a run on one process is not to load what reads the settings of a cluster.
+    from nautilus.security import cluster_secret, tls_from_env
+
+    return roster, cluster_secret(), tls_from_env()
 
 
 def _bytes(memory: int | str | None) -> int | None:

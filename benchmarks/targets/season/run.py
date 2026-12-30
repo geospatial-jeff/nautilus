@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
@@ -28,33 +28,6 @@ PROGRAMS = {"control": "control.py", "tile_loop": "tile_loop.py"}
 _TIMEOUT_S = 600
 #: How far memory may exceed --memory-limit.
 _LIMIT_TOLERANCE = 1.1
-
-
-class PeakMemory(threading.Thread):
-    """Samples a process and its descendants, and keeps the largest sums."""
-
-    def __init__(self, pid: int) -> None:
-        super().__init__(daemon=True)
-        self._pid = pid
-        self._done = threading.Event()
-        self.rss = self.footprint = 0
-
-    def run(self) -> None:
-        while not self._done.wait(0.05):
-            pids = [self._pid, *measure.descendants(self._pid)]
-            found = [usage for pid in pids if (usage := measure.process_usage(pid))]
-            if not found:
-                continue
-            # The kernel keeps the exact peak of one process. Peaks of several need not coincide.
-            footprint = (
-                found[0].peak_footprint if len(found) == 1 else sum(u.footprint for u in found)
-            )
-            self.rss = max(self.rss, sum(usage.rss for usage in found))
-            self.footprint = max(self.footprint, footprint)
-
-    def stop(self) -> None:
-        self._done.set()
-        self.join()
 
 
 class Season:
@@ -81,8 +54,15 @@ class Season:
             for start, end in coverage[key]:
                 yield self.data / "mirror" / key, start, end
 
-    def execute(self, program: pathlib.Path, out: pathlib.Path) -> dict[str, Any]:
-        """Run ``program`` once into the empty directory ``out`` and return what it took."""
+    def execute(
+        self,
+        program: pathlib.Path,
+        out: pathlib.Path,
+        added: Mapping[str, str] | None = None,
+        helpers: Sequence[int] = (),
+    ) -> dict[str, Any]:
+        """Run ``program`` once into the empty directory ``out`` and return what it took. ``added`` and
+        ``helpers`` are those of :meth:`run`."""
         measure.warm(self._covered())
         server = subprocess.Popen(
             [
@@ -96,37 +76,44 @@ class Season:
         try:
             assert server.stdout is not None
             address = json.loads(server.stdout.readline())["base_url"]
-            added = {
+            job = {
                 "SEASON_MANIFEST": str(self.manifest),
                 "SEASON_OUT": str(out),
                 "SEASON_BASE_URL": f"{address}/sentinel-cogs",
             }
             if self.memory_limit:
-                added["SEASON_MEMORY_LIMIT"] = str(self.memory_limit)
-            return self._timed(program, address, measure.child_environment(**added))
+                job["SEASON_MEMORY_LIMIT"] = str(self.memory_limit)
+            environment = measure.child_environment(**job, **(added or {}))
+            return self._timed(program, address, environment, helpers)
         finally:
             server.terminate()
             server.wait()
 
     def _timed(
-        self, program: pathlib.Path, address: str, environment: dict[str, str]
+        self,
+        program: pathlib.Path,
+        address: str,
+        environment: dict[str, str],
+        helpers: Sequence[int],
     ) -> dict[str, Any]:
         machine = measure.machine_cpu_seconds()
+        helped = measure.cpu_of(helpers)
         start = time.perf_counter()
         child = subprocess.Popen([sys.executable, str(program)], env=environment)
-        peak = PeakMemory(child.pid)
+        peak = measure.PeakMemory([child.pid, *helpers])
         peak.start()
         timer = threading.Timer(_TIMEOUT_S, child.kill)
         timer.start()
         _, status, usage = os.wait4(child.pid, 0)
         wall = time.perf_counter() - start
         machine = measure.machine_cpu_seconds() - machine
+        helped = measure.cpu_of(helpers) - helped
         timer.cancel()
         peak.stop()
         child.returncode = os.waitstatus_to_exitcode(status)
         with urllib.request.urlopen(f"{address}/_report", timeout=30) as response:
             served = json.load(response)
-        cpu = measure.cpu_seconds(usage)
+        cpu = measure.cpu_seconds(usage) + helped
         return {
             "wall_seconds": round(wall, 3),
             "cpu_seconds": round(cpu, 1),
@@ -142,11 +129,23 @@ class Season:
             "exit_status": child.returncode,
         }
 
-    def run(self, name: str, program: pathlib.Path) -> dict[str, Any]:
+    def run(
+        self,
+        name: str,
+        program: pathlib.Path,
+        added: Mapping[str, str] | None = None,
+        helpers: Sequence[int] = (),
+    ) -> dict[str, Any]:
+        """One run of ``program`` and whether its outputs are right.
+
+        ``added`` joins the environment of the program. ``helpers`` are the process ids of worker daemons
+        that take part in the run: their CPU and memory are in the record, and each is taken to have
+        the memory limit of the program.
+        """
         out = self.data.parent / "out" / f"season-{name}-{os.getpid()}"
         out.mkdir(parents=True)
         try:
-            record = self.execute(program, out)
+            record = self.execute(program, out, added, helpers)
             if record["exit_status"]:
                 difference: str | None = f"exit status {record['exit_status']}"
             else:
@@ -155,7 +154,8 @@ class Season:
             shutil.rmtree(out)
         if self.memory_limit:
             largest = max(record["peak_rss_bytes"], record["peak_footprint_bytes"])
-            record["within_memory_limit"] = largest <= _LIMIT_TOLERANCE * self.memory_limit
+            allowed = _LIMIT_TOLERANCE * self.memory_limit * (1 + len(helpers))
+            record["within_memory_limit"] = largest <= allowed
         return record | {"equal": difference is None, "difference": difference}
 
     def write_reference(self) -> None:

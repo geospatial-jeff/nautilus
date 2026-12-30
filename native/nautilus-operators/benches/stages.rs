@@ -14,7 +14,9 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use bytes::Bytes;
 use nautilus_core::physical::{HeldBy, Labels, PhysicalPlan, Place};
 use nautilus_core::plan::{Constant, Plan};
-use nautilus_core::{Account, FetchedSplit, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType};
+use nautilus_core::{
+    Account, Error, FetchedSplit, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
+};
 use nautilus_engine::planner;
 use nautilus_store::Store;
 use serde_json::{Value, json};
@@ -142,7 +144,7 @@ fn by_stages(mut plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let closes = nautilus_operators::closing_ranks(&plan.outputs);
     plan.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
     let (end, outputs) = (fetched.len(), plan.outputs.len());
-    let mut stages = nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end).unwrap();
+    let mut stages = nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None).unwrap();
     let out = Recorder { sent: RefCell::default(), tables: RefCell::new(vec![None; outputs]), account: Arc::new(Free) };
     let (seconds, done) = timed(|| -> Result<()> {
         for (rank, (split, bytes)) in fetched.into_iter().enumerate() {
@@ -194,6 +196,10 @@ impl Out for Recorder {
         self.sent.borrow_mut().push_back((to, output, payload));
         Ok(())
     }
+    fn send_away(&self, process: usize, _: To, _: usize, _: Payload, _: Lease) -> Result<()> {
+        // The stages are built without a share, and then nothing leaves the process.
+        Err(Error::internal(format!("a run on one process sends to process {process}")))
+    }
     fn lease(&self, bytes: u64) -> Lease {
         Lease::new(bytes, self.account.clone())
     }
@@ -223,7 +229,7 @@ fn planned(document: &str, change: impl FnOnce(&mut Value), constants: &[Constan
     let mut document = serde_json::from_str(document).unwrap();
     change(&mut document);
     let plan = Plan::from_json(&document.to_string()).unwrap();
-    planner::plan(&plan, constants, &Store::new(1), 1).unwrap().physical
+    planner::plan(&plan, constants, &Store::new(1), 1, planner::Part::Alone).unwrap().physical
 }
 
 /// 4M rows of 1,000 keys.

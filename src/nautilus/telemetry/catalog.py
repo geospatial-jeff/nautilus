@@ -144,7 +144,8 @@ class MetricSpec:
     relates_to: tuple[str, ...] = ()
     derivation: str | None = None
     stability: Stability = Stability.STABLE
-    #: Whether the same plan over the same input gives the same total over all instances in every run.
+    #: Whether the same plan over the same input gives the same total over all instances in every run on one process,
+    #: and in every run that divides the splits among several processes in the same way.
     deterministic: bool = False
     min_tier: Tier = Tier.COUNTERS
     boundaries: tuple[int, ...] = ()
@@ -161,6 +162,7 @@ class EventSpec:
 
 _OUTPUT = ("output",)
 _EDGE = ("edge_src", "edge_dst")
+_PEER = ("peer",)
 
 METRIC_SPECS: dict[str, MetricSpec] = {
     s.name: s
@@ -181,8 +183,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.SUM,
             "Rows of the payloads received. For the scan a row is a cell of the input. For the state stage it is a "
-            "cell that a filter kept, or an entry of the partial results that the scan folded itself. After that it "
-            "is a row of a result table or a cell of a result array.",
+            "cell that a filter kept, or an entry of the partial results that the scan folded itself. For the merge "
+            "stage of a run on several processes it is an entry of the state that a process closed. After that it is "
+            "a row of a result table or a cell of a result array.",
             relates_to=("operator.rows_out", "output.rows_kept"),
         ),
         MetricSpec(
@@ -191,7 +194,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "batches",
             (),
             Reduction.SUM,
-            "Number of data payloads sent to the next stage.",
+            "Number of data payloads sent on: to a later stage, or in a run on several processes to a stage of "
+            "another process.",
         ),
         MetricSpec(
             "operator.rows_out",
@@ -199,7 +203,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "rows",
             (),
             Reduction.SUM,
-            "Rows of the payloads sent to the next stage. The sink sends none; output.rows_written counts its rows.",
+            "Rows of the payloads sent on. The sink sends none; output.rows_written counts its rows. In a run on "
+            "several processes the encode stage of a process without sinks sends its parts to the encode stage of the "
+            "calling process, so the encode stages together send more rows than the sink receives.",
             relates_to=("operator.rows_in", "output.rows_written"),
         ),
         MetricSpec(
@@ -219,7 +225,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "bytes",
             (),
             Reduction.SUM,
-            "Bytes in memory of the payloads sent to the next stage.",
+            "Bytes in memory of the payloads sent on.",
             relates_to=("operator.rows_out",),
             stability=Stability.EXPERIMENTAL,
             min_tier=Tier.FULL,
@@ -295,9 +301,10 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             _EDGE,
             Reduction.MAX,
-            "Payloads and advances waiting before the stage edge_dst. The queues have no limit of their own: the "
-            "reader is what waits. In front of the scan edge_src is reader, and the payloads are splits read or, for "
-            "local files, ready to be read.",
+            "Payloads and advances waiting before the stage edge_dst of one process. The queues have no limit of "
+            "their own: the reader is what waits. In front of the scan edge_src is reader, and the payloads are splits "
+            "read or, for local files, ready to be read. Elsewhere edge_src is the stage before edge_dst; in a run on "
+            "several processes a payload can also come from an earlier stage or from another process.",
             relates_to=("memory.wait_micros", "runtime.step_micros"),
         ),
         # --- the input and its groups --------------------------------------------------------
@@ -306,8 +313,10 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             MetricKind.GAUGE,
             "count",
             (),
-            Reduction.LAST,
-            "Splits of the plan: the pieces in which the input is read, known before the first is read.",
+            Reduction.SUM,
+            "Splits that a process reads: the pieces in which the input is read, known before the first is read. In a "
+            "run on several processes each has a share of the splits of the plan, and the shares add up to all of "
+            "them.",
             relates_to=("run.splits_done",),
             derivation="splits_done / splits_total = progress",
             deterministic=True,
@@ -318,7 +327,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             (),
             Reduction.SUM,
-            "Splits the reader has paid memory for and started to read.",
+            "Splits the reader of a process has paid memory for and started to read.",
             relates_to=("run.splits_done", "memory.wait_micros"),
             derivation="splits_admitted - splits_done = splits under way",
             deterministic=True,
@@ -329,7 +338,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             (),
             Reduction.SUM,
-            "Splits that every stage has finished with.",
+            "Splits that every stage of the process that read them has finished with. What that process has sent to "
+            "another one because of them can still be under way there.",
             relates_to=("run.splits_total", "run.splits_admitted"),
             deterministic=True,
         ),
@@ -347,9 +357,10 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             MetricKind.GAUGE,
             "count",
             _OUTPUT,
-            Reduction.LAST,
+            Reduction.SUM,
             "Groups of an output that close at a split known beforehand. State kept per block counts a group once "
-            "per block.",
+            "per block. In a run on several processes a group whose splits lie in several of them counts once in each "
+            "of those, and once more in the process that merges it.",
             relates_to=("output.groups_closed",),
             deterministic=True,
         ),
@@ -359,8 +370,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             _OUTPUT,
             Reduction.SUM,
-            "Groups of an output whose state has been turned into a result, counted as output.groups_total counts "
-            "them.",
+            "Groups of an output whose state has been closed: turned into a result, or in a run on several processes "
+            "sent to the process that merges the group, which counts the group again when it has merged all parts. "
+            "Counted as output.groups_total counts them.",
             relates_to=("output.groups_total", "state.groups_open"),
             deterministic=True,
         ),
@@ -402,7 +414,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "bytes",
             (),
             Reduction.SUM,
-            "State the instance holds for groups that are open. Only the scan and the state stage hold any.",
+            "State the instance holds for groups that are open. Only the scan and the state stage hold any, and in a "
+            "run on several processes the merge stage.",
             relates_to=("state.stage_bytes", "memory.paid_bytes"),
         ),
         MetricSpec(
@@ -411,8 +424,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "bytes",
             ("operator_id",),
             Reduction.MAX,
-            "State that all instances of a stage hold together. Its max is the most at one time, which the maxima of "
-            "state.bytes do not add up to.",
+            "State that all instances of a stage in one process hold together. Its max is the most at one time, which "
+            "the maxima of state.bytes do not add up to.",
             relates_to=("state.bytes", "state.groups_open"),
         ),
         MetricSpec(
@@ -421,7 +434,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             (),
             Reduction.MAX,
-            "Groups with a split admitted whose state has not been turned into a result yet, over all outputs.",
+            "Groups with a split admitted in a process whose state has not been closed there yet, over all outputs. A "
+            "group that waits in the merge stage for the parts of other processes is not among them; "
+            "state.stage_bytes of that stage has its bytes.",
             relates_to=("state.stage_bytes", "output.groups_total"),
         ),
         # --- memory --------------------------------------------------------------------------
@@ -431,9 +446,11 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "bytes",
             (),
             Reduction.MAX,
-            "What is reserved under the memory limit: fixed buffers, what the process held before the run, the splits "
-            "under way and open state. The reader admits a split only if it fits.",
-            relates_to=("memory.wait_micros", "memory.resident_bytes"),
+            "What is reserved under the memory limit of a process: fixed buffers, what the process held before the "
+            "run, the splits under way and open state. In a run on several processes also the state of the groups that "
+            "the process merges, room for what other processes send it, and what it has sent that the receiver has "
+            "not taken in yet. The reader admits a split only if it fits.",
+            relates_to=("memory.wait_micros", "memory.resident_bytes", "transport.waiting_bytes"),
         ),
         MetricSpec(
             "memory.live_bytes",
@@ -472,8 +489,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "microseconds",
             (),
             Reduction.SUM,
-            "Time the reader held back the next split because it did not fit into the memory limit. The reader is the "
-            "only part of the engine that waits for memory; the threads go on with what was admitted.",
+            "Time the reader of a process held back the next split because it did not fit into the memory limit of "
+            "that process. The reader is the only part of the engine that waits for memory; the threads go on with "
+            "what was admitted.",
             relates_to=("memory.waits", "memory.paid_bytes", "edge.queue_depth"),
         ),
         MetricSpec(
@@ -482,7 +500,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             (),
             Reduction.SUM,
-            "How often the reader held back a split for memory.",
+            "How often the reader of a process held back a split for memory.",
             relates_to=("memory.wait_micros",),
         ),
         # --- input and output ----------------------------------------------------------------
@@ -558,7 +576,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             (),
             Reduction.LAST,
-            "The most requests the engine keeps open at once.",
+            "The most requests a process keeps open at once.",
             relates_to=("io.in_flight",),
         ),
         # --- errors --------------------------------------------------------------------------
@@ -568,11 +586,101 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "count",
             ("exc_type",),
             Reduction.SUM,
-            "Number of errors, by the Python exception that the run raises. A run ends at its first one.",
+            "Number of errors, by the Python exception that the run raises. A run ends at its first one. In a run on "
+            "several processes each process counts the error that ended its part: the first one where it happened, "
+            "and the same one in every process that was told of it.",
+        ),
+        # --- between the processes of a run ---------------------------------------------------
+        # Only a run on several processes records these, in the row `transport` of each process. peer is the other
+        # process, by the name that its own rows have as their node.
+        MetricSpec(
+            "transport.bytes_sent",
+            MetricKind.COUNTER,
+            "bytes",
+            _PEER,
+            Reduction.SUM,
+            "Bytes of the frames written to the connection to the process peer: closed states for the groups that "
+            "peer merges, compressed results for the process that has the sinks, and the words and figures that go "
+            "with them. Counted at every tier, unlike operator.bytes_out: the length of a frame is known without a "
+            "look at its payload.",
+            relates_to=(
+                "transport.bytes_received",
+                "transport.frames_sent",
+                "operator.bytes_out",
+                "host.net_bytes_sent",
+            ),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.bytes_received",
+            MetricKind.COUNTER,
+            "bytes",
+            _PEER,
+            Reduction.SUM,
+            "Bytes of the frames read from the connection to the process peer.",
+            relates_to=("transport.bytes_sent", "transport.frames_received", "host.net_bytes_recv"),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.frames_sent",
+            MetricKind.COUNTER,
+            "count",
+            _PEER,
+            Reduction.SUM,
+            "Frames written to the connection to the process peer. A frame is one payload or one word, such as that "
+            "a payload has been taken in or that a process has sent all its parts.",
+            relates_to=("transport.bytes_sent", "transport.frames_received"),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.frames_received",
+            MetricKind.COUNTER,
+            "count",
+            _PEER,
+            Reduction.SUM,
+            "Frames read from the connection to the process peer.",
+            relates_to=("transport.bytes_received", "transport.frames_sent"),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.encode_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            _PEER,
+            Reduction.SUM,
+            "Wall time spent turning what is sent to the process peer into the bytes of frames (Arrow IPC for a "
+            "table). The threads of the connections spend it and no thread that computes, so it is in no "
+            "runtime.step_micros.",
+            relates_to=("transport.bytes_sent", "transport.decode_micros"),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.decode_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            _PEER,
+            Reduction.SUM,
+            "Wall time spent turning the frames read from the process peer into payloads. The threads of the "
+            "connections spend it, as they do transport.encode_micros.",
+            relates_to=("transport.bytes_received", "transport.encode_micros"),
+            stability=Stability.EXPERIMENTAL,
+        ),
+        MetricSpec(
+            "transport.waiting_bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            _PEER,
+            Reduction.MAX,
+            "Bytes of the payloads sent to the process peer that it has not taken in yet. Until it has, they stay "
+            "reserved under the memory limit of the sender.",
+            relates_to=("memory.paid_bytes", "memory.wait_micros", "transport.bytes_sent"),
+            stability=Stability.EXPERIMENTAL,
         ),
         # --- hardware / process resources (sampled periodically by the SystemSampler) --------
         # Process-scoped: CPU/memory are shared across operators in one process, so these are not
-        # attributed per-operator. They need psutil and are omitted without it.
+        # attributed per-operator. They need psutil and are omitted without it. In a run on several processes each
+        # process has a row of its own, told apart by its node, so these carry no labels. A worker daemon sends its
+        # readings as whole numbers.
         MetricSpec(
             "process.cpu_percent",
             MetricKind.GAUGE,
@@ -619,7 +727,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.LAST,
             "Host-wide CPU utilization since the previous sample, from psutil.cpu_times(), of all processes. Omitted "
-            "while the operating system has not updated its figures.",
+            "while the operating system has not updated its figures. Processes of a run on one machine each report "
+            "the reading of that machine.",
             stability=Stability.EXPERIMENTAL,
         ),
         MetricSpec(
@@ -628,7 +737,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "percent",
             (),
             Reduction.LAST,
-            "psutil.virtual_memory().percent: fraction of host physical memory in use at the sample.",
+            "psutil.virtual_memory().percent: fraction of host physical memory in use at the sample. Processes of a "
+            "run on one machine each report the reading of that machine.",
             stability=Stability.EXPERIMENTAL,
         ),
         MetricSpec(
@@ -638,7 +748,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.LAST,
             "Bytes sent across all host network interfaces since the previous sample "
-            "(psutil.net_io_counters delta), by all processes.",
+            "(psutil.net_io_counters delta), by all processes; the OS-level counterpart to transport.bytes_sent, "
+            "which counts what one process of the run sent the others.",
+            relates_to=("transport.bytes_sent",),
             stability=Stability.EXPERIMENTAL,
         ),
         MetricSpec(
@@ -648,8 +760,9 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.LAST,
             "Bytes received across all host network interfaces since the previous sample "
-            "(psutil.net_io_counters delta), by all processes; the OS-level counterpart to io.bytes_read.",
-            relates_to=("io.bytes_read",),
+            "(psutil.net_io_counters delta), by all processes; the OS-level counterpart to io.bytes_read and "
+            "transport.bytes_received.",
+            relates_to=("io.bytes_read", "transport.bytes_received"),
             stability=Stability.EXPERIMENTAL,
         ),
     ]
@@ -687,14 +800,17 @@ EVENT_SPECS: dict[str, EventSpec] = {
                 "split",
             ),
             "The error that ended the run. phase is plan, open, process, on_advance, read or runtime. batch_rows is "
-            "the size of the payload at hand and split its rank, if there was one.",
+            "the size of the payload at hand and split its rank, if there was one. In a run on several processes "
+            "every process records the error that ended its part. One that was told the error of another process has "
+            "phase runtime, and the name of that process in front of the message.",
         ),
         EventSpec(
             "group.closed",
             ("output", "group", "key", "block", "rows", "split"),
             "The state of a group was turned into a result, because every split up to the one given is done. key has "
             "the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 "
-            "for a group that got no row.",
+            "for a group that got no row. In a run on several processes split counts within the splits of the "
+            "process, and a group that was merged has none: it is done when the part of every process has arrived.",
             min_tier=Tier.COUNTERS_PLUS_EVENTS,
         ),
         EventSpec(

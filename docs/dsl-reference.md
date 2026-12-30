@@ -148,11 +148,11 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 |---|---|
 | `.collect()` | Run and return the rows as a `pyarrow.Table`; `.to_pylist()` on it gives `{column: value}` dicts. Takes the options of `nt.run`. |
 | `.run()` | The same, with the report beside the rows: returns a `RunResult`, whose `.to_table()` gives the rows and whose `.telemetry` is the [report](telemetry-reference.md). |
-| `nt.run([outputs], threads=None, memory=None, telemetry=None, sink=None, registry=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. |
+| `nt.run([outputs], threads=None, memory=None, telemetry=None, sink=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
 | `await .run_async()`, `await nt.run_async([outputs])` | The same in a program with an event loop, which stays free during the run. Cancelling the task ends the run. |
 | `.write_parquet(path)` | An output for `nt.run`: one Parquet file with a row per group. |
 | `.write_zarr(path)` | An output for `nt.run`: a Zarr group with an array per aggregate, for a result with one value per cell. |
-| `nt.explain([outputs])` | What a run would do, as text, without running it. |
+| `nt.explain([outputs])` | What a run would do, as text, without running it. Takes `threads`, `memory` and `daemons` of `nt.run`. |
 | `nt.plan([outputs])` | The plan document as a dict, for a program to inspect, store or compare. It says what you asked for and not how the engine would do it, and opens no file. |
 
 Only the result of `.group_by(…).agg(…)` can be collected or written, and no verb can follow it. All outputs

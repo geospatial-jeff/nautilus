@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use bytes::Bytes;
 
 use crate::{BlockId, Column, Shape, Values};
 
@@ -106,4 +107,14 @@ pub enum Encoded {
     },
     /// Rows for the sink to write or to return.
     Table(RecordBatch),
+    /// The part is compressed and not written, because its sink is in another process, to which it is sent. An
+    /// encoder there writes it ([`Encoder::store`](crate::Encoder::store)) and reports [`Encoded::Written`].
+    Files {
+        /// As in [`Encoded::Written`].
+        name: String,
+        /// Each object of the part: its path below the place where the sink stages the output, and its bytes.
+        files: Vec<(String, Bytes)>,
+        /// As in [`Encoded::Written`].
+        cells: u64,
+    },
 }

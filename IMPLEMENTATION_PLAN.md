@@ -24,6 +24,12 @@ is one run of each, beside programs that used 3 of the 12 cores: 6.4 s for the s
 Parquet and 1,325M cells/s for Zarr. Its peak RSS on the season was at most 0.64 of the limit in five runs each at 1, 2
 and 4 GB.
 
+A run can also go across several processes, each of which may be on another machine (step 4, item 6). On 2026-12-30
+each of the three jobs gave the same result on two and on three processes of one machine as on one, in one run each
+with `benchmarks/targets/scale_out.py`; a run with a cluster secret and certificates did too. Not run since: the test
+of the image on three containers (`tests/integration/test_compose.py`), because that machine had no Docker, and the
+Kubernetes manifests, which were only rendered. What a second machine gains is not measured.
+
 ## Step 1: the skeleton · done
 
 All three jobs ran through the contracts in `nautilus-core` and gave the reference results.
@@ -75,8 +81,8 @@ the engine forces a change. Its page returns with it.
 4. **Examples and guides:** the pipelines built into the command are `readings`,
    `sentinel2-ndvi` and six synthetic benchmarks. Those of `main` that are missing need text, joins, a Python function
    or results without grouping. Left: a table of what is raised when a run fails, and the comparison with xarray and SQL
-   on climate data. Of `main`'s example programs only `sentinel2_ndvi.py` is back. The others need text keys, images as
-   cells or several processes.
+   on climate data. Of `main`'s example programs `sentinel2_ndvi.py` and `two_worker.py` are back. The others need text
+   keys, images as cells or a Python function.
 5. **Benchmark tools:** `nautilus bench` and `bench-check`, a digest of the result that ignores
    row order and rounding, the synthetic benchmarks, the workflows of the gate on a fixed machine and the Terraform of
    that machine. Left: `.claude/skills/perf-loop` still describes the engine of `main`; the machine has to be recreated,
@@ -88,9 +94,9 @@ mixed.
 
 ## Step 4: what has to be built anew on this engine
 
-`main` was decentralized and entirely streaming, and this engine is not. Items 3, 4 and 6 bring that back.
+`main` was decentralized and entirely streaming, and this engine is not yet. Items 3, 4 and 6 bring that back.
 In this order; `DESIGN.md`, "What attaches later", says where each attaches. The owner decided on 2026-12-28 to leave
-this step for a later session; nobody builds it now.
+this step for a later session, and took up item 6 on 2026-12-30. Nobody builds the others now.
 
 1. **State that survives a failure.** `save` and `load` for every operator, reduction and sink, which return "cannot
    save" today. The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from
@@ -104,10 +110,41 @@ this step for a later session; nobody builds it now.
 4. **Results that arrive during the run.** The monthly output has the current maximum while the month is open.
 5. **Your own source and your own sink.** The engine cannot call a Python class per batch as `main` did, so this starts
    with the question of what crosses the boundary, and how often.
-6. **Several machines, none of them special.** Whether a machine that waits for memory can block the others is answered
-   before anything is built. With it return the workers and their detection when lost, a stop in two steps, the cluster
-   secret and mutual TLS, one dashboard for all, the figures of the traffic between machines, state that can be divided
-   anew among more instances, the test across containers with its test vectors, and the benchmarks of scaling out.
+6. **Several machines, none of them special.** A run on several processes is built; `DESIGN.md`, "A run on several
+   processes", says how, and why a process that waits for memory cannot block the others.
+
+   Back with it, under the names of `main`: `nautilus worker` and the roster of daemons (`--daemons`,
+   `NAUTILUS_DAEMONS`, `run(daemons=...)`); `WorkerCrashed` for a worker that is lost; the stop in two steps; the
+   cluster secret and mutual TLS, with the test vectors of the handshake; one dashboard and one report for all
+   processes; the figures of the traffic between processes.
+
+   Not back, because the engine decides these itself or has nothing of the kind: the options `--workers`,
+   `--parallelism`, `--key-groups` and `--capacity`; `WorkerError`, since an error of a worker raises what it raises
+   in one process; the metrics of placement, of partitions and of waits for credit.
+
+   Left:
+   - **"None of them special."** The calling process plans, writes every output and ends the run. `DESIGN.md`, "What
+     attaches later", has a row for what removes each of the three.
+   - **A run that outlives a lost process, and state that can be divided anew among more instances.** Both need saved
+     state, which is item 1.
+   - **The benchmarks of scaling out.** `main` measured them with its own processes on one machine. Here they need
+     two machines, because the processes of one machine share its cores and its disk.
+   - **Found in review and left as it is,** because each fails with a message or costs memory, and none gives a
+     wrong output:
+     - A daemon that no process sends anything still sets aside 64 MiB for what the others send.
+     - A daemon whose caller is suspended, as by Ctrl-Z or `docker pause`, puts a heartbeat in line every half
+       second, and nothing limits the line.
+     - Compressing an array in a daemon holds the cells and their compressed copy together for a moment, and the
+       copy is not counted. The constants of a plan are copied once for every daemon when the jobs are sent.
+     - A sum of 64-bit integers whose parts do not fit while the whole does is refused, and how the splits are
+       dealt decides which parts there are.
+     - A daemon that is sent SIGTERM, as by `kill`, ends at once without telling the run, which then fails with
+       `WorkerCrashed`. A container of the image is stopped with SIGINT, which a daemon handles as Ctrl-C.
+     - The path of a certificate file that cannot be read is in the message, and so in the report of that run.
+     - The error of a daemon arrives as `WorkerCrashed` if the daemon fails while a part for the calling process
+       has been waiting for room there for more than five seconds.
+     - A job larger than the buffers of a connection that carries less than 1 MiB in 30 seconds is given up as if
+       the connection stood still.
 7. **The same digits in every run,** which needs splits folded in a fixed order.
 8. **Metrics of your own,** as counts of what an expression selects, since no code of yours runs in the engine.
 9. **Figures that show what holds a run up.** `main` showed how long each operator waited, and when Python held up its
