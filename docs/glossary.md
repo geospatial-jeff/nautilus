@@ -21,21 +21,25 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Dataflow graph (topology)** — The directed graph of verbs that specifies
   the computation (`Plan`). It is fixed before the run starts and does not change while running.
 - **Cell** — One row of the table that a computation works on: a row of a Parquet file, a cell of a
-  Zarr array, or a pixel of one scene. The **dimensions** of an array or image, such as `y` and `x`,
+  Zarr array, or a pixel of one image. The **dimensions** of an array or image, such as `y` and `x`,
   can be keys as its columns can.
 - **Operator** — A unit of computation in the engine. It handles one frame at a time, may keep
   state, and sends frames to a later stage. It never waits (`Operator`).
 - **Source (source operator)** — An opened input: it has read the headers of the files, and describes
   their columns, blocks and splits. It does not read cells itself; the runtime fetches the bytes that a
   split names, and a `Decoder` turns them into cells (`Source`; e.g. `Files` for Parquet).
-- **Item** — What an input is a list of: a scene, one chunk's worth of steps along the first
-  dimension of a Zarr array, a row group of a Parquet file. A column that is constant within an item, such
-  as the month of a scene, can be a key even if it holds text.
-- **Block** — The smallest region of an item in which the stored chunks of all columns line up, such as
-  one tile of a red band and the tile of a coarser band on the same ground (`BlockGrid`). A row group is
-  one block.
-- **Split** — One or more neighbouring blocks of one item, read, counted and paid for as one
-  (`Split`). `explain` calls the splits the parts of the input.
+- **Image source** — What says which images `read_geotiff` reads: an object with a method for the table of
+  items and one for the bands (`nautilus.ImageSource`; e.g. `Sentinel2`). It is Python code and is asked before
+  the plan is made; a source is a part of the engine.
+- **Item** — What an input is a list of: a row of the table of an image source, such as a scene or a flight, one
+  chunk's worth of steps along the first dimension of a Zarr array, a row group of a Parquet file. A column that is
+  constant within an item, such as the month of a scene, can be a key even if it holds text.
+- **Block** — The smallest region of an item that is made of whole stored pieces in every column, so that no piece is
+  read or decoded for two blocks (`BlockGrid`). For images it is the smallest ground made of whole tiles in every
+  image: where all have the same tiles, one tile; where a tile of a coarser band covers four of a finer one, those
+  four and it; and for images in strips, several strips. It is cut at the edge of the window. A row group is one block.
+- **Split** — One or more neighbouring blocks of one item, asked for, counted and paid for as one (`Split`). Each of
+  its blocks is decoded for itself. `explain` calls the splits the parts of the input.
 - **Transform** — A `filter` or a `select`: it computes from the columns of a cell and needs no other
   cell. The transforms of all outputs are compiled into one `Program`, which the scan runs.
 - **Sink** — The end of the graph: it consumes the result of one output (`Sink`; for `write_parquet`,
@@ -63,7 +67,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Dataset** — The fluent builder (`nautilus.Dataset`): an immutable handle on a dataflow under
   construction. Each *verb* returns a new Dataset that adds one node; a *terminal* executes it. It
   produces a **plan document** and nothing more. Start one with `read_parquet`, `read_zarr` or
-  `read_cog`.
+  `read_geotiff`.
 - **Verb / terminal** — A verb is a method that adds a node and returns a new Dataset: `filter`, `select`,
   and `group_by(...).agg(...)`, which count as one. `drop`, `rename` and `with_column` add a `select`, and
   `count_by` a `group_by`. A terminal is what plans and runs the Dataset:
@@ -80,9 +84,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Compile (lowering)** — The one-time step that turns a plan document into a physical plan, done by the
   **planner** (`planner::plan`). It opens the headers of the files, checks names and types, chooses a
   layout for every key, puts the splits in order and computes how much memory the state needs. It runs
-  once, before the first split is read. In a run on several processes each process compiles for itself,
-  in the order that the calling process chose, and a worker daemon that finds other splits than the calling
-  process refuses the run.
+  once, before the first split is read. In a run on several processes each process compiles its own part, and a worker
+  daemon that finds other inputs than the calling process refuses the run.
 - **Physical plan** — The runnable result of compiling: the splits in rank order, and for each output its
   expressions, the layout of its state, who holds it and when each group closes (`PhysicalPlan`).
   `nt.explain` prints it. It holds opened sources and sinks, so unlike the plan document it cannot be
@@ -94,17 +97,17 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 `native/nautilus-runtime/src`.* Every frame carries either a **payload** or an **advance**, and a **ticket**.
 
 - **Frame** — What an instance handles in one call (`Frame`).
-- **Payload (data frame)** — The data of a frame (`Payload`): a split whose bytes have arrived, a chunk of
+- **Payload (data frame)** — The data of a frame (`Payload`): a block whose bytes have arrived, a chunk of
   cells, state that the scan has folded, a finished result, or a compressed one.
 - **Chunk** — Cells of one block, or of a part of it, as a set of equal-length, typed columns (`Chunk`).
 - **RecordBatch** — Apache Arrow's columnar container: a set of equal-length, typed columns. Tables
-  enter and leave nautilus in this form: the scenes given to `read_cog`, and the groups that `collect`
+  enter and leave nautilus in this form: the items of an image source, and the groups that `collect`
   returns or `write_parquet` writes.
 - **Strip (micro-batch)** — Up to 1,024 neighbouring cells of a chunk, on which expressions and state
   work at a time (`Strip`). That is few enough for intermediate results to stay in the processor's first cache.
 - **Missing** — Said of a cell whose value the file declares to be none: a Parquet null, the nodata value of
-  a GeoTIFF, the `_FillValue` or `missing_value` of a Zarr array (`Column::valid`). Aggregates skip it,
-  but the row still counts as a row. NaN is a value and not missing.
+  a GeoTIFF, the `_FillValue` or `missing_value` of a Zarr array; or that holds the number which `missing` of
+  `read_zarr` or of a `Band` names (`Column::valid`). Aggregates skip it, but the row still counts as a row. NaN is a value and not missing.
 - **Dropped** — Said of a cell that a `filter` did not keep (`Chunk::selected`). It is no row at all, so
   nothing counts it.
 - **Rank** — The place of a split in the order in which the planner has them read, counted from 0 (`Rank`).
@@ -129,7 +132,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Processing time** — Wall-clock time on the machine running the job.
   Used for the figures of the report; no verb can read it.
 - **Event time** — The time at which something happened, such as when a scene was taken. Today it is a
-  column like any other: `month` in the table of scenes is a key because you put it there. Groups that
+  column like any other: `month` is a key because the image source put it in the table of scenes. Groups that
   close by the time of data that is still arriving do not exist. **(not built.)**
 
 ## State
@@ -201,25 +204,30 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   calls it `worker-<i>@<host>`, by its place in the roster and its advertised address.
 - **Roster** — The worker daemons of a run, as the `host:port` at which the calling process dials each
   (`daemons` of `nt.run`, `--daemons`). The place of a daemon in it is its number.
-- **Deal** — How the splits of a run are divided among its processes: each gets one contiguous range of
-  the rank order, of a size in proportion to its threads. The calling process deals once, before the first
-  read. A group whose splits lie in two ranges is *cut* by the deal; see **Home**.
+- **Deal** — How a run is divided among its processes (`Deal`): each gets one contiguous range of the parts, of a
+  size in proportion to its threads. A part of the run is neighbouring blocks of one item, and its size is an estimate,
+  because most items are not open yet. The calling process deals once and sends the deal to every worker daemon. A group
+  whose blocks lie in two ranges is *cut* by the deal; see **Home**.
+- **Cache** — What a process keeps of the byte ranges that it reads from distant stores (`Cache`). The headers of an
+  object have an **owner**, which reads them from the store and gives them to the others: the calling process if it had
+  to read them to divide the run, and otherwise the first process of the deal that works on the object. A worker daemon keeps what it has read for later runs, up to `--cache`.
 - **Share** — What one process of a run on several has to do: its range of the splits, where the parts
   of the groups that the deal cut go, and the groups whose home it is (`Share`).
 
 ## Cross-worker connections
 
-A run on one process has none. Between the processes of a run on several, the calling process has a
-connection to every worker daemon and every daemon one to every other. What crosses them is the job and
-the words that start and end a run, the parts of groups that the deal cut, and compressed results on their
-way to the calling process. No cell crosses: every process decodes what it reads.
+A run on one process has none. Between the processes of a run on several, the calling process has
+two connections to every worker daemon and every daemon two to every other. One carries the job and the words that
+start and end a run, the parts of groups that the deal cut, and compressed results on their way to the calling
+process. The other carries the headers that the processes ask each other's **cache** for. No cell crosses: every process
+decodes what it reads.
 
 - **Bind address** — The interface and port on which a worker daemon listens. A daemon has two: the one
   that the calling process dials (`--listen`), and one for the other daemons, on a port that the system
   picks (`--bind`).
 - **Advertised address** — The host under which a worker daemon tells the other daemons to dial it
-  (`--advertise`). It differs from the bind address when a daemon listens on all interfaces: `0.0.0.0` is
-  where it listens, and its DNS name is where others find it.
+  (`--advertise`). It differs from the bind address when a daemon listens on every IPv4 address of its
+  machine: `0.0.0.0` is where it listens, and its DNS name is where others find it.
 - **Cluster secret** — What both ends of every connection prove to know before anything else is said
   (`NAUTILUS_CLUSTER_SECRET`). A daemon reads whatever files a plan names, so without a secret it listens
   only on the local machine. The proof does not encrypt; certificates on both ends do

@@ -224,6 +224,7 @@ def test_the_digest_of_several_processes_names_each() -> None:
         f"| {WORKER} | 3 | 3 | 6 | 250 | 11 |",
     ]
     assert "\n".join(table) in text
+    assert "| node | wall | plan_store |" in text and "\n| local | 0 | 0 | 0 | 0 | 5 | 0 |" in text
     assert "requests=" not in text, "a sum over the processes, which the JSON does not have"
     assert "## stages — in the order of the data, over all processes" in text
     assert "| scan | 3 | 60 | 0 | 22 | 9 | 0 |" in text
@@ -413,6 +414,10 @@ def test_a_run_on_daemons_reports_every_process(
 
     assert {ev.node for ev in report.events} == set(report.nodes)
     assert list(report.events) == sorted(report.events, key=lambda ev: (ev.at_micros, ev.seq))
+    # The events that only a run on several processes has.
+    recorded = {(ev.node, ev.name) for ev in report.events}
+    assert {("local", name) for name in ("run.connected", "run.ready", "run.closed")} <= recorded
+    assert {(worker, "run.connected") for worker in workers} <= recorded
     doc = json.loads(report.to_json())
     assert doc["schema_version"] == 5 and {o["node"] for o in doc["operators"]} == set(report.nodes)
     text = report.to_markdown()

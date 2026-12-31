@@ -70,8 +70,10 @@ fn main() {
     let path = folder.path().join("input.parquet");
     write(&path);
     let wanted = Wanted { columns: vec!["key".into(), "value".into()] };
-    let files = Files::open(&Disk, &path.display().to_string()).unwrap();
-    let (splits, mut decoder) = (files.splits(&wanted).unwrap(), files.decoder(&wanted).unwrap());
+    let mut files = Files::open(&Disk, &path.display().to_string()).unwrap();
+    files.load(&Disk, &[0]).unwrap();
+    let splits = files.splits(&wanted, &files.outline(&wanted).unwrap()).unwrap();
+    let mut decoder = files.decoder(&wanted).unwrap();
     let ours = |piece: usize| {
         let mut each = |chunk: &nautilus_core::Chunk<'_>| {
             let [key, value] = &chunk.columns[..] else { panic!() };
@@ -80,7 +82,7 @@ fn main() {
             black_box((&key.values, &value.values));
             Ok(())
         };
-        decoder.decode(&splits[piece], &fetch(&splits[piece]), &mut each).unwrap();
+        decoder.decode(&splits[piece], 0, &fetch(&splits[piece]), &mut each).unwrap();
     };
     let footer = ArrowReaderMetadata::load(&File::open(&path).unwrap(), ArrowReaderOptions::new()).unwrap();
     let the_loop = |piece: usize| {

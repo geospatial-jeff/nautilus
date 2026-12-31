@@ -1,0 +1,18 @@
+[package]
+name = "nautilus-cache"
+description = "The cache of byte ranges that the processes of a run share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+nautilus-store.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -19,7 +19,7 @@ from nautilus._dataset import (
     explain,
     plan,
     raster,
-    read_cog,
+    read_geotiff,
     read_parquet,
     read_zarr,
     run,
@@ -28,18 +28,22 @@ from nautilus._dataset import (
 from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster
 from nautilus._result import RunResult
+from nautilus._sources import Band, ImageSource, Sentinel2
 from nautilus._version import __version__
 from nautilus.telemetry import RecorderRegistry, TelemetryConfig, Tier
 
 __all__ = [
     "Aggregate",
+    "Band",
     "Dataset",
     "Expr",
     "Grouped",
+    "ImageSource",
     "Output",
     "Raster",
     "RecorderRegistry",
     "RunResult",
+    "Sentinel2",
     "TelemetryConfig",
     "Tier",
     "Window",
@@ -49,7 +53,7 @@ __all__ = [
     "explain",
     "plan",
     "raster",
-    "read_cog",
+    "read_geotiff",
     "read_parquet",
     "read_zarr",
     "run",

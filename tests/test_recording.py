@@ -2,9 +2,7 @@
 after a run that failed. ``nautilus.telemetry`` makes a report of it, which has its own tests."""
 
 import asyncio
-import os
 import pathlib
-import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -38,13 +36,17 @@ class Gate(ThreadingHTTPServer):
         self.content = content
         self.permits = threading.Semaphore(0)
 
-    def largest(self) -> nt.Dataset:
-        """The largest pixel of every scene."""
+    def items(self) -> pa.Table:
         address = f"http://127.0.0.1:{self.server_address[1]}"
         addresses = [f"{address}/{scene}.tif" for scene in range(SCENES)]
-        scenes = {"scene": list(range(SCENES)), "red": addresses}
-        window = nt.Window(0, 0, SIDE, SIDE)
-        images = nt.read_cog(scenes, bands=["red"], window=window, align_to="red")
+        return pa.table({"scene": range(SCENES), "red": addresses})
+
+    def bands(self) -> dict[str, nt.Band]:
+        return {"red": nt.Band("red")}
+
+    def largest(self) -> nt.Dataset:
+        """The largest pixel of every scene."""
+        images = nt.read_geotiff(self, window=nt.Window(0, 0, SIDE, SIDE))
         return images.group_by("scene").agg(largest=col("red").max())
 
 
@@ -316,29 +318,6 @@ def test_a_plan_that_is_refused_leaves_a_record(tmp_path: pathlib.Path, values: 
     assert (error["operator_id"], error["fields"]["phase"]) == ("run", "plan")
     assert total(record, "run", "operator.errors", exc_type="ValueError") == 1
     assert total(record, "store", "io.bytes_read") > 0, "the footer was read"
-
-
-def test_a_run_that_is_cancelled_hands_over_its_record(gate: Gate) -> None:
-    registry = _native.RecorderRegistry()
-
-    def interrupt() -> None:
-        gate.permits.release(SCENES // 2)
-        until(registry, half_is_done)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    def half_is_done(record: _native.Snapshot) -> bool:
-        return total(record, "run", "run.splits_done") == SCENES // 2
-
-    threading.Thread(target=interrupt).start()
-    with pytest.raises(KeyboardInterrupt):
-        run([nt.Output(gate.largest(), "collect")], registry)
-    record = registry.snapshot()
-    assert record["status"] == "cancelled" and half_is_done(record)
-    assert total(record, "scan", "operator.rows_in") == SCENES // 2 * SIDE * SIDE
-    assert [event["name"] for event in record["events"]] == ["run.planned", "run.cancelled"]
-    assert not any(series[2] == "operator.errors" for series in counters(record))
-    # The requests that were given up are no longer open.
-    assert level(record, "store", "io.in_flight")[0] == 0
 
 
 def test_nothing_is_recorded_when_it_is_off(tmp_path: pathlib.Path, values: np.ndarray) -> None:

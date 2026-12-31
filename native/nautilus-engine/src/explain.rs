@@ -1,21 +1,23 @@
 //! What the planner decided, as text.
 //!
 //! It shows decisions and the numbers that led to them, because a slow run is more often a wrong decision than a slow
-//! kernel. Every number comes from the plan that would run, and none is an estimate, except that what the process
-//! holds is measured now and may be more by the time of the run.
+//! kernel. The numbers come from the plan that would run. Two kinds are less than exact: what the process holds is
+//! measured now and may be more by the time of the run, and what each process of several reads is the estimate by which
+//! the parts were dealt, because no process opens the items of another.
 //!
 //! The documentation quotes the text of a run on one process, and tests compare it. So what a run on several adds
 //! must not change it: a line that is only true of one process of several is written only for a plan with a share.
 
 use std::fmt::Write;
-use std::ops::Range;
 
+use nautilus_cache::Kept;
 use nautilus_core::physical::{Aggregate, HeldBy, KeyLayout, PhysicalOutput, PhysicalPlan, Route, Share};
 use nautilus_core::plan::{BinaryOp, Expr, Literal};
-use nautilus_core::{Error, Rank, Result, Split};
+use nautilus_core::{Error, Rank, Result};
 use nautilus_store::Store;
 
 use crate::Limits;
+use crate::deal::Deal;
 use crate::memory::{self, Need, mb};
 use crate::order::{self, Leader};
 
@@ -26,7 +28,7 @@ use crate::order::{self, Leader};
 pub fn explain(plan: &PhysicalPlan, leader: Leader, limits: Limits, headers: u64) -> Result<String> {
     let mut text = String::new();
     // Writing to a string cannot fail.
-    let _ = write(&mut text, plan, leader, limits, headers, &Need::of(plan)?, None);
+    let _ = write(&mut text, plan, leader, limits, headers, &Need::of(plan, None)?, None);
     Ok(text)
 }
 
@@ -40,53 +42,43 @@ pub struct Processes<'a> {
     pub threads: &'a [usize],
     /// The memory limit of each, in bytes.
     pub memory: &'a [u64],
-    /// The range of the run's splits that each has, as `deal::deal` gave them.
-    pub deal: &'a [Range<u64>],
+    /// The parts of the run and who has which.
+    pub deal: &'a Deal,
 }
 
-/// The text for the plan of one process of a run on several, which is the plan after `deal::cut`.
+/// The text for the plan of one process of a run on several.
 ///
-/// What is read and how the splits are dealt is said of the whole run, with one line per process; the stages, the
-/// state and the memory are those of the process whose plan this is, and `limits` are its own. `whole` are the
-/// splits of the whole run in rank order, as they were before the cut.
+/// How the run is divided is said of all processes, with one line for each. The rest is that of the process whose plan
+/// this is, and so are `limits` and `kept`.
 ///
-/// An error of kind `Internal` if the plan was not cut, or if `processes` or `whole` do not fit its share.
+/// An error of kind `Internal` if the plan has no share, or if `processes` does not fit it.
 pub fn explain_several(
     plan: &PhysicalPlan,
     leader: Leader,
     limits: Limits,
     headers: u64,
     processes: &Processes<'_>,
-    whole: &[Split],
+    kept: &Kept,
 ) -> Result<String> {
     let Some(share) = &plan.share else {
         return Err(Error::internal("the plan of a run on one process, explained as one of several"));
     };
     let Processes { names, threads, memory, deal } = *processes;
-    let has_all = [names.len(), threads.len(), memory.len(), deal.len()] == [share.processes; 4];
-    let lie_within = |range: &Range<u64>| range.start <= range.end && range.end <= whole.len() as u64;
-    if !has_all || share.process >= share.processes || !deal.iter().all(lie_within) {
-        return Err(Error::internal(format!(
-            "{} names, {} thread counts, {} limits and the ranges {deal:?} for process {} of {} and {} splits",
-            names.len(),
-            threads.len(),
-            memory.len(),
-            share.process,
-            share.processes,
-            whole.len()
-        )));
+    let counts = [names.len(), threads.len(), memory.len(), deal.ranges.len()];
+    if counts != [share.processes; 4] || share.process >= share.processes {
+        let of = format!("process {} of {}", share.process, share.processes);
+        return Err(Error::internal(format!("{counts:?} names, thread counts, limits and ranges for {of}")));
     }
-    let run = Several { processes, whole, process: share.process };
+    let run = Several { processes, process: share.process };
     let mut text = String::new();
     // Writing to a string cannot fail.
-    let _ = write(&mut text, plan, leader, limits, headers, &Need::of(plan)?, Some(&run));
+    let _ = write(&mut text, plan, leader, limits, headers, &Need::of(plan, Some(kept))?, Some(&run));
     Ok(text)
 }
 
 /// What only [`explain_several`] is told: the run as a whole. [`explain_several`] has checked that the lists fit.
 struct Several<'a> {
     processes: &'a Processes<'a>,
-    whole: &'a [Split],
     /// The process whose plan is explained.
     process: usize,
 }
@@ -96,22 +88,26 @@ impl Several<'_> {
         &self.processes.names[self.process]
     }
 
-    /// One line per process: what it may use, and which splits it has. They are numbered from 1, as everywhere in
-    /// the text.
+    /// One line per process: what it may use, and which parts it has. They are numbered from 1, as everywhere in the
+    /// text.
     fn lines(&self, to: &mut String) -> std::fmt::Result {
         let Processes { names, threads, memory, deal } = *self.processes;
         let count = names.len();
-        writeln!(to, "run on {count} processes, each with a range of the splits in proportion to its threads")?;
+        writeln!(
+            to,
+            "run on {count} processes, each with a range of the {} in proportion to its threads",
+            many(deal.parts.len(), "part")
+        )?;
         let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
-        for (((name, threads), memory), range) in names.iter().zip(threads).zip(memory).zip(deal) {
-            let own = &self.whole[range.start as usize..range.end as usize];
-            let bytes = mb(own.iter().map(Split::cost).sum());
-            let splits = match own.len() {
-                0 => "no split".to_string(),
-                1 => format!("split {}, {bytes}", range.end),
-                _ => format!("splits {} to {}, together {bytes}", range.start + 1, range.end),
+        for (((name, threads), memory), range) in names.iter().zip(threads).zip(memory).zip(&deal.ranges) {
+            let own = &deal.parts[range.start as usize..range.end as usize];
+            let bytes = mb(own.iter().map(|part| part.cost).fold(0, u64::saturating_add));
+            let parts = match own.len() {
+                0 => "no part".to_string(),
+                1 => format!("part {}, about {bytes}", range.end),
+                _ => format!("parts {} to {}, together about {bytes}", range.start + 1, range.end),
             };
-            writeln!(to, "  {name:<width$}  {}, limit {}: {splits}", many(*threads, "thread"), mb(*memory))?;
+            writeln!(to, "  {name:<width$}  {}, limit {}: {parts}", many(*threads, "thread"), mb(*memory))?;
         }
         Ok(())
     }
@@ -127,22 +123,23 @@ fn write(
     run: Option<&Several<'_>>,
 ) -> std::fmt::Result {
     let splits = plan.splits.len();
-    // What is read is said of the whole run, of which the plan of one process of several has only a range.
-    let all = run.map_or(&plan.splits[..], |run| run.whole);
+    let all = &plan.splits;
     writeln!(to, "read {:?}", plan.source)?;
+    if let Some(run) = run {
+        run.lines(to)?;
+        writeln!(to, "of these {} reads", run.name())?;
+    }
     let columns = if plan.wanted.columns.is_empty() { "none".into() } else { plan.wanted.columns.join(", ") };
     writeln!(to, "  columns   {columns}")?;
     let blocks = all.iter().map(|split| split.blocks.len()).max().unwrap_or(0);
     writeln!(to, "  parts     {}, each of 1 item and at most {}", many(all.len(), "split"), many(blocks, "block"))?;
-    let bytes = all.iter().flat_map(|split| &split.reads).map(|read| read.size).sum();
+    let bytes = all.iter().flat_map(|split| &split.reads).map(|read| read.size).fold(0, u64::saturating_add);
     let is_local = all.iter().flat_map(|split| &split.reads).all(|read| Store::is_local(&read.object));
     if is_local {
         writeln!(to, "  requests  none; at most {} from local files", mb(bytes))?;
     } else {
         let requests: usize = all.iter().map(|split| nautilus_store::requests(&split.reads)).sum();
-        // Every process opens the inputs itself.
-        let each = if run.is_some() { " in every process" } else { "" };
-        writeln!(to, "  requests  {requests} for at most {}, and {headers} for headers before{each}", mb(bytes))?;
+        writeln!(to, "  requests  {requests} for at most {}, and {headers} for headers before", mb(bytes))?;
     }
     match leader {
         Leader::Source => writeln!(to, "  order     item after item")?,
@@ -153,9 +150,6 @@ fn write(
             let name = memory::short(&output.name);
             writeln!(to, "  order     {groups}row after row of blocks, so that {name} has little open")?;
         }
-    }
-    if let Some(run) = run {
-        run.lines(to)?;
     }
 
     let of = run.map_or(String::new(), |run| format!(" of {}", run.name()));
@@ -197,6 +191,7 @@ fn write(
     writeln!(to, "  requests  {} for {} open at a time", mb(need.connections), need.requests)?;
     if plan.share.is_some() {
         writeln!(to, "  mergers   {} for the groups that this process merges for others", mb(need.mergers))?;
+        writeln!(to, "  cache     {} for what it keeps", mb(need.cache))?;
         writeln!(to, "  room      {} for what other processes send it", mb(need.room()))?;
     }
     // The splits of a process of several are counted from its own first.

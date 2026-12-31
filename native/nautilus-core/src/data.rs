@@ -106,15 +106,17 @@ impl ReadRange {
     }
 }
 
-/// What is fetched, counted and, later, saved as one: one or more neighbouring blocks of one item.
+/// What is asked for, paid for, counted and, later, saved as one: one or more neighbouring blocks of one item. What is
+/// decoded as one is a block, as soon as its bytes are there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Split {
     /// The row of the item table: a scene, a step along the first dimension of a Zarr array, a row group.
     pub item: u32,
-    /// Neighbours, in the order in which they are decoded.
+    /// Neighbours, in the order in which their bytes lie.
     pub blocks: Vec<BlockId>,
     /// The reads of the first block, then those of the second, and so on; every block has the same number, in an
-    /// order that the source chooses and its decoder knows. The store joins reads that touch into one request.
+    /// order that the source chooses and its decoder knows. The store joins reads that touch into one request. A part
+    /// of [`Source::outline`](crate::Source::outline) has none.
     pub reads: Vec<ReadRange>,
     /// What the reader pays for the decoded cells of all blocks. A source gives the size of the wanted columns; the
     /// planner replaces it by the size of the columns that the scan sends on, the filter's mask included, or by 0 if
@@ -123,9 +125,10 @@ pub struct Split {
 }
 
 impl Split {
-    /// Everything the reader pays for this split before it is fetched.
+    /// Everything the reader pays for this split before it is fetched. A damaged file can claim sizes whose sum has no
+    /// place in 64 bits; it is then the largest number, which no limit allows.
     pub fn cost(&self) -> u64 {
-        self.decoded_bytes + self.reads.iter().map(|r| r.size).sum::<u64>()
+        self.reads.iter().fold(self.decoded_bytes, |sum, read| sum.saturating_add(read.size))
     }
     /// The reads of the block at `index` of `blocks`.
     pub fn reads_of(&self, index: usize) -> Range<usize> {

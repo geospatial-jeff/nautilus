@@ -67,7 +67,8 @@ fn run(
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
 ) -> PyResult<Vec<Option<PyTable>>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let (options, RecorderRegistry { recorders, others, cancelled }) = (Options { threads, memory }, registry.get());
+    let (options, RecorderRegistry { recorders, others, cancelled }) =
+        (Options { threads, memory, cache: None }, registry.get());
     let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: others.clone() });
     let tables = without_lock(py, |signalled| {
         let mut cancel = || cancelled.load(Relaxed) || signalled();
@@ -226,7 +227,7 @@ fn explain(
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
 ) -> PyResult<String> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let options = Options { threads, memory };
+    let options = Options { threads, memory, cache: None };
     // Nobody reads the figures of an `explain`, which starts nothing on the daemons.
     let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: Arc::default() });
     without_lock(py, |cancel| match cluster {
@@ -238,7 +239,7 @@ fn explain(
 /// Serves the runs of other processes until a signal handler raises. `src/nautilus/_native.pyi` has the contract.
 #[pyfunction]
 #[pyo3(signature = (
-    listen_host, listen_port, bind, advertise, threads, memory, secret, tls, sample = None, on_bound = None
+    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, sample = None, on_bound = None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
@@ -249,6 +250,7 @@ fn serve(
     advertise: String,
     threads: Option<usize>,
     memory: Option<u64>,
+    cache: Option<u64>,
     secret: Option<Vec<u8>>,
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
     sample: Option<Py<PyAny>>,
@@ -261,7 +263,7 @@ fn serve(
         listen: (listen_host, listen_port),
         bind,
         advertise,
-        options: Options { threads, memory },
+        options: Options { threads, memory, cache },
         security: security(secret, tls),
         sample: sample.map(sampler),
         on_bound: on_bound.map(|on_bound| announcer(on_bound, raised.clone())),

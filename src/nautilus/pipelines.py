@@ -58,7 +58,7 @@ def _load_example_builder(filename: str, fn_name: str) -> Callable[..., Any]:
 
 
 def sentinel2_ndvi() -> Dataset:
-    """Average NDVI over a Sentinel-2 L2A scene read straight from cloud COGs.
+    """Average NDVI over a Sentinel-2 L2A scene read straight from the public bucket.
     Needs a source checkout and network; see examples/sentinel2_ndvi.py."""
     scene: Dataset = _load_example_builder("sentinel2_ndvi.py", "sentinel2_ndvi")()
     return scene

@@ -13,7 +13,8 @@ use nautilus_core::physical::{HeldBy, KeyLayout, Labels, PhysicalPlan};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{Error, Fetch, ReadRange, Result};
 use nautilus_engine::RecorderRegistry;
-use nautilus_engine::planner::{self, Part};
+use nautilus_engine::deal::Deal;
+use nautilus_engine::planner::{self, Outline, Planned};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
@@ -83,14 +84,14 @@ pub fn tile_ranges(count: usize, sizes: &[usize]) -> Vec<Range<u64>> {
     sizes.iter().map(range).collect()
 }
 
-const ENTRIES: usize = 9;
+const ENTRIES: usize = 11;
 
 /// The header of a tiled TIFF with deflate and predictor 2, as the season's files are. The tiles follow it, `sizes`
 /// bytes each, with 8 bytes before each one.
 pub fn tiff_header([height, width]: [usize; 2], tile: usize, bytes: usize, sizes: &[usize]) -> Vec<u8> {
     let count = height.div_ceil(tile) * width.div_ceil(tile);
     assert_eq!(sizes.len(), count);
-    let long = |v: usize| (4u16, 1u32, v as u32);
+    let (short, long) = (|v: usize| (3u16, 1u32, v as u32), |v: usize| (4u16, 1u32, v as u32));
     let index = 8 + 2 + 12 * ENTRIES + 4;
     // One value is in the entry itself, more are at the place that it names.
     let list = |at: usize, first: usize| if count == 1 { long(first) } else { (4, count as u32, at as u32) };
@@ -98,9 +99,11 @@ pub fn tiff_header([height, width]: [usize; 2], tile: usize, bytes: usize, sizes
     let entries: [_; ENTRIES] = [
         (256u16, long(width)),
         (257, long(height)),
-        (258, long(8 * bytes)),
-        (259, long(8)),
-        (317, long(2)),
+        (258, short(8 * bytes)),
+        (259, short(8)),
+        (262, short(1)),
+        (277, short(1)),
+        (317, short(2)),
         (322, long(tile)),
         (323, long(tile)),
         (324, list(index, offsets[0])),
@@ -151,9 +154,39 @@ pub fn document(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// The `bands` of a `read_geotiff` that are the only samples of the images in the columns of their names.
+pub fn bands<T: AsRef<str>>(names: &[T]) -> Value {
+    names.iter().map(|name| json!({"name": name.as_ref(), "image": name.as_ref(), "sample": 1})).collect()
+}
+
 /// The plan of a run on one process.
 pub fn plan(document: &Value, constants: &[Constant], files: &Files, instances: usize) -> Result<PhysicalPlan> {
-    Ok(planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances, Part::Alone)?.physical)
+    Ok(planner::plan(&Plan::from_json(&document.to_string())?, constants, files, instances)?.physical)
+}
+
+/// The deal of a run and the plan of each of its processes, which have these threads. `ranges` takes the number of the
+/// parts and says who has which, if it is not to be left to the planner. Every process but the first gets the deal as it
+/// is sent.
+pub fn plans(
+    document: &Value,
+    constants: &[Constant],
+    files: &Files,
+    threads: &[usize],
+    ranges: Option<&dyn Fn(u64) -> Vec<Range<u64>>>,
+) -> (Deal, Vec<Planned>) {
+    let plan = Plan::from_json(&document.to_string()).unwrap();
+    let mut outline = Outline::open(&plan, constants, files).unwrap();
+    let mut deal = outline.deal(threads).unwrap();
+    if let Some(ranges) = ranges {
+        deal.ranges = ranges(deal.parts.len() as u64);
+    }
+    let sent: Deal = serde_json::from_str(&serde_json::to_string(&deal).unwrap()).unwrap();
+    let mut plans = vec![outline.plan(files, &deal, 0, threads[0]).unwrap()];
+    for (process, threads) in threads.iter().enumerate().skip(1) {
+        let outline = Outline::open_with(&plan, constants, files, &sent).unwrap();
+        plans.push(outline.plan(files, &sent, process, *threads).unwrap());
+    }
+    (deal, plans)
 }
 
 /// The season as `benchmarks/targets/season` has it, but of invented tile sizes: images of 10,980 x 10,980 pixels of
@@ -162,13 +195,12 @@ pub fn plan(document: &Value, constants: &[Constant], files: &Files, instances: 
 pub fn season(when: &[i64], files: &mut Files) -> Vec<Constant> {
     let scenes = when.len();
     let mut random = Random(7);
-    let mut columns: Vec<(&str, Vec<String>)> = vec![("red", vec![]), ("nir", vec![]), ("scl", vec![])];
+    let mut columns: Vec<(&str, Vec<String>)> = vec![("red", vec![]), ("nir", vec![])];
     for scene in 0..scenes {
         for (band, addresses) in &mut columns {
-            let (side, tile, bytes, most) = if *band == "scl" { (5490, 512, 1, 60) } else { (10_980, 1024, 2, 2_000) };
-            let sizes: Vec<_> = (0..121).map(|_| 1000 * (1 + random.below(most) as usize)).collect();
+            let sizes: Vec<_> = (0..121).map(|_| 1000 * (1 + random.below(2_000) as usize)).collect();
             let address = format!("http://server/{scene}/{band}.tif");
-            files.files.insert(address.clone(), tiff_header([side; 2], tile, bytes, &sizes));
+            files.files.insert(address.clone(), tiff_header([10_980; 2], 1024, 2, &sizes));
             addresses.push(address);
         }
     }
@@ -188,7 +220,8 @@ pub fn small_season(files: &mut Files) -> (Value, Vec<Constant>) {
     let mut constants = season(&[10, 14, 12, 13, 15], files);
     constants[1] = raster(2048, 2048);
     let mut document = document("season");
-    document["nodes"][0]["read_cog"]["window"] = json!({"row": 1024, "column": 1024, "height": 2048, "width": 2048});
+    document["nodes"][0]["read_geotiff"]["window"] =
+        json!({"row": 1024, "column": 1024, "height": 2048, "width": 2048});
     (document, constants)
 }
 
@@ -234,6 +267,11 @@ pub fn weather(files: &mut Files, [times, rows, columns]: [u64; 3], steps: u64) 
 
 /// Two files of two row groups each. `value` lies before `key`, and `unused` is not needed by the job.
 pub fn measurements(files: &mut Files) {
+    measurements_in(files, 20);
+}
+
+/// The same rows, this many in a row group.
+pub fn measurements_in(files: &mut Files, rows: usize) {
     for file in 0..2i64 {
         let keys: Vec<_> = (0..40).map(|row| (row * 7 + file) % 30 - 5).collect();
         let columns: Vec<(&str, ArrayRef)> = vec![
@@ -242,7 +280,7 @@ pub fn measurements(files: &mut Files) {
             ("key", Arc::new(Int64Array::from(keys))),
         ];
         let table = RecordBatch::try_from_iter(columns).unwrap();
-        let how = WriterProperties::builder().set_max_row_group_row_count(Some(20)).build();
+        let how = WriterProperties::builder().set_max_row_group_row_count(Some(rows)).build();
         let mut writer = ArrowWriter::try_new(vec![], table.schema(), Some(how)).unwrap();
         writer.write(&table).unwrap();
         files.files.insert(format!("input/{file}.parquet"), writer.into_inner().unwrap());

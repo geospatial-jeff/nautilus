@@ -16,7 +16,7 @@ use nautilus_core::physical::{
 };
 use nautilus_core::plan::Expr;
 use nautilus_core::{
-    Account, Axis, BlockGrid, Column, Encoded, ErrorKind, FetchedSplit, Lease, Native, Out, Payload, Rank, Result,
+    Account, Axis, BlockGrid, Column, Encoded, ErrorKind, FetchedBlock, Lease, Native, Out, Payload, Rank, Result,
     ResultData, ResultPart, Sink, Source, Split, Stage, To, ValueType, Wanted,
 };
 use nautilus_operators::{Collect, MERGE};
@@ -39,7 +39,7 @@ impl Rows {
         let grid = BlockGrid { axes: vec![items], item_axis: Some(0) };
         let values = f32::values((0..12).map(|row| row as f32).collect::<Vec<_>>());
         let source = Memory::new(grid.clone(), 6, vec![("value", Column::dense(values, 1))], Random(1));
-        let splits = source.splits(&Wanted::default()).unwrap();
+        let splits = source.outline(&Wanted::default()).unwrap();
         let groups = 1 + group_of_item.into_iter().max().unwrap();
         let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(0..groups as i64));
         let fold = |name: &str, function, column, result| Aggregate { name: name.into(), function, column, result };
@@ -163,8 +163,11 @@ impl Out for Calls {
 fn through_state(stages: &mut [Stage], splits: &[Split], end: Rank) -> Calls {
     let out = Calls::default();
     for split in splits {
-        let fetched = FetchedSplit { split: Arc::new(split.clone()), bytes: vec![] };
-        stages[0].instances[0].on_data(0, Payload::Split(fetched), &out).unwrap();
+        let split = Arc::new(split.clone());
+        for index in 0..split.blocks.len() {
+            let fetched = FetchedBlock { split: split.clone(), index, bytes: vec![] };
+            stages[0].instances[0].on_data(0, Payload::Block(fetched), &out).unwrap();
+        }
     }
     stages[0].instances[0].on_advance(end, &out).unwrap();
     for (to, output, payload) in out.sent.take() {

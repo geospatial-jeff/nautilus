@@ -3,7 +3,7 @@
 The fluent `Dataset` DSL is the readable way to describe a computation. A `Dataset` is an **immutable**
 description of a table with one row per cell: every combinator returns a *new* `Dataset` that adds one verb,
 so a dataset value is reusable and side-effect-free. You start one with `read_parquet(...)`, `read_zarr(...)`
-or `read_cog(...)`, extend it with combinators, and execute it with a terminal (`run` / `collect`). It
+or `read_geotiff(...)`, extend it with combinators, and execute it with a terminal (`run` / `collect`). It
 produces a [plan document](glossary.md) and nothing more — no file is opened until you call a terminal, so
 building a dataset never starts the engine.
 
@@ -22,9 +22,19 @@ signatures and types, see the [API reference](api.md).
 
 | Function | What it does |
 |---|---|
-| `read_parquet(path)` | The rows of a Parquet file, or of all `*.parquet` files of a folder. |
+| `read_parquet(path)` | The rows of a Parquet file, or of all `*.parquet` files of a folder, on this machine or in an S3 bucket (`s3://bucket/folder`). |
 | `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr group (format 3), with its coordinates. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
-| `read_cog(scenes, bands=…, window=…, align_to=…)` | The pixels of a stack of Cloud-Optimized GeoTIFFs. `scenes` is a table with a row per scene; its columns named in `bands` hold the addresses of the images. `window` is a `Window(row, column, height, width)` in pixels of the band `align_to`, and a band of lower resolution is repeated onto that grid. All images must show the same ground; the scenes of another place need a `read_cog` and a run of their own. |
+| `read_geotiff(source, window=…)` | The pixels of GeoTIFFs that show the same ground, a row per item and pixel. `window` is a `Window(row, column, height, width)` in pixels of the finest band, and a coarser band is repeated onto that grid. |
+
+The `source` of `read_geotiff` says which images there are. `Sentinel2(scenes, bands)` is one: it finds the scenes of the
+public archive by their names. For any other images, write an `ImageSource`, a class with two methods:
+
+| Method | What it returns |
+|---|---|
+| `items()` | A `pyarrow.Table` with a row per item, such as a scene. It holds the addresses of the images, and what is known of the item, such as its month, which can be a key. |
+| `bands()` | The columns of pixels by name, each a `Band(image, sample=1, missing=None, scale=1.0, offset=0.0)`. `image` is the column with the addresses, `sample` the place in a file that holds several bands, and `missing` a stored number that means a missing pixel, beside the one that the file declares. The column is `stored * scale + offset`. |
+
+[Read images of another archive](examples.md#read-images-of-another-archive) has two of them.
 
 The engine reads files only. To compute over a `pyarrow` table, write it with `pyarrow.parquet.write_table`
 first.
@@ -50,7 +60,7 @@ function, and the last two need text or lists in a cell, which holds a number or
 the branch `main` has them.
 
 A name that is absent from the data raises at the verb if the verb before it says which columns there are, as
-`.select` and `read_cog` do. Otherwise it raises when the dataset runs, once the headers of the files have been
+`.select` and `read_geotiff` do. Otherwise it raises when the dataset runs, once the headers of the files have been
 read and before any data is.
 
 `.drop`, `.rename` and `.with_column` become the `.select` of the columns that later verbs use, so a message about a
@@ -95,7 +105,7 @@ What a key can be depends on where its value changes. A key that cannot be used 
 
 | Key | Example | How many |
 |---|---|---|
-| A column of the `scenes` of `read_cog`, of any type | `"month"` | any number, beside one of the rows below |
+| A column of the items of images, of any type | `"month"` | any number, beside one of the rows below |
 | The coordinate along which a Zarr array is read, if it has one value per chunk | `"time"` | one, beside one of the rows below |
 | All other dimensions of the cells | `"y", "x"` | together; the result has one value per cell, for `.write_zarr` |
 | Another coordinate of a Zarr group | `"latitude"` | one |
@@ -103,7 +113,7 @@ What a key can be depends on where its value changes. A key that cannot be used 
 | An integer column whose values span at most 4,194,304 | `"station"` | one |
 
 A computed key has no range in the headers, so cast it to an integer type of 8 or 16 bits. Columns of the
-scenes, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
+items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
 
 ## Joining
 
@@ -170,7 +180,7 @@ sort, or slice the `pyarrow.Table`.
 | `batch(**columns)` | A `pyarrow.RecordBatch` from a list per column. |
 | `from_batches(path, *batches)` | Writes a Parquet file, a row group per batch, and returns its dataset. |
 | `from_arrays(path, arrays, dimensions=…, coordinates=None, chunks=None, missing=None)` | The same for a Zarr group, from numpy arrays or anything else with the buffer protocol. |
-| `from_images(folder, scenes, bands=…, missing=None)` | The same for images: `scenes` is the table for `read_cog` with arrays in place of addresses. |
+| `from_images(folder, items, bands=…, missing=None)` | The same for images: `items` is the table that an `ImageSource` returns, with arrays in place of addresses. |
 | `assert_same_values(actual, expected, rel_tol=1e-12)` | Fails, and says what differs, unless both hold the same rows in any order. `rel_tol` is for floats, whose last bits depend on the order in which threads add them. |
 | `value_digest(rows)` | A digest of the rows that ignores their order, to store and compare later. |
 | `multiset(result)` | The rows with how often each occurs, to see which ones differ. |

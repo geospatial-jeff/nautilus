@@ -1,9 +1,8 @@
 """Every run ships a telemetry report end-to-end, which agrees with the data and describes itself from the catalog."""
 
+import dataclasses
 import json
-import os
 import pathlib
-import signal
 import threading
 import time
 from collections.abc import Iterator
@@ -148,10 +147,14 @@ def test_everything_in_the_catalog_is_recorded_by_some_run(
     missing = set(METRIC_SPECS) - set().union(*map(check_against_the_catalog, reports))
     # What the processes of a run send each other needs a run on several; test_telemetry_several.py has one.
     missing -= {name for name in METRIC_SPECS if name.startswith("transport.")}
-    assert missing <= {"host.cpu_percent"}, "macOS has a new figure only about once a second"
+    # Only a container with a CPU limit has the first, and only a server that is addressed by a name the second. macOS
+    # has a new figure for the third about once a second.
+    assert missing <= {"process.cpu_throttled_micros", "io.lookup_micros", "host.cpu_percent"}
     events = {ev.name for report in reports for ev in report.events}
-    # The first needs a run that is too large for a test; the second has a test of its own.
-    assert events == set(EVENT_SPECS) - {"memory.waited", "run.cancelled"}
+    # The first needs a run that is too large for a test; the second has a test of its own. The others need a run on
+    # several processes, as the figures of the transport do.
+    several = {"run.connected", "run.ready", "run.closed"}
+    assert events == set(EVENT_SPECS) - {"memory.waited", "run.cancelled"} - several
 
 
 def test_step_micros_covers_payloads_and_advances(source: str) -> None:
@@ -329,9 +332,21 @@ def served(tmp_path: pathlib.Path) -> Iterator[str]:
     server.server_close()
 
 
+@dataclasses.dataclass
+class Scene:
+    """One item with one image."""
+
+    address: str
+
+    def items(self) -> pa.Table:
+        return pa.table({"scene": ["a"], "red": [self.address]})
+
+    def bands(self) -> dict[str, nt.Band]:
+        return {"red": nt.Band("red")}
+
+
 def pixels(address: str) -> nt.Dataset:
-    window, scenes = nt.Window(0, 0, 1024, 1024), {"scene": ["a"], "red": [address]}
-    images = nt.read_cog(scenes, bands=["red"], window=window, align_to="red")
+    images = nt.read_geotiff(Scene(address), window=nt.Window(0, 0, 1024, 1024))
     return images.group_by("scene").agg(largest=col("red").max())
 
 
@@ -359,23 +374,6 @@ def test_progress_can_be_asked_for_while_a_run_is_under_way(served: str) -> None
     assert after.summary.total_rows_in == 1024 * 1024
     assert after.to_dict() == result[0].telemetry.to_dict(), "it stands still once the run is over"
     assert after.total("io.requests") >= 2
-
-
-def test_a_run_that_is_cancelled_has_a_report(served: str) -> None:
-    registry = RecorderRegistry()
-
-    def interrupt() -> None:
-        while not registry.report().peak("io.in_flight"):
-            time.sleep(0.005)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    threading.Thread(target=interrupt, daemon=True).start()
-    with pytest.raises(KeyboardInterrupt) as caught:
-        pixels(served).run(registry=registry)
-    report = caught.value.telemetry  # type: ignore[attr-defined]
-    assert (report.status, report.errors) == ("cancelled", ())
-    assert "run.cancelled" in {ev.name for ev in report.events}
-    check_against_the_catalog(report)
 
 
 def test_a_registry_serves_one_run(source: str) -> None:

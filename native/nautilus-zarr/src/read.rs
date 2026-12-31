@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use nautilus_core::plan::Literal;
 use nautilus_core::{
-    Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Error, Fetch, MAX_DIMENSIONS, Native, ReadRange, Result,
-    SchemaColumn, Shape, Source, Split, ValueType, Values, Varies, Wanted, each_type,
+    Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Error, Fetch, MAX_DIMENSIONS, ReadRange, Result,
+    SchemaColumn, Shape, Source, Split, ValueType, Values, Varies, Wanted,
 };
 use serde_json::Value;
 
@@ -320,9 +320,8 @@ impl Buffer {
             to.iter_mut().for_each(|cell| *cell = (*cell != 0) as u8);
         }
         let count = shape.cells();
-        let is_missing = !valid.is_empty()
-            && each_type!(&*cells, cells => mark(&cells[..count], &info.missing, &mut valid[..count]));
         let column = Column::dense(cells.slice(0..count), shape.len());
+        let is_missing = !valid.is_empty() && column.values.mark_missing(&info.missing, &mut valid[..count]);
         Ok(Column { valid: is_missing.then(|| Cow::Borrowed(&valid[..count])), ..column })
     }
 }
@@ -339,21 +338,6 @@ fn cut(cells: &mut [u8], chunk: &[u64], shape: Shape, size: usize) {
     }
 }
 
-/// Writes 0 for the cells that have one of the values in `missing` and 1 for the others. Returns whether there is a 0.
-fn mark<T: Native + PartialEq>(cells: &[T], missing: &Values<'_>, valid: &mut [u8]) -> bool {
-    valid.fill(1);
-    for value in T::slice(missing).unwrap_or(&[]) {
-        // A NaN is not equal to itself, and no other value is unequal to itself.
-        #[allow(clippy::eq_op)]
-        if value == value {
-            valid.iter_mut().zip(cells).for_each(|(valid, cell)| *valid &= (cell != value) as u8);
-        } else {
-            valid.iter_mut().zip(cells).for_each(|(valid, cell)| *valid &= (cell == cell) as u8);
-        }
-    }
-    valid.contains(&0)
-}
-
 impl Source for Group {
     fn schema(&self) -> &DatasetSchema {
         &self.schema
@@ -363,24 +347,30 @@ impl Source for Group {
         &self.grid
     }
 
-    fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>> {
+    /// The estimate is the size of the chunks before they are compressed: only the store knows the other.
+    fn outline(&self, wanted: &Wanted) -> Result<Vec<Split>> {
+        let bytes: u64 = self.wanted(wanted)?.iter().map(|(_, info)| info.chunk_bytes() as u64).sum();
+        let blocks = |item| (0..self.grid.blocks()).map(move |block| (item, block));
+        let part = |(item, block)| Split { item, blocks: vec![block], reads: vec![], decoded_bytes: bytes };
+        Ok((0..self.schema.items as u32).flat_map(blocks).map(part).collect())
+    }
+
+    fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>> {
         let arrays = self.wanted(wanted)?;
         let mut splits = vec![];
-        for item in 0..self.schema.items as u32 {
-            for block in 0..self.grid.blocks() {
-                let place: Vec<_> = self.grid.place(item, block).iter().map(u32::to_string).collect();
-                let cells = self.grid.shape(item, block).cells();
-                let mut split = Split { item, blocks: vec![block], reads: vec![], decoded_bytes: 0 };
-                for (name, info) in &arrays {
-                    let bytes = info.chunk_bytes();
-                    // The size is known only to the store. This is the most that zstd makes of so many bytes.
-                    let size = if info.is_compressed { zstd::zstd_safe::compress_bound(bytes) } else { bytes };
-                    split.reads.push(whole(format!("{}/{name}/c/{}", self.path, place.join("/")), size as u64));
-                    let mask = !info.missing.is_empty() as usize;
-                    split.decoded_bytes += (cells * (info.value_type.size() + mask)) as u64;
-                }
-                splits.push(split);
+        for (item, &block) in parts.iter().flat_map(|part| part.blocks.iter().map(|block| (part.item, block))) {
+            let place: Vec<_> = self.grid.place(item, block).iter().map(u32::to_string).collect();
+            let cells = self.grid.shape(item, block).cells();
+            let mut split = Split { item, blocks: vec![block], reads: vec![], decoded_bytes: 0 };
+            for (name, info) in &arrays {
+                let bytes = info.chunk_bytes();
+                // The size is known only to the store. This is the most that zstd makes of so many bytes.
+                let size = if info.is_compressed { zstd::zstd_safe::compress_bound(bytes) } else { bytes };
+                split.reads.push(whole(format!("{}/{name}/c/{}", self.path, place.join("/")), size as u64));
+                let mask = !info.missing.is_empty() as usize;
+                split.decoded_bytes += (cells * (info.value_type.size() + mask)) as u64;
             }
+            splits.push(split);
         }
         Ok(splits)
     }
@@ -404,17 +394,20 @@ struct Chunks {
 }
 
 impl Decoder for Chunks {
-    fn decode(&mut self, split: &Split, bytes: &[Bytes], each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>) -> Result<()> {
-        for (at, &block) in split.blocks.iter().enumerate() {
-            let shape = self.grid.shape(split.item, block);
-            let mut columns = Vec::with_capacity(self.buffers.len());
-            for (buffer, read) in self.buffers.iter_mut().zip(split.reads_of(at)) {
-                let column = buffer.load(&mut self.zstd, &bytes[read], shape);
-                columns.push(column.map_err(|e| e.at(&split.reads[read].object))?);
-            }
-            let offset = Shape::zeros(shape.len());
-            each(&Chunk { item: split.item, block, offset, shape, selected: None, columns })?;
+    fn decode(
+        &mut self,
+        split: &Split,
+        index: usize,
+        bytes: &[Bytes],
+        each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let block = split.blocks[index];
+        let shape = self.grid.shape(split.item, block);
+        let mut columns = Vec::with_capacity(self.buffers.len());
+        for ((buffer, read), bytes) in self.buffers.iter_mut().zip(split.reads_of(index)).zip(bytes) {
+            let column = buffer.load(&mut self.zstd, bytes, shape);
+            columns.push(column.map_err(|e| e.at(&split.reads[read].object))?);
         }
-        Ok(())
+        each(&Chunk { item: split.item, block, offset: Shape::zeros(shape.len()), shape, selected: None, columns })
     }
 }

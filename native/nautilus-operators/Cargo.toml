@@ -20,6 +20,7 @@ arrow.workspace = true
 bytes.workspace = true
 proptest.workspace = true
 # The plans and the data of the target jobs, for the bench. That these crates use this one is no cycle for cargo.
+nautilus-cache.workspace = true
 nautilus-engine.workspace = true
 nautilus-runtime.workspace = true
 nautilus-store.workspace = true

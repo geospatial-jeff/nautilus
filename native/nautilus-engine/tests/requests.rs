@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use common::{Files, document, plan, registry, season, tiff_header, tile_ranges, weather};
+use common::{Files, bands, document, plan, registry, season, tiff_header, tile_ranges, weather};
 use nautilus_core::physical::PhysicalPlan;
 use nautilus_core::plan::{Constant, Literal};
 use nautilus_engine::{Options, run};
@@ -29,9 +29,9 @@ fn a_window_that_touches_4_of_1024_tiles_reads_4() {
     // Two cells on each side of the corner between the tiles 5 and 6 along both dimensions.
     let window = json!({"row": 6 * tile - 2, "column": 6 * tile - 2, "height": 4, "width": 4});
     let document = json!({
-        "version": 1,
+        "version": 2,
         "nodes": [
-            {"read_cog": {"items": 0, "bands": ["a"], "window": window, "align_to": "a"}},
+            {"read_geotiff": {"items": 0, "bands": bands(&["a"]), "window": window}},
             {"group_by": {"input": 0, "keys": ["day"], "aggregates": [
                 {"name": "mean", "function": "mean", "value": {"column": "a"}}]}}
         ],
@@ -46,14 +46,13 @@ fn a_window_that_touches_4_of_1024_tiles_reads_4() {
 }
 
 #[test]
-fn the_season_needs_at_most_1600_requests() {
+fn the_season_needs_a_request_per_image_and_row_of_blocks() {
     let mut files = Files::default();
     let constants = season(&(0..64).collect::<Vec<_>>(), &mut files);
     let found = plan(&document("season"), &constants, &files, 12).unwrap();
     let headers = files.reads.lock().unwrap().len();
-    // One per image, and one per image and row of blocks.
-    assert_eq!((headers, requests_of(&found)), (64 * 3, 64 * 3 * 6));
-    assert!(headers + requests_of(&found) <= 1600);
+    // And one per image for its header.
+    assert_eq!((headers, requests_of(&found)), (64 * 2, 64 * 2 * 6));
 }
 
 #[test]
@@ -76,9 +75,9 @@ fn items_whose_key_is_missing_are_not_read() {
     files.files.insert("http://server/a.tif".into(), tiff_header([64; 2], 64, 2, &[1000]));
     let window = json!({"row": 0, "column": 0, "height": 64, "width": 64});
     let document = json!({
-        "version": 1,
+        "version": 2,
         "nodes": [
-            {"read_cog": {"items": 0, "bands": ["a"], "window": window, "align_to": "a"}},
+            {"read_geotiff": {"items": 0, "bands": bands(&["a"]), "window": window}},
             {"group_by": {"input": 0, "keys": ["month"], "aggregates": [
                 {"name": "mean", "function": "mean", "value": {"column": "a"}}]}}
         ],
@@ -97,7 +96,7 @@ fn items_whose_key_is_missing_are_not_read() {
     let path = folder.path().join("a.tif");
     std::fs::write(&path, &files.files["http://server/a.tif"]).unwrap();
     let none = scenes(path.to_str().unwrap(), vec![None, None]);
-    let options = Options { threads: Some(2), memory: None };
+    let options = Options { threads: Some(2), ..Options::default() };
     let tables = run(&document.to_string(), &none, options, &registry(), &mut || false).unwrap();
     assert_eq!(tables[0].as_ref().unwrap().num_rows(), 0);
 }
@@ -130,9 +129,9 @@ fn a_split_never_grows_beyond_what_a_thread_should_hold() {
     let table: Vec<(&str, ArrayRef)> = vec![("a", Arc::new(StringArray::from(vec!["http://server/a.tif"])))];
     let constants = [Constant::Table(RecordBatch::try_from_iter(table).unwrap())];
     let document = json!({
-        "version": 1,
+        "version": 2,
         "nodes": [
-            {"read_cog": {"items": 0, "bands": ["a"], "align_to": "a",
+            {"read_geotiff": {"items": 0, "bands": bands(&["a"]),
                 "window": {"row": 0, "column": 0, "height": tile, "width": 100 * tile}}},
             {"group_by": {"input": 0, "keys": ["y", "x"], "aggregates": [
                 {"name": "most", "function": "max", "value": {"column": "a"}}]}}

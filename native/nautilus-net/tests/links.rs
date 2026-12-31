@@ -18,6 +18,7 @@ use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use common::{PATIENCE, Proxy, SECRET, lock, net, operator, pair, pair_through, text, wait_until};
 use crossbeam_channel::{Receiver, unbounded};
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::{Tier, TransportRecorder};
 use nautilus_core::{Error, ErrorKind, Lease, Native, Operator, Payload, Result, Split, Stage, State, To, Values};
@@ -90,7 +91,7 @@ impl Job {
             let job = job.clone();
             operator(
                 move |payload, out| {
-                    let Payload::Split(fetched) = payload else { return Err(Error::internal("no split")) };
+                    let Payload::Block(fetched) = payload else { return Err(Error::internal("no block")) };
                     sleep(job.delay);
                     if job.bad_item == Some(fetched.split.item) {
                         return Err(Error::data("a bad tile"));
@@ -215,7 +216,7 @@ impl Job {
             state: (0..self.groups).map(|_| StateCost { opens: 0, closes: end, bytes: SHARE }).collect(),
             fixed_bytes: 0,
             outputs: if process == 0 { vec![GraphOutput::default()] } else { vec![] },
-            store: Store::new(1),
+            cache: Cache::alone(Store::new(1)),
             remote: Some(Remote {
                 others: 1,
                 gathers: MERGE,
@@ -296,7 +297,12 @@ fn paid(snapshot: &Snapshot) -> u64 {
 /// Process 0 and process 1, connected: process 1 listens, as a daemon does, and process 0 dials it, through a proxy
 /// if `proxied`. `rooms` is the room of each.
 fn two(rooms: [u64; 2], proxied: bool) -> ([Process; 2], Option<Proxy>) {
-    let (dialing, listening) = (net(Some(SECRET)), net(Some(SECRET)));
+    two_on([net(Some(SECRET)), net(Some(SECRET))], rooms, proxied)
+}
+
+/// As [`two`], on the threads of `nets`: those of process 0 and those of process 1.
+fn two_on(nets: [Net; 2], rooms: [u64; 2], proxied: bool) -> ([Process; 2], Option<Proxy>) {
+    let [dialing, listening] = nets;
     let listener = listening.listen("127.0.0.1", 0).expect("a listener");
     let proxy = proxied.then(|| Proxy::to(listener.port()));
     let port = proxy.as_ref().map_or(listener.port(), |proxy| proxy.port);
@@ -384,6 +390,23 @@ fn a_payload_stays_on_the_connection_until_the_receiver_has_room_for_it() {
         assert_eq!(published(&tables), Some(job.expected()), "a room of {room} bytes");
         assert!(ended(other).expect("the process without sinks ended well").is_empty());
     }
+}
+
+#[test]
+fn a_receiver_that_waits_for_room_longer_than_the_silence_keeps_its_connection() {
+    let silence = Duration::from_secs(2);
+    let quick = || net(Some(SECRET)).with_times(Duration::from_millis(50), silence);
+    let job = Job::new(10, 999);
+    // A room that is smaller than a part: process 0 takes the first part off the connection and waits for room with
+    // the second, for as long as its run has not begun. It does not read meanwhile, and that is no silence.
+    let ([caller, daemon], _) = two_on([quick(), quick()], [100, ROOM], false);
+    let other = daemon.run(&job);
+    wait_until("the room is full", || caller.traffic.peers[1].frames_received.value() >= 1);
+    sleep(2 * silence);
+
+    let tables = ended(caller.run(&job)).expect("the run ended well");
+    assert_eq!(published(&tables), Some(job.expected()));
+    assert!(ended(other).expect("the process without sinks ended well").is_empty());
 }
 
 #[test]

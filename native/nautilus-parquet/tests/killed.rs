@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use common::{Disk, Random, killed_after, read_all, step, target_of_child};
-use nautilus_core::{Encoded, Result, Sink, Values};
+use nautilus_core::{Encoded, Result, Sink, Source, Values};
 use nautilus_parquet::{FileWriter, Files};
 
 const PARTS: i64 = 60;
@@ -33,7 +33,8 @@ fn write(target: &Path, step: fn()) -> Result<()> {
 
 fn assert_whole(target: &Path) {
     let disk = Disk::default();
-    let files = Files::open(&disk, &target.display().to_string()).unwrap();
+    let mut files = Files::open(&disk, &target.display().to_string()).unwrap();
+    files.load(&disk, &[0]).unwrap();
     let whole = read_all(&files, &disk, &["n".into()]).unwrap();
     let Values::Int64(cells) = &whole[0].values else { panic!() };
     assert_eq!(cells.len() as i64, PARTS * ROWS);

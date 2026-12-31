@@ -84,6 +84,11 @@ pub struct Whole {
     pub valid: Vec<u8>,
 }
 
+/// The splits of all blocks.
+pub fn splits(source: &dyn Source, wanted: &Wanted) -> Result<Vec<Split>> {
+    source.splits(wanted, &source.outline(wanted)?)
+}
+
 /// Fetches and decodes all splits and puts the cells where they belong. Checks on the way what a decoder promises:
 /// every cell once, no mask for a column whose schema has none, and no read larger than was paid for.
 pub fn read_all(source: &dyn Source, disk: &Disk, columns: &[String]) -> Result<Vec<Whole>> {
@@ -100,30 +105,45 @@ pub fn read_all(source: &dyn Source, disk: &Disk, columns: &[String]) -> Result<
         .collect();
     let mut seen = vec![0u8; cells];
     let mut decoder = source.decoder(&wanted)?;
+    // All blocks of an item in one split, as a planner may join them.
+    let mut joined: Vec<Split> = vec![];
+    for split in splits(source, &wanted)? {
+        match joined.last_mut().filter(|last| last.item == split.item) {
+            Some(last) => {
+                last.blocks.extend(split.blocks);
+                last.reads.extend(split.reads);
+            }
+            None => joined.push(split),
+        }
+    }
     // Backwards, because no order is promised.
-    for split in source.splits(&wanted)?.iter().rev() {
+    for split in joined.iter().rev() {
         let bytes = fetch(disk, split)?;
-        decoder.decode(split, &bytes, &mut |chunk| {
-            assert_eq!(chunk.columns.len(), columns.len());
-            let origin = source.grid().origin(chunk.item, chunk.block);
-            for cell in 0..chunk.shape.cells() {
-                let place = chunk.shape.place(cell).plus(&chunk.offset);
-                let at = place.iter().zip(origin).zip(&window);
-                let at = at.fold(0, |all, ((at, first), size)| all * *size as usize + first as usize + *at as usize);
-                seen[at] += 1;
-                for ((column, whole), schema) in chunk.columns.iter().zip(&mut whole).zip(&schema) {
-                    let size = column.values.value_type().size();
-                    assert_eq!(column.values.len(), chunk.shape.cells());
-                    whole.values.as_bytes_mut()[at * size..][..size]
-                        .copy_from_slice(&column.values.as_bytes()[cell * size..][..size]);
-                    if let Some(valid) = &column.valid {
-                        assert!(schema.missing, "{} has a mask", schema.name);
-                        whole.valid[at] = valid[cell];
+        for index in (0..split.blocks.len()).rev() {
+            decoder.decode(split, index, &bytes[split.reads_of(index)], &mut |chunk| {
+                assert_eq!((chunk.item, chunk.block), (split.item, split.blocks[index]));
+                assert_eq!(chunk.columns.len(), columns.len());
+                let origin = source.grid().origin(chunk.item, chunk.block);
+                for cell in 0..chunk.shape.cells() {
+                    let place = chunk.shape.place(cell).plus(&chunk.offset);
+                    let at = place.iter().zip(origin).zip(&window);
+                    let at =
+                        at.fold(0, |all, ((at, first), size)| all * *size as usize + first as usize + *at as usize);
+                    seen[at] += 1;
+                    for ((column, whole), schema) in chunk.columns.iter().zip(&mut whole).zip(&schema) {
+                        let size = column.values.value_type().size();
+                        assert_eq!(column.values.len(), chunk.shape.cells());
+                        whole.values.as_bytes_mut()[at * size..][..size]
+                            .copy_from_slice(&column.values.as_bytes()[cell * size..][..size]);
+                        if let Some(valid) = &column.valid {
+                            assert!(schema.missing, "{} has a mask", schema.name);
+                            whole.valid[at] = valid[cell];
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
     }
     assert!(seen.iter().all(|times| *times == 1));
     Ok(whole)

@@ -1,5 +1,5 @@
-//! Runs that end early: each ends soon, with the first error, leaves no thread, no operator and no output, and hands over
-//! what was recorded until then.
+//! Runs that end early: each ends soon, with the first error, leaves no thread of its own, no operator and no output, and
+//! hands over what was recorded until then.
 
 mod common;
 
@@ -21,7 +21,15 @@ fn alone() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The names of the engine's threads in this process.
+/// Threads that are no run's: the store keeps them for the process, and waits until they hold nothing of a run.
+const OF_THE_PROCESS: [&str; 2] = ["nautilus-io", "nautilus-lookup"];
+
+/// Whether a thread of this name belongs to a run.
+fn is_of_a_run(name: &str) -> bool {
+    name.starts_with("nautilus-") && !OF_THE_PROCESS.contains(&name.trim())
+}
+
+/// The names of the threads in this process that belong to a run.
 #[cfg(target_os = "macos")]
 fn engine_threads() -> Vec<String> {
     const PROC_PIDLISTTHREADS: libc::c_int = 6;
@@ -41,14 +49,14 @@ fn engine_threads() -> Vec<String> {
         about.pth_name.iter().take_while(|c| **c != 0).map(|c| *c as u8 as char).collect()
     };
     let names = handles[..found as usize / size_of::<u64>()].iter().map(name);
-    names.filter(|name| name.starts_with("nautilus-")).collect()
+    names.filter(|name| is_of_a_run(name)).collect()
 }
 
 #[cfg(target_os = "linux")]
 fn engine_threads() -> Vec<String> {
     let tasks = std::fs::read_dir("/proc/self/task").unwrap();
     let names = tasks.flatten().filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok());
-    names.filter(|name| name.starts_with("nautilus-")).collect()
+    names.filter(|name| is_of_a_run(name)).collect()
 }
 
 /// A thread that was joined can still be listed for a moment.

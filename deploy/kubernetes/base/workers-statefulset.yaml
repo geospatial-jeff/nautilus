@@ -1,5 +1,6 @@
 # The worker daemons: one long-lived `nautilus worker` per pod, as in docker-compose.yml. A StatefulSet and not a
-# Deployment, so that each pod has a fixed name that the Job can list before the pods exist. On which nodes the pods run
+# Deployment, so that each pod has a fixed name that the Job can list before the pods exist: that list is also how the
+# caches of the pods know each other. On which nodes the pods run
 # is set by the overlay (intra-node or cross-node): a daemon does not know which machine it is on.
 apiVersion: apps/v1
 kind: StatefulSet
@@ -22,6 +23,14 @@ spec:
         app.kubernetes.io/name: nautilus
         app.kubernetes.io/component: worker
     spec:
+      # A name with two dots or more, such as that of an S3 endpoint, is asked of the name server as it is written.
+      # With the 5 that a cluster sets, such a name is first asked for in every search domain of the cluster: on EKS
+      # 10 packets for one lookup in place of 2. The names of the daemons have one dot and are still found in the
+      # namespace.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
       initContainers:
         # Every process of a run opens the input itself, under the same address. The input of the smoke test is the
         # same wherever it is made, so each pod writes a copy of its own before the daemon starts, and the smoke test
@@ -49,8 +58,9 @@ spec:
           # --listen: where the Job dials. --advertise: the host at which the other daemons reach this one, the pod IP,
           # which routes from pod to pod across nodes. --bind 0.0.0.0: the listener for them accepts on all interfaces.
           # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half
-          # of the memory of the node.
-          args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB"]
+          # of the memory of the node. --cache: how much of it keeps what the daemons have read from a bucket or over
+          # HTTP. Each keeps what it has read itself, so all of them together hold as many times this as there are daemons.
+          args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB", "--cache", "1GB"]
           ports:
             - name: control
               containerPort: 9000

@@ -8,7 +8,7 @@
 //! figures of the whole run puts their snapshots together.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nautilus_core::telemetry::{
     EventLog, EventRecord, GaugeData, InstanceSnapshot, RunRecorder, StoreRecorder, Tier, TransportRecorder, Value,
@@ -114,17 +114,23 @@ pub struct RecorderRegistry {
 struct Facts {
     status: Status,
     started: Option<(Instant, u64)>,
+    /// What the process had used of the CPU when the run began.
+    cpu: memory::Cpu,
     threads: usize,
     cores: usize,
     memory: u64,
     outputs: Vec<String>,
     plan: String,
+    /// How long the process has waited for the others of the run, before its stages started.
+    others: Duration,
+    /// The time until the stages started, by what it went to: the values of the label `part`. Empty until then.
+    planned: Vec<(&'static str, u64)>,
     /// What the engine does, for an error that comes from no stage.
     phase: &'static str,
     /// The instance that failed first, if it was one, and the exception.
     failure: Option<(Option<(usize, usize)>, &'static str)>,
     /// The readings of the last moment.
-    end: Option<(u64, [GaugeData; 2])>,
+    end: Option<(u64, [GaugeData; 2], memory::Cpu)>,
 }
 
 /// Where an error came from.
@@ -184,12 +190,19 @@ impl RecorderRegistry {
             return Err(Error::invalid("this registry has recorded a run already; make one for each run"));
         }
         facts.started = Some((Instant::now(), self.log.now_micros()));
+        facts.cpu = memory::cpu();
         facts.status = Status::Planning;
         facts.phase = "plan";
         facts.threads = limits.threads;
         facts.cores = std::thread::available_parallelism().map_or(1, usize::from);
         facts.memory = limits.memory;
         Ok(())
+    }
+
+    /// Adds to the time that this process has waited for the others of the run. For the waits before
+    /// [`run`](crate::run); those of the compute threads are counted where they wait.
+    pub fn waited_for_others(&self, time: Duration) {
+        self.lock().others += time;
     }
 
     /// Says that the outputs are created now, as the run was planned. `plan` makes the text of the plan, and is called
@@ -208,15 +221,16 @@ impl RecorderRegistry {
         facts.status = Status::Running;
         facts.phase = "runtime";
         facts.outputs = graph.outputs.iter().map(|output| output.name.clone()).collect();
-        if self.tier == Tier::Off {
-            return None;
-        }
+        let store = self.store.as_ref()?;
+        let micros = facts.started.map_or(0, |(started, _)| started.elapsed().as_micros() as u64);
+        let (reading, others) = (store.plan_wait_nanos.value() / 1000, facts.others.as_micros() as u64);
+        let rest = micros.saturating_sub(reading + others);
+        facts.planned = vec![("store", reading), ("process", others), ("compute", rest)];
         let stages = graph.stages.iter().map(|stage| (stage.name, stage.op_class, stage.instances.len()));
         let groups: Vec<_> = graph.outputs.iter().map(|output| output.groups).collect();
         let run = Arc::new(RunRecorder::new(stages, graph.splits.len() as u64, groups.clone(), self.log.clone()));
         run.event(Tier::Counters, "run.planned", || {
             let bytes: u64 = graph.splits.iter().flat_map(|split| &split.reads).map(|read| read.size).sum();
-            let micros = facts.started.map_or(0, |(started, _)| started.elapsed().as_micros() as u64);
             let groups: u64 = groups.iter().sum();
             vec![
                 ("splits", graph.splits.len().into()),
@@ -260,7 +274,8 @@ impl RecorderRegistry {
         });
     }
 
-    /// Says that the run is over. What is read afterwards stays the same. Only the first call counts.
+    /// Says that the run is over. The status, the wall time and the readings of memory and of CPU time stay as they
+    /// are at this moment. An event that is recorded afterwards is still kept. Only the first call counts.
     pub fn finish(&self, error: Option<&Error>) {
         if let Some(error) = error {
             self.failed(Place::default(), error);
@@ -275,14 +290,25 @@ impl RecorderRegistry {
             Some(_) => Status::Failed,
         };
         let wall = facts.started.map_or(0, |(started, _)| started.elapsed().as_micros() as u64);
-        facts.end = Some((wall, process_bytes()));
+        facts.end = Some((wall, process_bytes(), memory::cpu()));
+    }
+
+    /// Records an event of the run, unless it belongs to a higher tier than this registry records. It is for what
+    /// happens to a run outside the runtime: the engine records when the processes of a run are connected, and
+    /// when their connections are closed. So it can be called before the run is planned and after
+    /// [`finish`](RecorderRegistry::finish). `fields` is called only if the event is recorded.
+    pub fn event(&self, tier: Tier, name: &'static str, fields: impl FnOnce() -> Vec<(&'static str, Value)>) {
+        self.log.record(tier, "run", name, fields);
     }
 
     /// What is known now.
     pub fn snapshot(&self) -> Snapshot {
         let facts = self.lock();
-        let now = || (facts.started.map_or(0, |(at, _)| at.elapsed().as_micros() as u64), process_bytes());
-        let (wall_micros, [live, resident]) = facts.end.unwrap_or_else(now);
+        let wall = || facts.started.map_or(0, |(at, _)| at.elapsed().as_micros() as u64);
+        let (wall_micros, [live, resident], cpu) =
+            facts.end.unwrap_or_else(|| (wall(), process_bytes(), memory::cpu()));
+        // Of the run alone, and nothing before it has begun.
+        let began = facts.started.map(|_| facts.cpu);
         let mut snapshot = Snapshot {
             status: facts.status,
             started_at_micros: facts.started.map_or(0, |(_, at)| at),
@@ -295,6 +321,7 @@ impl RecorderRegistry {
             ..Snapshot::default()
         };
         let failure = facts.failure;
+        let planned = facts.planned.clone();
         drop(facts);
         let Some(store) = &self.store else { return snapshot };
         let empty = || {
@@ -304,6 +331,17 @@ impl RecorderRegistry {
         if let Some(run) = snapshot.instances.last_mut() {
             run.level("memory.live_bytes", &[], Some(live));
             run.level("memory.resident_bytes", &[], Some(resident));
+            for (part, micros) in planned {
+                run.count_with("run.plan_micros", &[("part", part)], micros);
+            }
+            if let Some(began) = began {
+                run.count("run.wall_micros", wall_micros);
+                run.count("process.cpu_user_micros", cpu.user.saturating_sub(began.user));
+                run.count("process.cpu_kernel_micros", cpu.kernel.saturating_sub(began.kernel));
+                if let (Some(now), Some(then)) = (cpu.throttled, began.throttled) {
+                    run.count("process.cpu_throttled_micros", now.saturating_sub(then));
+                }
+            }
         }
         snapshot.instances.push(store.read());
         snapshot.instances.extend(self.transport.get().map(|transport| transport.read()));
@@ -361,6 +399,51 @@ mod tests {
         // The same recorder, whatever the names of a later call.
         let again = registry.transport(&[]).unwrap();
         assert!(Arc::ptr_eq(&transport, &again) && again.peers.len() == 2);
+    }
+
+    #[test]
+    fn a_run_counts_the_cpu_time_of_its_process_from_its_beginning() {
+        let registry = RecorderRegistry::new(Tier::Counters, 8);
+        let cpu = |registry: &RecorderRegistry| {
+            let record = registry.snapshot();
+            ["process.cpu_user_micros", "process.cpu_kernel_micros"].map(|name| record.counter("run", name))
+        };
+        // Long enough for a system that counts CPU time in steps of 10 ms.
+        let work = || {
+            let start = Instant::now();
+            while start.elapsed().as_millis() < 200 {
+                std::hint::black_box((0..100_000u64).fold(0, |sum, at| sum ^ at.wrapping_mul(31)));
+            }
+            start.elapsed().as_micros() as u64
+        };
+        work();
+        // No run has begun, and what the process used before one is not the run's.
+        assert!(registry.snapshot().of("run").all(|row| row.counters.is_empty()));
+        registry.begin(Limits { threads: 1, memory: 1000 }).unwrap();
+        // No upper limit: the threads of other tests are threads of this process.
+        let (wall, [user, _]) = (work(), cpu(&registry));
+        assert!(user >= wall / 4, "{user} of {wall}");
+        registry.finish(None);
+        let ended = cpu(&registry);
+        work();
+        assert_eq!(cpu(&registry), ended);
+    }
+
+    #[test]
+    fn an_event_is_kept_before_the_run_is_planned_and_after_it_is_over() {
+        let registry = RecorderRegistry::new(Tier::Counters, 8);
+        registry.begin(Limits { threads: 1, memory: 1000 }).unwrap();
+        registry.event(Tier::Counters, "run.connected", || vec![("connections", 2usize.into())]);
+        registry.finish(None);
+        registry.event(Tier::Counters, "run.closed", || vec![("finished", 2usize.into())]);
+        // Of a tier that this registry does not record.
+        registry.event(Tier::Full, "split.finished", Vec::new);
+
+        let record = registry.snapshot();
+        let events: Vec<_> = record.events.iter().map(|event| (event.operator_id, event.name)).collect();
+        assert_eq!(events, [("run", "run.connected"), ("run", "run.closed")]);
+        assert_eq!(record.events[1].fields, [("finished", Value::Number(2))]);
+        assert_eq!(record.status, Status::Completed);
     }
 
     #[test]

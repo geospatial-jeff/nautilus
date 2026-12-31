@@ -117,14 +117,14 @@ fn a_count_of_rows_reads_nothing() {
     let (disk, path) = (Disk::default(), folder.path().join("declared").display().to_string());
     let group = Group::open_for(&disk, &path, &["latitude".into()], None).unwrap();
     let mut cells = 0;
-    for split in group.splits(&Wanted::default()).unwrap() {
+    for split in common::splits(&group, &Wanted::default()).unwrap() {
         assert!(split.reads.is_empty());
         let mut decoder = group.decoder(&Wanted::default()).unwrap();
         let mut count = |chunk: &nautilus_core::Chunk<'_>| {
             cells += chunk.shape.cells();
             Ok(())
         };
-        decoder.decode(&split, &[], &mut count).unwrap();
+        decoder.decode(&split, 0, &[], &mut count).unwrap();
     }
     assert_eq!(cells, 5 * 9 * 8);
 }

@@ -1,5 +1,5 @@
 # Headless service: gives each daemon pod of the StatefulSet a stable DNS name (nautilus-worker-N.nautilus-workers), at
-# which the Job dials it. The daemons do not reach each other through this service: each listens for the others on a
+# which the Job dials it, once for the run and once for its cache. The daemons do not reach each other through this service: each listens for the others on a
 # port that the system picks when it starts and advertises its pod IP, so those connections go from pod to pod.
 apiVersion: v1
 kind: Service

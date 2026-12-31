@@ -174,7 +174,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "batches",
             (),
             Reduction.SUM,
-            "Number of data payloads received. For the scan a payload is a split.",
+            "Number of data payloads received. For the scan a payload is a block of a split.",
         ),
         MetricSpec(
             "operator.rows_in",
@@ -280,8 +280,50 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             Reduction.SUM,
             "Summed wall time a thread spent in the instance: its payloads and its advances. An instance has at most "
             "one thread at a time, so this is at most the wall time of the run. Reading a local file is not in it.",
-            relates_to=("runtime.cpu_micros", "io.wait_micros"),
-            derivation="threads * wall - sum of step_micros - sum of io.wait_micros = time threads had nothing to do",
+            relates_to=("runtime.cpu_micros", "io.wait_micros", "runtime.idle_micros"),
+        ),
+        MetricSpec(
+            "runtime.idle_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            ("ended_by",),
+            Reduction.SUM,
+            "Time the compute threads of a process had nothing to do, added up over the threads, by where the work "
+            "came from that ended the wait. store: the bytes of a block had arrived. reader: a split of local files "
+            "was admitted. process: another process of the run sent a payload, or the word that it had sent all. "
+            "thread: another compute thread of the process handed it over. end: none came, because the run was over. "
+            "A thread that waits can lack several of them at once, and only the first that came is named; a split "
+            "can also have been held back for memory before it was asked for. A wait is counted when it is over.",
+            relates_to=(
+                "runtime.step_micros",
+                "io.request_micros",
+                "memory.wait_micros",
+                "run.wall_micros",
+            ),
+            derivation="threads * (run.wall_micros - run.plan_micros) - step_micros - io.wait_micros - idle_micros = "
+            "time between the calls, which is not measured",
+        ),
+        MetricSpec(
+            "run.wall_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.MAX,
+            "Wall time of the run in this process: in the calling process from its start, in a worker daemon from "
+            "the arrival of its job.",
+            relates_to=("run.plan_micros", "runtime.idle_micros"),
+        ),
+        MetricSpec(
+            "run.plan_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            ("part",),
+            Reduction.SUM,
+            "Time from the start of the run in a process until its stages started, by what it went to; plan_micros "
+            "of the event run.planned is the sum. store: the thread that plans waited for headers and listings, "
+            "which come from servers or local files. process: the process waited for the others of the run, to "
+            "connect to them and until all were ready. compute: the rest. Absent until the stages start.",
+            relates_to=("run.wall_micros", "io.requests"),
         ),
         MetricSpec(
             "runtime.cpu_micros",
@@ -294,6 +336,41 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             derivation="step_micros - cpu_micros = time the thread was in a call and had no core, or waited for the "
             "operating system",
         ),
+        MetricSpec(
+            "process.cpu_user_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "CPU time that all threads of a process spent in its own code from the start of the run in that "
+            "process: the compute threads, the reader, the io threads, which take in and decrypt what a store "
+            "answers, and in the calling process the Python program. A process that has another run under way "
+            "counts that one's time too.",
+            relates_to=("process.cpu_kernel_micros", "runtime.cpu_micros"),
+            derivation="cpu_user_micros + cpu_kernel_micros - sum of runtime.cpu_micros = CPU time outside the "
+            "calls of operators",
+        ),
+        MetricSpec(
+            "process.cpu_kernel_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "CPU time that the kernel spent for the threads of a process from the start of the run in that "
+            "process: reading sockets and files, and mapping memory.",
+            relates_to=("process.cpu_user_micros", "io.bytes_read", "transport.bytes_received"),
+        ),
+        MetricSpec(
+            "process.cpu_throttled_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Time from the start of the run in which threads of a process's container were kept from running "
+            "because the container had used up its CPU limit. Absent where nothing counts it: outside Linux, "
+            "without a container, and under control groups of version 1.",
+            relates_to=("process.cpu_user_micros", "runtime.step_micros"),
+        ),
         # --- waiting before a stage ----------------------------------------------------------
         MetricSpec(
             "edge.queue_depth",
@@ -302,7 +379,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             _EDGE,
             Reduction.MAX,
             "Payloads and advances waiting before the stage edge_dst of one process. The queues have no limit of "
-            "their own: the reader is what waits. In front of the scan edge_src is reader, and the payloads are splits "
+            "their own: the reader is what waits. In front of the scan edge_src is reader, and the payloads are blocks "
             "read or, for local files, ready to be read. Elsewhere edge_src is the stage before edge_dst; in a run on "
             "several processes a payload can also come from an earlier stage or from another process.",
             relates_to=("memory.wait_micros", "runtime.step_micros"),
@@ -562,6 +639,40 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             boundaries=DURATION_US_BUCKETS,
         ),
         MetricSpec(
+            "io.connections",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Connections that a request began to open. A request opens none when a connection of an earlier "
+            "request to its server is free, also one of an earlier run of the process. Compare with "
+            "io.in_flight: each request that is open holds a connection. A server that is addressed by an IP "
+            "address is not counted.",
+            relates_to=("io.requests", "io.in_flight", "io.lookups"),
+        ),
+        MetricSpec(
+            "io.lookups",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Lookups of a server's name that a request started. A connection that is opened starts none when "
+            "the process has the addresses already or another connection is looking them up, so a run that "
+            "counts many reaches many servers, or its lookups fail.",
+            relates_to=("io.lookup_micros", "io.connections"),
+        ),
+        MetricSpec(
+            "io.lookup_micros",
+            MetricKind.HISTOGRAM,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Wall time of one lookup of a server's name, from asking the system until it answered. The requests "
+            "that wait for the name are open meanwhile, so this time is also in io.request_micros.",
+            relates_to=("io.lookups", "io.request_micros"),
+            boundaries=DURATION_US_BUCKETS,
+        ),
+        MetricSpec(
             "io.in_flight",
             MetricKind.GAUGE,
             "count",
@@ -578,6 +689,77 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             Reduction.LAST,
             "The most requests a process keeps open at once.",
             relates_to=("io.in_flight",),
+        ),
+        # --- the cache that the processes of a run share ---------------------------------------
+        MetricSpec(
+            "cache.gets",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Byte ranges of distant stores that a process asked its cache for: those that it "
+            "needs, and those that another process asked it for.",
+            relates_to=(
+                "cache.hits",
+                "cache.peer_loads",
+            ),
+        ),
+        MetricSpec(
+            "cache.hits",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Those of cache.gets that the process had kept, from this run or an earlier one.",
+            relates_to=("cache.gets",),
+        ),
+        MetricSpec(
+            "cache.peer_loads",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Byte ranges of headers that a process asked another process for, which owns them.",
+            relates_to=(
+                "cache.gets",
+                "cache.peer_bytes",
+                "cache.peer_errors",
+            ),
+        ),
+        MetricSpec(
+            "cache.peer_errors",
+            MetricKind.COUNTER,
+            "count",
+            (),
+            Reduction.SUM,
+            "Those of cache.peer_loads that the other process did not give. The process that "
+            "asked has read them from the store itself.",
+            relates_to=("cache.peer_loads",),
+        ),
+        MetricSpec(
+            "cache.peer_bytes",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "Bytes of headers that a process got from the caches of other processes. "
+            "transport.bytes_received does not count them.",
+            relates_to=(
+                "cache.peer_loads",
+                "io.bytes_read",
+            ),
+        ),
+        MetricSpec(
+            "cache.bytes",
+            MetricKind.GAUGE,
+            "bytes",
+            (),
+            Reduction.MAX,
+            "What the cache of a process keeps. A worker daemon keeps it for the next run.",
+            relates_to=(
+                "cache.hits",
+                "memory.resident_bytes",
+            ),
         ),
         # --- errors --------------------------------------------------------------------------
         MetricSpec(
@@ -776,6 +958,28 @@ EVENT_SPECS: dict[str, EventSpec] = {
             ("splits", "groups", "bytes", "plan_micros"),
             "The headers are read and the plan is made: how many splits and groups it has, and at most how many "
             "bytes it reads.",
+        ),
+        EventSpec(
+            "run.connected",
+            ("connections", "micros"),
+            "In a run on several processes, a process has its connections to the daemons. The calling process "
+            "records it when every daemon has answered that it takes part: connections counts the daemons, and "
+            "micros the time since the run began. A daemon records it when it has planned its part and has a "
+            "connection to every other daemon: connections counts those, and micros the time since its job arrived.",
+        ),
+        EventSpec(
+            "run.ready",
+            ("micros",),
+            "In a run on several processes, every daemon has told the calling process that it is ready. micros is "
+            "how long the calling process waited for that after it had planned its own part and created the outputs.",
+        ),
+        EventSpec(
+            "run.closed",
+            ("finished", "micros"),
+            "In a run on several processes, the calling process has closed its connections to the daemons. micros "
+            "is the time since its own part of the run ended, which the wall time of the run leaves out. finished "
+            "counts the daemons that had said by then that their part was over. A run that failed before its own part "
+            "began has no such event.",
         ),
         EventSpec(
             "output.committed",

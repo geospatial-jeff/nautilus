@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use common::{Disk, assert_equal, names, python, read_all};
+use common::{Disk, assert_equal, names, python, read_all, splits};
 use nautilus_core::{Encoded, ErrorKind, Lease, ResultData, ResultPart, Sink, Source, Wanted};
 use nautilus_parquet::{FileWriter, Files};
 use serde_json::{Value, json};
 
 fn open(disk: &Disk, folder: &Path, name: &str) -> nautilus_core::Result<Files> {
-    Files::open(disk, &folder.join(name).display().to_string())
+    let mut files = Files::open(disk, &folder.join(name).display().to_string())?;
+    let all: Vec<_> = (0..files.schema().items as u32).collect();
+    files.load(disk, &all)?;
+    Ok(files)
 }
 
 #[test]
@@ -50,7 +53,7 @@ fn reads_only_what_is_used(folder: &Path) {
     assert!(footers <= 2 * 65_536, "{footers} bytes to open two files");
 
     let wanted = Wanted { columns: vec!["float64".into(), "int32".into()] };
-    let splits = files.splits(&wanted).unwrap();
+    let of_two = splits(&files, &wanted).unwrap();
     // What pyarrow says of the places of the column chunks, by way of the footers.
     let mut expected = vec![];
     for part in ["0.parquet", "1.parquet"] {
@@ -65,7 +68,7 @@ fn reads_only_what_is_used(folder: &Path) {
             }
         }
     }
-    let reads = splits.iter().flat_map(|split| &split.reads);
+    let reads = of_two.iter().flat_map(|split| &split.reads);
     let reads: Vec<_> = reads.map(|read| (read.object.to_string(), read.range.clone().unwrap())).collect();
     assert_eq!(reads, expected);
     // The decoder needs nothing else: it gets only these bytes, and `Fetched` refuses any other.
@@ -74,13 +77,13 @@ fn reads_only_what_is_used(folder: &Path) {
 
     // A count of rows needs no column.
     let mut rows = 0;
-    for split in files.splits(&Wanted::default()).unwrap() {
+    for split in splits(&files, &Wanted::default()).unwrap() {
         assert!(split.reads.is_empty());
         let mut count = |chunk: &nautilus_core::Chunk<'_>| {
             rows += chunk.shape.cells() as u64;
             Ok(())
         };
-        files.decoder(&Wanted::default()).unwrap().decode(&split, &[], &mut count).unwrap();
+        files.decoder(&Wanted::default()).unwrap().decode(&split, 0, &[], &mut count).unwrap();
     }
     assert_eq!([rows], files.grid().window()[..]);
 }
@@ -93,10 +96,10 @@ fn refuses(folder: &Path) {
         parts.iter().for_each(|part| assert!(error.message.contains(part), "{error}: no {part}"));
     };
     let odd = open(&disk, folder, "odd").unwrap();
-    refused(odd.splits(&used("list")).unwrap_err(), ErrorKind::Unsupported, &["nested", "list"]);
-    refused(odd.splits(&used("kei")).unwrap_err(), ErrorKind::Invalid, &["kei"]);
+    refused(splits(&odd, &used("list")).unwrap_err(), ErrorKind::Unsupported, &["nested", "list"]);
+    refused(splits(&odd, &used("kei")).unwrap_err(), ErrorKind::Invalid, &["kei"]);
     let gzip = open(&disk, folder, "gzip.parquet").unwrap();
-    refused(gzip.splits(&used("key")).unwrap_err(), ErrorKind::Unsupported, &["gzip.parquet", "GZIP", "key"]);
+    refused(splits(&gzip, &used("key")).unwrap_err(), ErrorKind::Unsupported, &["gzip.parquet", "GZIP", "key"]);
     refused(open(&disk, folder, "differ").unwrap_err(), ErrorKind::Unsupported, &["a.parquet", "b.parquet"]);
     refused(open(&disk, folder, "none").unwrap_err(), ErrorKind::Invalid, &["no *.parquet files"]);
 

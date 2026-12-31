@@ -17,6 +17,10 @@ comparison as rough: its two programs ran in different rounds of that day. nauti
 season jobs from plans written by hand, which the planner now makes itself. Since then each job was run
 once more, while other programs used 3 of the 12 cores: 1,933M rows/s, 1,325M cells/s and 6.4 s.
 
+All figures of the season, those of `control.py` included, are of a job that also read a third band of every scene, to
+leave out clouds. The job in the repository reads two bands and leaves out nothing but missing pixels. It has not been
+timed yet.
+
 There is no row for Python per row or per batch, because there is no way to run it: a Python callable that
 does nothing held an eight-thread native pipeline to about 70,000 batches a second.
 
@@ -31,18 +35,26 @@ does nothing held an eight-thread native pipeline to about 70,000 batches a seco
 
     `control.py` took 15.3 s at 100 ms.
 
+## Reading from a distant store
+
+A process cannot begin before it has the headers of the images that it was dealt. In a run on several processes each
+header is read from the store once, by one process, and the others get it from there; with a `--cache` that is too small
+for the headers, it is read again for each that asks. Chunks are read by the process that decodes them. The worker daemons keep what they have read, up to `--cache`, so a
+second run of the same job on the same daemons asks the store for less. The calling process reads its part again,
+because its cache ends with the run. The metrics `cache.*` of the [telemetry reference](telemetry-reference.md) say how
+much came from where.
+
+During the run one request brings the bytes of several neighbouring [blocks](glossary.md). Each block is decoded as
+soon as its own bytes are there, while the rest of the request still arrives, so the threads need not wait for its end.
+
 ## Distributed performance
 
-Every figure on this page is of one process. What a run gains from worker daemons on other machines has not
-been measured, and neither has what it pays for being divided among them. The second can be measured on one
-machine: `benchmarks/targets/scale_out.py` runs a target job on one process, and then with the same number of
-threads spread over that process and daemons of the same machine, where the daemons add no cores
-([below](#run-the-benchmarks)). The first takes a second machine: start a daemon on each as
-[Deployment](deployment.md#several-machines) says, and time `nautilus run` with and without `--daemons`.
-
-The nearest thing that has been measured is what a run gains from more pods of a Kubernetes cluster with one CPU
-each: `benchmarks/cluster/README.md` has five tests of it, and their times on a kind cluster, whose nodes all
-share one machine.
+Every figure on this page is of one process. What a run gains from worker daemons on other machines is in
+`benchmarks/cluster/README.md`: five tests of a run on one to four pods of a Kubernetes cluster with one CPU each,
+and their times on EKS, where every pod has a machine of its own and the input is in S3. What a run pays for being
+divided, without more cores, can be measured on one machine: `benchmarks/targets/scale_out.py` runs a target job on
+one process, and then with the same number of threads spread over that process and daemons of the same machine
+([below](#run-the-benchmarks)).
 
 ## Run the benchmarks
 

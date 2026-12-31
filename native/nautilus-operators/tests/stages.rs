@@ -98,7 +98,7 @@ impl World {
 
         // Neighbours are sometimes joined, and the order is any.
         let mut splits: Vec<Split> = vec![];
-        for split in source.splits(&Wanted::default()).unwrap() {
+        for split in source.outline(&Wanted::default()).unwrap() {
             match splits.last_mut().filter(|last| last.item == split.item) {
                 Some(last) if random.one_in(2) => last.blocks.extend(split.blocks),
                 _ => splits.push(split),
@@ -436,7 +436,7 @@ fn counts_of_rows_and_of_values_are_those_of_pyarrow() {
         ("key", Column::dense(i64::values(vec![0; 18]), 2)),
     ];
     let source = Memory::new(grid, 3, columns, Random(1));
-    let splits = source.splits(&Wanted::default()).unwrap();
+    let splits = source.outline(&Wanted::default()).unwrap();
     let world = World { source, splits, group_of_item: vec![0; 3].into(), groups: 1, filter: Some(is_kept()) };
     // On three processes each can have one of the three items, and then every cell is merged.
     for processes in [1, 3] {

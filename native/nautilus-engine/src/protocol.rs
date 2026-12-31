@@ -1,20 +1,22 @@
 //! What the processes of a run say to each other outside the data path: the controls of its start and of its end.
 //!
 //! Each is one [`Message`], sent as JSON in the text of a [`Control`]. Only the constants of a [`Job`] are not JSON:
-//! they travel beside it, in the bytes of the same control. On the connection between the calling process and one
-//! daemon the messages follow each other in this order:
+//! they travel beside it, in the bytes of the same control. On the connection between the calling process and one daemon
+//! the messages follow each other in this order:
 //!
 //! | Who | Says | When |
 //! |---|---|---|
 //! | caller | [`Message::Hello`] | it has dialed |
 //! | daemon | [`Message::Welcome`], or `Refuse` | at once |
-//! | caller | [`Message::Job`] | it has planned and dealt the splits |
-//! | daemon | [`Message::Ready`], or `Refuse` | it has planned the same, and is connected to every other daemon |
+//! | caller | [`Message::Job`] | every daemon takes part |
+//! | caller | [`Message::Deal`] | it has divided the run |
+//! | daemon | [`Message::Ready`], or `Refuse` | it has planned its part |
 //! | caller | [`Message::Go`] | every daemon is ready |
 //! | daemon | [`Message::Heartbeat`], repeated | its part of the run is under way |
 //! | daemon | [`Message::Finished`] | its part of the run is over, well or not |
 //!
-//! Between two daemons there is one message, [`Message::Peer`], the first on the connection. That a run fails
+//! Every other connection of a run begins with [`Message::Peer`]. What follows it are the payloads of the run or the
+//! words of the caches (`nautilus_cache`), and no message of this module. That a run fails
 //! (`nautilus_runtime::Peers::failed`), and that its outputs are complete (`nautilus_net::Links::end`), is said on
 //! the data path, because both must keep their place among the payloads.
 //!
@@ -22,13 +24,17 @@
 //! They are what two different versions say to each other before one refuses the other, and a message that the other
 //! cannot read would hide which versions they are.
 
+use std::sync::Arc;
+
+use bytes::Bytes;
 use nautilus_core::{Error, ErrorKind, Result};
 use nautilus_net::Control;
 use serde::{Deserialize, Serialize};
 
+use crate::deal::Deal;
 use crate::figures::Figures;
 
-/// The version of this engine. All processes of a run must have the same, because they must plan the same.
+/// The version of this engine. All processes of a run must have the same, because they must read a deal the same.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// One control. The module says who sends which, and when.
@@ -60,14 +66,22 @@ pub(crate) enum Message {
     },
     /// What the daemon is to run. The constants of the plan are in the bytes of the control.
     Job(Job),
-    /// The first control on a connection between two daemons: who dialed, and for which run.
+    /// The first control on every other connection of a run: who dialed, and what for.
     Peer {
         /// As in [`Message::Hello`].
         run: String,
         /// The process that dialed, counted as in [`Job::process`].
         process: usize,
+        /// Whether the connection is for the caches of the two, and not for the run.
+        cache: bool,
     },
-    /// The daemon can run its part: it has the same splits, enough memory and a connection to every other daemon.
+    /// How the run is divided. All daemons get the same.
+    Deal {
+        deal: Deal,
+        /// The version of each object that the caller has met, which every process must read.
+        versions: Vec<(Arc<str>, Arc<str>)>,
+    },
+    /// The daemon can run its part: it has a plan, enough memory and a connection to every other daemon.
     Ready,
     /// The daemon does not take part. The caller fails with this error, the daemon's name in front.
     Refuse {
@@ -99,12 +113,8 @@ pub(crate) struct Job {
     pub(crate) process: usize,
     /// The name of every process, in their order: for messages and for the figures.
     pub(crate) names: Vec<String>,
-    /// `Leader::number` of the leader by which the caller has ordered the splits.
-    pub(crate) leader: Option<usize>,
-    /// Per process the first rank of its splits and the rank after its last, in the caller's order.
-    pub(crate) deal: Vec<(u64, u64)>,
-    /// `deal::digest` of the caller's plan, in hexadecimal digits.
-    pub(crate) digest: String,
+    /// The compute threads of every process, by which the caller deals the parts.
+    pub(crate) threads: Vec<usize>,
     /// Per daemon the host and the port of its data listener, in the order of the processes from 1 on.
     pub(crate) roster: Vec<(String, u16)>,
     /// The number of the caller's `Tier`, so that every process records as much.
@@ -120,7 +130,7 @@ impl Message {
     pub(crate) fn control(&self) -> Control {
         // Texts, numbers and lists of them: nothing in a message that JSON cannot hold.
         let text = serde_json::to_string(self).expect("a message is numbers and texts");
-        Control { text, bytes: vec![] }
+        Control { text, bytes: Bytes::new() }
     }
 
     /// Reads the message of a control that `peer` sent. An error of kind `Internal` if it is none: only another
@@ -144,6 +154,7 @@ impl Message {
             Message::Welcome { .. } => "welcome",
             Message::Job(_) => "job",
             Message::Peer { .. } => "peer",
+            Message::Deal { .. } => "deal",
             Message::Ready => "ready",
             Message::Refuse { .. } => "refuse",
             Message::Go => "go",
@@ -175,35 +186,36 @@ fn kind_name(kind: ErrorKind) -> &'static str {
     KINDS.iter().find(|(known, _)| *known == kind).map_or("internal", |(_, name)| name)
 }
 
-/// Bytes as hexadecimal digits, for [`Job::digest`].
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use nautilus_runtime::Snapshot;
 
     use super::*;
+    use crate::deal::Part;
 
     fn job() -> Job {
         Job {
             run: "5f-1c".into(),
             process: 2,
             names: ["local", "worker-0@a", "worker-1@b"].map(String::from).to_vec(),
-            leader: Some(1),
-            deal: vec![(0, 4), (4, 4), (4, 9)],
-            digest: hex(&[0, 255, 16]),
+            threads: vec![8, 1, 4],
             roster: vec![("a".into(), 4100), ("b".into(), 4101)],
             tier: 3,
             events: 1024,
-            document: r#"{"version": 1, "nodes": []}"#.into(),
+            document: r#"{"version": 2, "nodes": []}"#.into(),
         }
     }
 
     #[test]
     fn every_message_is_read_as_it_was_written() {
         let figures = Figures::of(&Snapshot::default(), "worker-1@b");
+        let deal = Deal {
+            parts: vec![Part { item: 3, first: 8, count: 4, cost: 1 << 40 }],
+            ranges: vec![0..1, 1..1],
+            starts: vec![vec![0, 512, 700]],
+            groups: vec![12],
+            files: None,
+        };
         let messages = [
             Message::Hello { version: VERSION.into(), run: "5f-1c".into() },
             Message::Welcome {
@@ -215,7 +227,8 @@ mod tests {
                 port: 4101,
             },
             Message::Job(job()),
-            Message::Peer { run: "5f-1c".into(), process: 1 },
+            Message::Peer { run: "5f-1c".into(), process: 1, cache: true },
+            Message::Deal { deal, versions: vec![("s3://trips/01.parquet".into(), "9b2c".into())] },
             Message::Ready,
             Message::refuse(&Error::memory("the run needs at least 300 MB")),
             Message::Go,
@@ -231,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_text_that_is_no_message_names_who_sent_it() {
-        let control = Control { text: r#"{"launch": {}}"#.into(), bytes: vec![] };
+        let control = Control { text: r#"{"launch": {}}"#.into(), bytes: Bytes::new() };
         let error = Message::of(&control, "10.0.0.7:9000").unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
         assert!(error.message.starts_with("10.0.0.7:9000 sent a control"), "{error}");
@@ -248,10 +261,5 @@ mod tests {
             assert_eq!((error.kind, &*error.message), (kind, "why"));
         }
         assert_eq!(refused("a kind of a later version", String::new()).kind, ErrorKind::Internal);
-    }
-
-    #[test]
-    fn a_digest_is_two_digits_a_byte() {
-        assert_eq!(hex(&[0, 255, 16]), "00ff10");
     }
 }

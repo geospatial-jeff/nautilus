@@ -118,6 +118,17 @@ macro_rules! value_types {
                     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), size_of_val(&v[..])) }
                 })
             }
+            /// Writes 0 to `valid` for the cells that have one of the values in `missing`, which must have the same
+            /// type, and 1 for the others. Returns whether there is a 0. A NaN in `missing` is every NaN.
+            pub fn mark_missing(&self, missing: &Values<'_>, valid: &mut [u8]) -> bool {
+                valid.fill(1);
+                match (self, missing) {
+                    (Values::Bool(cells), Values::Bool(missing)) => mark(cells, missing, valid),
+                    $((Values::$variant(cells), Values::$variant(missing)) => mark(cells, missing, valid),)*
+                    (v, m) => panic!("{} marks nothing in {}", m.value_type().name(), v.value_type().name()),
+                }
+                valid.contains(&0)
+            }
             /// Appends `more`, which must have the same type.
             pub fn extend(&mut self, more: &Values<'_>) {
                 match (self, more) {
@@ -152,6 +163,19 @@ macro_rules! value_types {
         })*
     };
 }
+
+fn mark<T: Copy + PartialEq>(cells: &[T], missing: &[T], valid: &mut [u8]) {
+    for value in missing {
+        // Only a NaN is unequal to itself.
+        #[allow(clippy::eq_op)]
+        if value == value {
+            valid.iter_mut().zip(cells).for_each(|(valid, cell)| *valid &= (cell != value) as u8);
+        } else {
+            valid.iter_mut().zip(cells).for_each(|(valid, cell)| *valid &= (cell == cell) as u8);
+        }
+    }
+}
+
 value_types! {
     Int8 i8, Int8Type, "int8";
     Int16 i16, Int16Type, "int16";
@@ -163,6 +187,51 @@ value_types! {
     UInt64 u64, UInt64Type, "uint64";
     Float32 f32, Float32Type, "float32";
     Float64 f64, Float64Type, "float64";
+}
+
+/// A number or a bool as a header, a document or a plan writes it, before it is known which type its cells have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum Scalar {
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+}
+
+impl Scalar {
+    /// Reads a number written as text, NaN and infinities included.
+    pub fn parse(text: &str) -> Option<Scalar> {
+        text.parse().map(Scalar::Int).ok().or_else(|| text.parse().map(Scalar::Float).ok())
+    }
+}
+
+impl ValueType {
+    /// One cell with this value; `None` if no cell of the type can have it. A float takes the nearest value it has, and
+    /// 0 and 1 are false and true, as files write them.
+    pub fn cell(self, value: Scalar) -> Option<Values<'static>> {
+        let float = match value {
+            Scalar::Bool(_) => None,
+            Scalar::Int(value) => Some(value as f64),
+            Scalar::Float(value) => Some(value),
+        };
+        let int = match value {
+            Scalar::Int(value) => Some(value),
+            Scalar::Float(value) if value.fract() == 0.0 && value.abs() < 1e18 => Some(value as i128),
+            _ => None,
+        };
+        macro_rules! int {
+            ($($variant:ident $native:ty),*) => {
+                match (self, value) {
+                    (ValueType::Bool, Scalar::Bool(value)) => Values::Bool(vec![value as u8].into()),
+                    (ValueType::Bool, _) => Values::Bool(vec![u8::try_from(int?).ok().filter(|bit| *bit < 2)?].into()),
+                    (ValueType::Float32, _) => Values::Float32(vec![float? as f32].into()),
+                    (ValueType::Float64, _) => Values::Float64(vec![float?].into()),
+                    $((ValueType::$variant, _) => Values::$variant(vec![<$native>::try_from(int?).ok()?].into()),)*
+                }
+            };
+        }
+        Some(int!(Int8 i8, Int16 i16, Int32 i32, Int64 i64, UInt8 u8, UInt16 u16, UInt32 u32, UInt64 u64))
+    }
 }
 
 /// A Rust type that a cell can have, for code that is generic over it.
@@ -200,5 +269,40 @@ impl<'a> Column<'a> {
     pub fn slice(&self, range: std::ops::Range<usize>) -> Column<'_> {
         let valid = self.valid.as_ref().map(|valid| Cow::Borrowed(&valid[range.clone()]));
         Column { values: self.values.slice(range), valid, repeat: self.repeat }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_has_a_value_only_if_its_type_can_hold_it() {
+        let cell =
+            |of: ValueType, text: &str| of.cell(Scalar::parse(text).unwrap()).map(|cell| cell.as_bytes().to_vec());
+        assert_eq!(cell(ValueType::UInt8, "255.0"), Some(vec![255]));
+        assert_eq!(cell(ValueType::Int16, "-9999"), Some((-9999i16).to_le_bytes().to_vec()));
+        assert_eq!(cell(ValueType::UInt64, "18446744073709551615"), Some(vec![255; 8]));
+        assert_eq!(cell(ValueType::Float32, "-3.4028234663852886e+38"), Some(f32::MIN.to_le_bytes().to_vec()));
+        for (of, text) in [
+            (ValueType::UInt8, "256"),
+            (ValueType::UInt16, "-9999"),
+            (ValueType::UInt16, "nan"),
+            (ValueType::UInt8, "0.5"),
+            (ValueType::Bool, "2"),
+        ] {
+            assert_eq!(cell(of, text), None, "{text}");
+        }
+        assert_eq!(Scalar::parse("none"), None);
+    }
+
+    #[test]
+    fn a_cell_is_missing_if_it_has_any_of_the_values() {
+        let mut valid = [9; 4];
+        let cells = Values::Float32(vec![1.0, f32::NAN, 0.0, 3.0].into());
+        assert!(cells.mark_missing(&Values::Float32(vec![f32::NAN, 3.0].into()), &mut valid));
+        assert_eq!(valid, [1, 0, 1, 0]);
+        assert!(!cells.mark_missing(&Values::Float32(vec![7.0].into()), &mut valid));
+        assert_eq!(valid, [1; 4]);
     }
 }

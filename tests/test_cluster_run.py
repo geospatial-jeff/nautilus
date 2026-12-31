@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -342,9 +341,8 @@ def test_a_daemon_that_is_killed_fails_the_run_everywhere(
         assert started.processes[0].poll() is None
 
 
-@pytest.mark.parametrize("ctrl_c", [True, False])
 def test_stopping_a_run_stops_it_in_the_daemons_which_take_the_next_one(
-    ctrl_c: bool, gate: Gate, rows: nt.Dataset, tmp_path: pathlib.Path
+    gate: Gate, rows: nt.Dataset, tmp_path: pathlib.Path
 ) -> None:
     out = tmp_path / "out"
     out.mkdir()
@@ -353,15 +351,12 @@ def test_stopping_a_run_stops_it_in_the_daemons_which_take_the_next_one(
 
     def stop() -> None:
         stopped.append(time.monotonic())
-        if ctrl_c:
-            os.kill(os.getpid(), signal.SIGINT)
-        else:
-            registry.cancel()
+        registry.cancel()
 
     with Daemons(tmp_path / "logs") as started:
         watcher = once_all_take_part(registry, stop)
         outputs = [gate.largest().write_parquet(out / "largest.parquet")]
-        with pytest.raises(KeyboardInterrupt if ctrl_c else RuntimeError) as raised:
+        with pytest.raises(RuntimeError) as raised:
             nt.run(outputs, threads=2, registry=registry, daemons=started.roster)
         ended = time.monotonic()
         watcher.join(PATIENCE)

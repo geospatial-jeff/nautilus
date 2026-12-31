@@ -68,7 +68,7 @@ def test_arrays_must_fit_together(tmp_path: pathlib.Path) -> None:
         from_arrays(tmp_path / "c", {"a": np.zeros((2, 2), complex)}, dimensions=("y", "x"))
 
 
-@pytest.mark.parametrize("kind", ["uint8", "uint16"])
+@pytest.mark.parametrize("kind", ["uint8", "uint16", "int16", "int64", "float32", "float64"])
 @pytest.mark.parametrize("shape", [(16, 16), (5, 7), (40, 33)])
 def test_an_image_has_its_pixels(tmp_path: pathlib.Path, kind: str, shape: tuple[int, int]) -> None:
     pixels = np.random.default_rng(1).integers(0, 200, shape).astype(kind)
@@ -76,14 +76,16 @@ def test_an_image_has_its_pixels(tmp_path: pathlib.Path, kind: str, shape: tuple
     with rasterio.open(tmp_path / "a.tif") as image:
         assert np.array_equal(image.read(1), pixels)
         assert (image.nodata, image.dtypes) == (7, (kind,))
+    with pytest.raises(ValueError, match="b.tif: expected an image with two dimensions"):
+        write_tiff(tmp_path / "b.tif", pixels[0])
 
 
 def test_images_become_rows(tmp_path: pathlib.Path) -> None:
     red = [np.full((20, 20), 3, np.uint16), np.full((20, 20), 5, np.uint16)]
     red[1][0, :4] = 0
-    scenes = {"month": ["2023-05", "2023-06"], "red": red}
-    rows = from_images(tmp_path, scenes, bands=["red"], missing=0)
+    items = {"month": ["2023-05", "2023-06"], "red": red}
+    rows = from_images(tmp_path, items, bands=["red"], missing=0)
     found = rows.group_by("month").agg(n=col("red").count(), rows=count(), top=col("red").max())
     top = pa.array([3, 5], pa.uint16())
-    expected = batch(month=scenes["month"], n=[400, 396], rows=[400, 400], top=top)
+    expected = batch(month=items["month"], n=[400, 396], rows=[400, 400], top=top)
     assert_same_values(found.run(), [expected])

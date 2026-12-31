@@ -78,7 +78,7 @@ def test_build_report_and_json() -> None:
     assert (found.summary.splits_done, found.summary.splits_total) == (2, 4)
     doc = json.loads(found.to_json())
     assert doc == found.to_dict()
-    assert doc["schema_version"] == 5 and doc["catalog_version"] == 3
+    assert doc["schema_version"] == 5 and doc["catalog_version"] == 4
     assert doc["status"] == "running" and doc["events_dropped"] == 0
     assert doc["nautilus_version"] == nt.__version__
     assert doc["meta"]["ended_at_micros"] == 1_100

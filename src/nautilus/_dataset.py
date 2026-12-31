@@ -40,12 +40,13 @@ from nautilus._expr import (
     type_of_aggregate,
 )
 from nautilus._result import RunResult
+from nautilus._sources import Band, ImageSource
 from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
 
 if TYPE_CHECKING:
     from nautilus.telemetry.report import Sink
 
-_VERSION = 1
+_VERSION = 2
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
 
 
@@ -67,7 +68,7 @@ class _Column:
     type: str | None = None
     #: The place of a dimension among the dimensions of the source.
     dimension: int | None = None
-    #: One value per row of the table that ``read_cog`` was given. Such a column may be a key whatever its type.
+    #: One value per row of ``ImageSource.items()``. Such a column may be a key whatever its type.
     is_constant_in_a_split: bool = False
     raster: _native.Raster | None = None
 
@@ -76,7 +77,7 @@ class _Column:
 class Dataset:
     """A table with one row per cell, described and not computed.
 
-    ``read_parquet``, ``read_zarr`` and ``read_cog`` make one; do not construct it directly. Every verb returns a new
+    ``read_parquet``, ``read_zarr`` and ``read_geotiff`` make one; do not construct it directly. Every verb returns a new
     one and opens no file. A mistake raises ``ValueError`` or ``TypeError`` at the verb if it can be seen without a file,
     and otherwise, as ``run`` says, when the plan is run or explained, before any data is read.
     """
@@ -196,8 +197,8 @@ class Dataset:
 
         Rows with a missing key are left out. These can be keys, together:
 
-        - any number of columns of the table that ``read_cog`` was given, of any type, and the coordinate along which
-          a Zarr array is read, usually time, if it has one value per chunk;
+        - any number of columns of ``ImageSource.items()``, of any type, and the coordinate along which a Zarr array is
+          read, usually time, if it has one value per chunk;
         - beside them, either one key that changes from cell to cell, or all other dimensions together, such as
           ``"y", "x"``, which gives one value per pixel for ``write_zarr``.
 
@@ -238,8 +239,8 @@ class Dataset:
         The coordinates of the other dimensions are not written.
 
         A missing value is written as NaN, and is an error in an array of integers: cast the column to a float before
-        its ``max``, for example. A window of images must begin at the corner of a tile; if it does not, ``run`` raises
-        ``NotImplementedError`` and names the nearest one.
+        its ``max``, for example. A window of images must begin at the corner of a block, the smallest ground that is made
+        of whole tiles in every image; if it does not, ``run`` raises ``NotImplementedError`` and names the nearest one.
         """
         with _naming("write_zarr"):
             if self._verb != "group_by":
@@ -416,7 +417,10 @@ class Output:
 
 
 def read_parquet(path: str | os.PathLike[str]) -> Dataset:
-    """The rows of a local Parquet file, or of all ``*.parquet`` files of a directory, as one table.
+    """The rows of a Parquet file, or of all ``*.parquet`` files of a directory, as one table.
+
+    ``path`` is a local path, or the ``s3://bucket/name`` address of an object or of a folder in a bucket. A bucket is
+    reached as the ``AWS_`` variables of the process say; "Inputs and outputs" in the deployment guide lists them.
 
     The files of a directory must have the same columns, in the same order and of the same types. Folders inside it
     are not read. A null is a missing cell. Only columns of numbers and bools can be used, stored without compression or
@@ -446,61 +450,85 @@ def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) ->
     return Dataset("read_zarr", arguments)
 
 
-def read_cog(scenes: Any, *, bands: Sequence[str], window: Window, align_to: str) -> Dataset:
-    """The pixels of a stack of Cloud-Optimized GeoTIFFs: a row per scene and pixel of ``window``.
+def read_geotiff(source: ImageSource, *, window: Window) -> Dataset:
+    """The pixels of GeoTIFFs that show the same ground: a row per item of ``source`` and pixel of ``window``.
 
-    ``scenes`` is a ``pyarrow.Table``, or anything that ``pyarrow.table`` takes, with a row per scene. Its columns
-    named in ``bands`` hold the addresses of one image each, a path or an ``http://`` or ``https://`` URL, and become
-    columns of pixels. The other columns, such as the month of a scene, have one value for all its pixels and can only
-    be keys.
+    ``source`` says which images there are and which bands to take from them. ``Sentinel2`` is one; for other images
+    write a class with the two methods of ``ImageSource``. They are called once, here.
 
-    ``window`` counts pixels of the band ``align_to``. A band of lower resolution is repeated onto that grid; its
-    pixels must be a whole number of times as large. The dimensions are ``y`` and ``x``.
+    ``window`` counts pixels of the finest band. A coarser band is repeated onto that grid; its pixels must be a whole
+    number of times as large. The dimensions are ``y`` and ``x``.
 
     All images must show the same ground, because the window is counted from the corner of each. Those that say in their
-    headers that they lie elsewhere, or in another coordinate system, are refused: give the scenes of each place a
-    ``read_cog`` and a run of their own. An image that does not say where it lies is taken to lie where the others do.
+    headers that they lie elsewhere, or in another coordinate system, are refused: give the items of each place a
+    ``read_geotiff`` and a run of their own. An image that does not say where it lies is taken to lie where the others do.
 
-    A pixel is missing where the file holds its nodata value. A mask that is stored instead is refused, in the image or in
-    a file beside it (``x.tif.msk``); such a file beside an image on a server is not noticed, and its pixels count as
-    values. The numbers are those that are stored: a scale or an offset that the file declares is not applied.
+    A pixel is missing where the file holds its nodata value, or the ``missing`` of the band. A mask that is stored in the
+    file is refused. One in a file of its own (``x.tif.msk``) is not looked for, and the pixels under it count as values.
+    A scale or an offset that the file declares is not applied; ``Band`` can have them.
 
-    An image must have square tiles, one band of uint8 or uint16 and Deflate compression. What is refused raises
+    An image can have tiles or strips. Its samples must all have one type: bool, an integer of 8 to 64 bits, float32 or
+    float64. It can be compressed with Deflate, LZW, JPEG or Zstandard, or not at all. What is refused raises
     ``NotImplementedError`` when the plan is run. A mistake in the arguments raises ``ValueError`` or ``TypeError`` here.
     """
-    with _naming("read_cog"):
-        table = scenes if isinstance(scenes, pa.Table) else pa.table(scenes)
-        if isinstance(bands, str):
-            raise TypeError(f"bands is a list of columns, not {bands!r}")
-        if table.num_rows == 0:
-            raise ValueError("there are no scenes")
-        _refuse_twice([*table.column_names, "y", "x"])
-        _refuse_twice(bands)
-        for band in bands:
-            if band not in table.column_names:
-                known = ", ".join(table.column_names)
-                raise ValueError(f"bands: there is no column {band}; the columns are {known}")
-            addresses = table[band]
-            if not (pa.types.is_string(addresses.type) or pa.types.is_large_string(addresses.type)):
-                raise ValueError(f"bands: {band} is {addresses.type}; it must hold addresses")
-            if addresses.null_count:
-                raise ValueError(f"bands: {addresses.null_count} scenes have no address in {band}")
-        if align_to not in bands:
-            raise ValueError(
-                f"align_to: there is no band {align_to}; the bands are {', '.join(bands)}"
-            )
+    if not isinstance(source, ImageSource):
+        raise TypeError(
+            f"read_geotiff: expected an ImageSource, which has the methods items and bands, not {source!r}"
+        )
+    # Not inside `_naming`: what the user's own code raises stays as it is.
+    items, bands = source.items(), source.bands()
+    with _naming("read_geotiff"):
+        if not isinstance(items, pa.Table):
+            raise TypeError(f"items() returned no pyarrow.Table but {items!r}")
+        if not isinstance(bands, Mapping):
+            raise TypeError(f"bands() returned no mapping of names to bands but {bands!r}")
+        if items.num_rows == 0:
+            raise ValueError("there are no items")
+        if not bands:
+            raise ValueError("there are no bands")
+        _must_be_names([*bands])
+        _refuse_twice(items.column_names)
+        written, scaled = [], {}
+        for name, band in bands.items():
+            with _naming(name):
+                written.append({"name": name} | _of_band(band, items))
+                if (band.scale, band.offset) != (1, 0):
+                    stored = Expr({"column": name}).cast("float32")
+                    scaled[name] = stored * band.scale + band.offset
+        images = {band.image for band in bands.values()}
+        of_items = [name for name in items.column_names if name not in images]
+        _refuse_twice([*of_items, *bands, "y", "x"])
         if not isinstance(window, Window):
             raise TypeError(f"window: expected a nautilus.Window, not {window!r}")
         place = {side: operator.index(n) for side, n in dataclasses.asdict(window).items()}
         if min(place["row"], place["column"]) < 0 or min(place["height"], place["width"]) < 1:
             raise ValueError(f"{window} is no part of an image")
-    columns = {
-        name: _Column() if name in bands else _Column(_type_name(table[name].type), None, True)
-        for name in table.column_names
-    }
+    columns = {name: _Column(_type_name(items[name].type), None, True) for name in of_items}
+    columns |= {name: _Column() for name in bands}
     columns |= {name: _Column(dimension=at) for at, name in enumerate(("y", "x"))}
-    arguments = {"items": table, "bands": list(bands), "window": place, "align_to": align_to}
-    return Dataset("read_cog", arguments, None, columns, (place["height"], place["width"]))
+    arguments = {"items": items, "bands": written, "window": place}
+    pixels = Dataset("read_geotiff", arguments, None, columns, (place["height"], place["width"]))
+    return pixels._change("with_column", scaled) if scaled else pixels
+
+
+def _of_band(band: Band, items: pa.Table) -> dict[str, Any]:
+    """The arguments of a band in the plan document, except its name."""
+    if not isinstance(band, Band):
+        raise TypeError(f"expected a nautilus.Band, not {band!r}")
+    if band.image not in items.column_names:
+        known = ", ".join(items.column_names)
+        raise ValueError(f"the items have no column {band.image}; their columns are {known}")
+    addresses = items[band.image]
+    if not (pa.types.is_string(addresses.type) or pa.types.is_large_string(addresses.type)):
+        raise ValueError(f"the column {band.image} is {addresses.type}; it must hold addresses")
+    if addresses.null_count:
+        raise ValueError(f"{addresses.null_count} items have no address in {band.image}")
+    sample = operator.index(band.sample)
+    # A header has 16 bits for the number of samples.
+    if not 1 <= sample < 2**16:
+        raise ValueError(f"there is no sample {sample}; they are counted from 1")
+    missing = {} if band.missing is None else {"missing": literal(band.missing)}
+    return {"image": band.image, "sample": sample} | missing
 
 
 def raster(array: Any, *, missing: int | None = None) -> _native.Raster:
@@ -567,8 +595,9 @@ def run(
 ) -> RunResult:
     """Compute all outputs in one run and return its result when they are complete.
 
-    The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of a
-    ``read_`` function with equal arguments, which for ``read_cog`` means the same ``pyarrow.Table`` object.
+    The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of
+    ``read_parquet`` or ``read_zarr`` with equal arguments. Two calls of ``read_geotiff`` are two inputs, even with one
+    source, because a source such as ``Sentinel2`` makes a new table of items for each.
 
     ``threads`` is the number of threads that compute in this process; one per core if left out. ``memory`` is a limit
     on the whole of this process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
@@ -704,7 +733,7 @@ def plan(outputs: Sequence[Output]) -> dict[str, Any]:
 
     ``nodes`` holds the verbs in order, each with its arguments and the place of its input in the list, and ``outputs``
     what is written or collected. ``drop``, ``rename`` and ``with_column`` appear as the ``select`` that they are for the
-    engine. A table of scenes and a raster appear as a number, so plans that differ only in their contents are equal.
+    engine. The items of images and a raster appear as a number, so plans that differ only in their contents are equal.
     """
     document: dict[str, Any] = json.loads(_plan(outputs)[0])
     return document
@@ -853,7 +882,8 @@ def _cluster(
     return roster, cluster_secret(), tls_from_env()
 
 
-def _bytes(memory: int | str | None) -> int | None:
+def _bytes(memory: int | str | None, name: str = "memory") -> int | None:
+    """A size in bytes. ``name`` is that of the argument, for the message."""
     if not isinstance(memory, str):
         return memory
     for unit, size in _UNITS.items():
@@ -862,4 +892,4 @@ def _bytes(memory: int | str | None) -> int | None:
                 return int(float(memory.removesuffix(unit)) * size)
             except ValueError:
                 break
-    raise ValueError(f"memory must be bytes or text such as '2GB' or '512MiB', not {memory!r}")
+    raise ValueError(f"{name} must be bytes or text such as '2GB' or '512MiB', not {memory!r}")

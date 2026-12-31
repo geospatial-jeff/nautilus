@@ -1,16 +1,13 @@
 //! Divides a run among its processes.
 //!
-//! The calling process deals the ordered splits ([`deal`]) and tells every other process the ranges. Each process
-//! plans the whole run by itself and then cuts its plan down to its own range ([`cut`]). Where a group is merged, and
-//! by which instance, is never sent: every process works it out from the same splits and the same ranges.
+//! The calling process divides the run into parts before anybody has read more than the first headers, deals them
+//! ([`deal`]), and sends all processes the same [`Deal`]. Each of them then opens the items of its own parts alone.
+//! Where a group is merged and by which instance is not sent: every process works it out from the deal.
 //!
-//! What must hold for that:
-//!
-//! - **[`cut`] reads only the ordered splits, the groups of the outputs and the ranges.** Nothing that differs
-//!   between processes, such as their threads, may change a route or the number of a merger. Two processes that
-//!   disagree send the parts of one group to two places, and neither place ever has them all.
-//! - **[`digest`] covers what `cut` and the reductions read.** It is how a process whose inputs differ from the
-//!   caller's is refused before the first read, so what it leaves out can differ unnoticed.
+//! What must hold for that: **[`Deal::share`] reads only the deal and the groups of the outputs.** Nothing that differs
+//! between processes, such as their threads or the order in which each reads its own splits, may change a route or the
+//! number of a merger. Two processes that disagree send the parts of one group to two places, and neither place ever
+//! has them all.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -18,202 +15,97 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::DataType;
-use arrow::util::display::{ArrayFormatter, FormatOptions};
 use nautilus_core::physical::{HeldBy, KeyLayout, MergerSpec, PhysicalOutput, PhysicalPlan, Place, Route, Share};
-use nautilus_core::{Error, Result, Split};
+use nautilus_core::{BlockId, Error, Result, Split};
+use nautilus_parquet::Summary;
+use serde::{Deserialize, Serialize};
 
-use crate::order;
-use crate::planner::Planned;
-
-/// A digest of the ordered splits and of what the reductions make of them: the groups, the keys with their values,
-/// the expressions and the aggregates. Two processes with equal digests fold into states that mean the same, and
-/// [`cut`] gives them routes that agree.
-///
-/// It is taken of the plan of the whole run, before `cut`. Nothing that a process decides for itself is in it: not
-/// the instances, the sizes that follow from them, or the sinks. Nor are the cells, or what a source knows of its
-/// files beside the splits, such as a fill value: two processes that read different files of one layout are not
-/// told apart.
-pub fn digest(plan: &PhysicalPlan) -> [u8; 32] {
-    let mut digest = Digest::new();
-    digest.length(plan.wanted.columns.len());
-    plan.wanted.columns.iter().for_each(|name| digest.text(name));
-    let grid = plan.source.grid();
-    digest.length(grid.axes.len());
-    for axis in &grid.axes {
-        digest.length(axis.starts.len());
-        axis.starts.iter().for_each(|&start| digest.number(start));
-    }
-    digest.place(grid.item_axis);
-
-    digest.length(plan.splits.len());
-    for split in &plan.splits {
-        digest.number(u64::from(split.item));
-        digest.numbers(&split.blocks);
-        digest.length(split.reads.len());
-        for read in &split.reads {
-            digest.text(&read.object);
-            match &read.range {
-                Some(range) => [1, range.start, range.end].into_iter().for_each(|number| digest.number(number)),
-                None => digest.number(0),
-            }
-            digest.number(read.size);
-        }
-        digest.number(split.decoded_bytes);
-    }
-
-    digest.length(plan.outputs.len());
-    for output in &plan.outputs {
-        let spec = &output.reduction;
-        digest.text(&output.name);
-        // As text, because an expression has no other form that is the same in every process.
-        digest.text(&format!("{:?}", output.columns));
-        digest.number(u64::from(spec.groups));
-        digest.numbers(&spec.group_of_item);
-        digest.length(spec.group_keys.len());
-        for (name, values) in &spec.group_keys {
-            digest.text(name);
-            digest.values(values);
-        }
-        digest.length(spec.columns.len());
-        spec.columns.iter().for_each(|column| digest.text(column.name()));
-        digest.length(spec.keys.len());
-        for (name, layout) in &spec.keys {
-            digest.text(name);
-            digest.layout(layout);
-        }
-        digest.length(spec.aggregates.len());
-        for aggregate in &spec.aggregates {
-            digest.text(&aggregate.name);
-            digest.number(aggregate.function as u64);
-            digest.place(aggregate.column);
-            digest.text(aggregate.result.name());
-        }
-    }
-    digest.finish()
+/// What the calling process has decided about a run and every other must know: it is sent to each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deal {
+    /// The parts of the run, in the order in which they are dealt.
+    pub parts: Vec<Part>,
+    /// Per process the range of `parts` that it has.
+    pub ranges: Vec<Range<u64>>,
+    /// The borders of the blocks along each dimension, as the calling process found them.
+    pub(crate) starts: Vec<Vec<u64>>,
+    /// The groups of each output.
+    pub(crate) groups: Vec<u32>,
+    /// What the footers say, if the input is Parquet files.
+    pub(crate) files: Option<Summary>,
 }
 
-/// A hash of 256 bits that is the same in every process and on every machine, which the hashers of `std` do not
-/// promise. It is four hashes of 64 bits over the same numbers, each with constants of its own.
-///
-/// It tells apart plans that differ by accident. It is no defence against somebody who looks for two plans with one
-/// digest: whoever can send a job has the cluster secret, and needs no such plan.
-struct Digest {
-    hashes: [u64; 4],
-    /// How many numbers were taken in.
-    taken: u64,
+/// Neighbouring blocks of one item, which one process reads and folds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    /// The number of the item.
+    pub item: u32,
+    /// The first of the blocks.
+    pub first: BlockId,
+    /// How many there are.
+    pub count: u32,
+    /// What it costs to read and to hold, by which the parts are dealt. An estimate in bytes.
+    pub cost: u64,
 }
 
-/// Where each of the four hashes starts, what it is multiplied by, and how far it is rotated after each number.
-/// The factors are odd, so that no step loses a bit.
-const SEEDS: [u64; 4] = [0xCBF2_9CE4_8422_2325, 0x6C62_272E_07BB_0142, 0x27D4_EB2F_1656_67C5, 0x1656_67B1_9E37_79F9];
-const FACTORS: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0xFF51_AFD7_ED55_8CCD, 0xC4CE_B9FE_1A85_EC53];
-const ROTATIONS: [u32; 4] = [31, 27, 33, 29];
-
-impl Digest {
-    fn new() -> Digest {
-        Digest { hashes: SEEDS, taken: 0 }
+impl Part {
+    pub(crate) fn of(split: &Split) -> Part {
+        let (first, count) = (split.blocks[0], split.blocks.len() as u32);
+        Part { item: split.item, first, count, cost: split.cost() }
     }
 
-    fn number(&mut self, number: u64) {
-        self.taken += 1;
-        for ((hash, factor), rotation) in self.hashes.iter_mut().zip(FACTORS).zip(ROTATIONS) {
-            *hash = (*hash ^ number).wrapping_mul(factor).rotate_left(rotation);
-        }
-    }
-
-    /// A length, which goes before everything that has one, so that two lists never run into each other.
-    fn length(&mut self, length: usize) {
-        self.number(length as u64);
-    }
-
-    /// A place among others, or none.
-    fn place(&mut self, place: Option<usize>) {
-        self.number(place.map_or(u64::MAX, |place| place as u64));
-    }
-
-    fn numbers(&mut self, numbers: &[u32]) {
-        self.length(numbers.len());
-        numbers.iter().for_each(|&number| self.number(u64::from(number)));
-    }
-
-    fn text(&mut self, text: &str) {
-        self.length(text.len());
-        for bytes in text.as_bytes().chunks(8) {
-            let mut word = [0; 8];
-            word[..bytes.len()].copy_from_slice(bytes);
-            self.number(u64::from_le_bytes(word));
-        }
-    }
-
-    /// The values of a key, as the text that Arrow prints for each: equal values can lie in memory in more than one
-    /// way, with an offset or with spare bytes, and their text is the same.
-    fn values(&mut self, values: &ArrayRef) {
-        self.text(&values.data_type().to_string());
-        self.length(values.len());
-        let options = FormatOptions::default();
-        let formatter = ArrayFormatter::try_new(&**values, &options).ok();
-        for row in 0..values.len() {
-            let text = formatter.as_ref().and_then(|formatter| formatter.value(row).try_to_string().ok());
-            match text {
-                _ if values.is_null(row) => self.number(0),
-                Some(text) => {
-                    self.number(1);
-                    self.text(&text);
-                }
-                // A type or a value that Arrow cannot print: such keys are told apart by their type and number only.
-                None => self.number(2),
-            }
-        }
-    }
-
-    fn layout(&mut self, layout: &KeyLayout) {
-        match layout {
-            KeyLayout::Cell { dimension } => {
-                self.number(0);
-                self.length(*dimension);
-            }
-            KeyLayout::Axis { dimension, group, values } => {
-                self.number(1);
-                self.length(*dimension);
-                self.numbers(group);
-                self.values(values);
-            }
-            KeyLayout::Raster(labels) => {
-                self.number(2);
-                labels.shape.iter().for_each(|&cells| self.length(cells));
-                self.numbers(&labels.rows);
-                self.numbers(&labels.ends);
-                self.numbers(&labels.groups);
-                self.values(&labels.values);
-            }
-            KeyLayout::Range { column, low, len, value_type } => {
-                self.number(3);
-                self.length(*column);
-                self.number(*low as u64);
-                self.number(u64::from(*len));
-                self.text(value_type.name());
-            }
-        }
-    }
-
-    fn finish(self) -> [u8; 32] {
-        let mut digest = [0; 32];
-        for (hash, bytes) in self.hashes.into_iter().zip(digest.chunks_mut(8)) {
-            // A step changes the bits above the one that differs far more than those below it. Mixed once more,
-            // every bit of a hash depends on the numbers that came last as it does on the first.
-            let mut mixed = hash ^ self.taken;
-            mixed = (mixed ^ (mixed >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            mixed = (mixed ^ (mixed >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-            bytes.copy_from_slice(&(mixed ^ (mixed >> 33)).to_le_bytes());
-        }
-        digest
+    /// The same blocks as a split without reads.
+    fn split(&self) -> Split {
+        let blocks = (self.first..self.first + self.count).collect();
+        Split { item: self.item, blocks, reads: vec![], decoded_bytes: self.cost }
     }
 }
 
-/// Deals the splits, given in rank order, to processes with these weights, which are their threads. Every process
-/// gets a range of ranks, in the order of the weights, and together the ranges cover all splits. What the splits of
-/// a range cost ([`Split::cost`]) is in proportion to its weight as nearly as the ends of the splits allow, so a range
-/// may be empty.
+impl Deal {
+    /// The parts of a process as splits without reads.
+    pub(crate) fn of_process(&self, process: usize) -> Vec<Split> {
+        let range = &self.ranges[process];
+        self.parts[range.start as usize..range.end as usize].iter().map(Part::split).collect()
+    }
+
+    /// An error of kind `Internal` unless the ranges divide the parts and every part has blocks of the source.
+    pub(crate) fn check(&self, process: usize, items: usize, blocks: u32) -> Result<()> {
+        let ranges = &self.ranges;
+        let divides = ranges.first().is_some_and(|first| first.start == 0)
+            && ranges.iter().all(|range| range.start <= range.end)
+            && ranges.windows(2).all(|pair| pair[0].end == pair[1].start)
+            && ranges.last().is_some_and(|last| last.end == self.parts.len() as u64);
+        let exists = |part: &Part| {
+            let end = part.first.checked_add(part.count);
+            (part.item as usize) < items && part.count > 0 && end.is_some_and(|end| end <= blocks)
+        };
+        if divides && process < ranges.len() && self.parts.iter().all(exists) {
+            return Ok(());
+        }
+        let parts = self.parts.len();
+        Err(Error::internal(format!("process {process} with the ranges {ranges:?} of {parts} parts")))
+    }
+
+    /// Which part of the run process `process` has, for a run on several. The rules:
+    ///
+    /// - A group in one place of an output is *contributed to* by every process whose range has a part of the group
+    ///   that adds to the place: any part of the group if the scan holds the state, a part with the block if owners
+    ///   do.
+    /// - With one contributor the group is finished there ([`Route::Here`]). With several, one of them is its home:
+    ///   the contributor at index `(group + place index) % contributors`, counted in rising order of the processes, so
+    ///   that the homes spread over them. Every contributor has the route to the home's merger.
+    /// - A process has one merger per output and place with a group whose home it is, in the order of the outputs and
+    ///   then of the places.
+    pub(crate) fn share(&self, outputs: &[PhysicalOutput], blocks: u32, process: usize) -> Share {
+        let parts: Vec<_> = self.parts.iter().map(Part::split).collect();
+        let (routes, mergers) = homes(outputs, &parts, blocks, &self.ranges, process);
+        Share { process, processes: self.ranges.len(), routes, mergers }
+    }
+}
+
+/// Deals splits, in their order, to processes with these weights, which are their threads. Every process gets a range
+/// of them, in the order of the weights, and together the ranges cover all. What the splits of a range cost
+/// ([`Split::cost`]) is in proportion to its weight as nearly as the ends of the splits allow, so a range may be empty.
 pub fn deal(splits: &[Split], weights: &[usize]) -> Vec<Range<u64>> {
     // What the splits below each rank cost together. A split that costs nothing counts as one byte, so that splits
     // without reads are dealt by their number.
@@ -239,52 +131,13 @@ pub fn deal(splits: &[Split], weights: &[usize]) -> Vec<Range<u64>> {
     ranges
 }
 
-/// Makes a plan of the whole run into the plan of process `process`, whose range of the splits is `deal[process]`:
-/// it keeps the splits of that range, sets the closing ranks and the state that the reader pays for by them alone,
-/// and sets `share`. The buffers stay as planned, because they do not depend on the splits.
-///
-/// The rules of the share:
-///
-/// - A group in one place of an output is *contributed to* by every process whose range has a split of the group
-///   that adds to the place: any split of the group if the scan holds the state, a split with the block if owners
-///   do.
-/// - With one contributor the group is finished there ([`Route::Here`]). With several, one of them is its home: the
-///   contributor at index `(group + place index) % contributors`, counted in rising order of the processes, so that
-///   the homes spread over them. Every contributor has the route to the home's merger.
-/// - A process has one merger per output and place with a group whose home it is, in the order of the outputs and
-///   then of the places.
-///
-/// An error of kind `Internal` if the ranges do not divide the splits or the plan is cut already.
-pub fn cut(planned: &mut Planned, deal: &[Range<u64>], process: usize) -> Result<()> {
-    let plan = &mut planned.physical;
-    let splits = plan.splits.len() as u64;
-    let divides = deal.first().is_some_and(|first| first.start == 0)
-        && deal.iter().all(|range| range.start <= range.end)
-        && deal.windows(2).all(|pair| pair[0].end == pair[1].start)
-        && deal.last().is_some_and(|last| last.end == splits);
-    if !divides || process >= deal.len() {
-        return Err(Error::internal(format!("process {process} with the ranges {deal:?} of {splits} splits")));
-    }
-    if plan.share.is_some() {
-        return Err(Error::internal("a plan that is one process's part of a run is cut again"));
-    }
-    let (routes, mergers) = homes(&plan.outputs, &plan.splits, planned.blocks, deal, process);
-    let own = deal[process].start as usize..deal[process].end as usize;
-    plan.splits.truncate(own.end);
-    drop(plan.splits.drain(..own.start));
-    order::close(&plan.splits, &mut plan.outputs, planned.blocks);
-    plan.state = nautilus_operators::state_costs(&plan.outputs, &plan.splits, plan.instances)?;
-    plan.share = Some(Share { process, processes: deal.len(), routes, mergers });
-    Ok(())
-}
-
 /// For a place and a group that no process has a split of.
 const NOBODY: u32 = u32::MAX;
 
 /// What [`Share::routes`] holds.
 type Routes = Vec<Vec<Arc<[Route]>>>;
 
-/// The routes of process `me` and its mergers, as [`Share`] has them. `splits` are those of the whole run.
+/// The routes of process `me` and its mergers, as [`Share`] has them. `splits` are the parts of the whole run.
 fn homes(
     outputs: &[PhysicalOutput],
     splits: &[Split],

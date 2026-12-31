@@ -16,5 +16,7 @@ benchmarks
 tests
 docs
 site
+# Terraform keeps its providers here, hundreds of MB that no image needs.
+infra
 *.md
 !README.md

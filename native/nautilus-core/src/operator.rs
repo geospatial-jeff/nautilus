@@ -6,7 +6,7 @@
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
-//! | scan | one per thread, no key | [`Payload::Split`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
+//! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
 //! | state | an owner per block, or one keeper | `Chunk` or `State` | [`Payload::Result`] on an advance |
 //! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
@@ -149,12 +149,14 @@ pub trait Encoder: Send {
     }
 }
 
-/// A split whose bytes have arrived.
+/// A block whose bytes have arrived. The others of its split may still be on their way.
 #[derive(Debug)]
-pub struct FetchedSplit {
-    /// What was asked for.
+pub struct FetchedBlock {
+    /// The split that it is a part of.
     pub split: Arc<Split>,
-    /// One entry per entry of [`Split::reads`].
+    /// Its place in [`Split::blocks`].
+    pub index: usize,
+    /// One entry per entry of [`Split::reads_of`] this block.
     pub bytes: Vec<Bytes>,
 }
 
@@ -162,7 +164,7 @@ pub struct FetchedSplit {
 #[derive(Debug)]
 #[allow(missing_docs)]
 pub enum Payload {
-    Split(FetchedSplit),
+    Block(FetchedBlock),
     Chunk {
         chunk: Chunk<'static>,
         /// Cells that the filter keeps, which the scan has counted; 0 if the run records nothing.
@@ -181,11 +183,11 @@ pub enum Payload {
 impl Payload {
     /// The rows that telemetry counts, without a look at the cells. What a row is changes on the way: a cell that the
     /// filter keeps, then an entry of the array of partial results, whether it holds anything or not, and last a row
-    /// of the result, or a cell if the result is an array. Those of a split are 0, because nobody knows them before it
+    /// of the result, or a cell if the result is an array. Those of a fetched block are 0, because nobody knows them before it
     /// is decoded.
     pub fn rows(&self) -> u64 {
         match self {
-            Payload::Split(_) | Payload::NoState { .. } => 0,
+            Payload::Block(_) | Payload::NoState { .. } => 0,
             Payload::Chunk { rows, .. } => *rows,
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
             Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
@@ -195,12 +197,12 @@ impl Payload {
         }
     }
 
-    /// The bytes that its cells take, compressed for a split and for a part that is written.
+    /// The bytes that its cells take, compressed for a fetched block and for a part that is written.
     pub fn bytes(&self) -> u64 {
         let of_column =
             |column: &Column<'_>| column.values.bytes() + column.valid.as_ref().map_or(0, |valid| valid.len() as u64);
         match self {
-            Payload::Split(fetched) => fetched.bytes.iter().map(|bytes| bytes.len() as u64).sum(),
+            Payload::Block(fetched) => fetched.bytes.iter().map(|bytes| bytes.len() as u64).sum(),
             Payload::Chunk { chunk, .. } => {
                 let selected = chunk.selected.as_ref().map_or(0, |selected| selected.len() as u64);
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()

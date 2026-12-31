@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{mix, operator, run};
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
-use nautilus_core::{Error, ErrorKind, Lease, Native, Out, Payload, Rank, Result, Split, Stage, State, To};
+use nautilus_core::{
+    Error, ErrorKind, FetchedBlock, Lease, Native, Out, Payload, Rank, Result, Split, Stage, State, To,
+};
 use nautilus_runtime::{Graph, Limits, allocator, memory};
 use nautilus_store::Store;
 
@@ -39,12 +42,12 @@ fn decoded_bytes(rank: u64) -> u64 {
 /// The scan decodes, the owners fold into arrays, and encoders get those. `fails_at` is a split that is damaged.
 fn graph(fails_at: Option<u64>) -> Graph {
     let scan = move |payload, out: &dyn Out| {
-        let Payload::Split(split) = payload else { panic!("{payload:?}") };
-        let rank = split.split.item as u64;
+        let Payload::Block(FetchedBlock { split, .. }) = payload else { panic!("{payload:?}") };
+        let rank = split.item as u64;
         if Some(rank) == fails_at {
             return Err(Error::data("a bad tile"));
         }
-        let cells = vec![rank as u8 | 1; split.split.decoded_bytes as usize];
+        let cells = vec![rank as u8 | 1; split.decoded_bytes as usize];
         let to = To::Instance { stage: 1, instance: rank as usize % OWNERS };
         out.send(to, 0, state((rank / SPLITS_PER_GROUP) as u32, cells, Lease::none()))
     };
@@ -85,7 +88,7 @@ fn graph(fails_at: Option<u64>) -> Graph {
         state: groups.map(|(opens, closes)| StateCost { opens, closes, bytes: (STATE * OWNERS) as u64 }).collect(),
         fixed_bytes: memory::resident_bytes(),
         outputs: vec![],
-        store: Store::new(1),
+        cache: Cache::alone(Store::new(1)),
         remote: None,
     }
 }

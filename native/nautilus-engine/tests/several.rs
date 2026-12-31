@@ -19,7 +19,7 @@ use common::cluster::{Daemons, Server};
 use common::{Files, Random, document, measurements, registry, tiff, zarr};
 use nautilus_core::plan::Constant;
 use nautilus_core::{ErrorKind, Result};
-use nautilus_engine::{Cluster, Options, Security, Status, explain_on, healthcheck, run_on};
+use nautilus_engine::{Cluster, Figures, Options, Security, Status, explain_on, healthcheck, run_on};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
@@ -32,7 +32,7 @@ type Rows = BTreeMap<Vec<i64>, Vec<f64>>;
 
 /// What the calling process may use.
 fn options() -> Options {
-    Options { threads: Some(2), memory: None }
+    Options { threads: Some(2), ..Options::default() }
 }
 
 /// The first `count` daemons as the other processes of a run.
@@ -150,7 +150,7 @@ impl Weather {
             {"read_zarr": {"path": self.folder.path().join("input.zarr")}},
             {"group_by": {"input": 0, "keys": keys, "aggregates": aggregates}}
         ]);
-        json!({"version": 1, "nodes": nodes, "outputs": [{"input": 1, "sink": sink}]}).to_string()
+        json!({"version": 2, "nodes": nodes, "outputs": [{"input": 1, "sink": sink}]}).to_string()
     }
 
     /// Per value of the keys the sum, the count and the mean of the cells, from a loop over all of them.
@@ -209,10 +209,10 @@ impl Scenes {
             {"name": "n", "function": "count"}
         ]);
         let nodes = json!([
-            {"read_cog": {"items": 0, "bands": ["red"], "align_to": "red", "window": window}},
+            {"read_geotiff": {"items": 0, "bands": common::bands(&["red"]), "window": window}},
             {"group_by": {"input": 0, "keys": ["month"], "aggregates": aggregates}}
         ]);
-        json!({"version": 1, "nodes": nodes, "outputs": [{"input": 1, "sink": sink}]}).to_string()
+        json!({"version": 2, "nodes": nodes, "outputs": [{"input": 1, "sink": sink}]}).to_string()
     }
 
     /// Whether a table is what [`Scenes::per_month`] must give.
@@ -296,6 +296,96 @@ fn images_from_a_server_give_the_same_file_on_three_processes() {
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 2, "only the two outputs are left");
 }
 
+/// The number in a field of the one event with this name that a process has recorded.
+fn number(figures: &Figures, event: &str, field: &str) -> u64 {
+    let mut events = figures.events.iter().filter(|recorded| recorded.name == event);
+    let (Some(recorded), None) = (events.next(), events.next()) else {
+        panic!("{} has not recorded {event} once", figures.node)
+    };
+    match recorded.fields.iter().find(|(name, _)| name == field) {
+        Some((_, nautilus_engine::figures::Field::Int(number))) => *number,
+        other => panic!("{event} of {} has {other:?} as {field}", figures.node),
+    }
+}
+
+#[test]
+fn every_process_records_when_it_is_connected_and_the_caller_when_its_connections_are_closed() {
+    let weather = Weather::new();
+    let daemons = Daemons::start(2);
+    let (cluster, record) = (daemons.cluster(), registry());
+    let document = weather.sums(&["month"], json!("collect"));
+    run_on(&document, &[], options(), &cluster, &record, &mut || false).unwrap();
+
+    let local = Figures::of(&record.snapshot(), "local");
+    let names: Vec<_> = local.events.iter().map(|event| &*event.name).filter(|name| name.starts_with("run.")).collect();
+    // The runtime records the plan when it starts, which is after every daemon is ready.
+    assert_eq!(names, ["run.connected", "run.ready", "run.planned", "run.closed"]);
+    assert_eq!(number(&local, "run.connected", "connections"), 2);
+    assert_eq!(number(&local, "run.closed", "finished"), 2, "both daemons have said that they have finished");
+    // The time to the plan counts from the beginning of the run to the start of the runtime, and both waits lie
+    // in it.
+    let (connected, ready) = (number(&local, "run.connected", "micros"), number(&local, "run.ready", "micros"));
+    assert!(connected + ready <= number(&local, "run.planned", "plan_micros"));
+    assert!(number(&local, "run.closed", "micros") < LONG.as_micros() as u64);
+
+    let others = cluster.figures.read();
+    assert_eq!(others.len(), 2);
+    for figures in &others {
+        // To the other daemon. The connection to the caller is the one on which the job came.
+        assert_eq!(number(figures, "run.connected", "connections"), 1, "{}", figures.node);
+        assert!(number(figures, "run.connected", "micros") < LONG.as_micros() as u64, "{}", figures.node);
+    }
+}
+
+/// The sum of a counter over the rows of a process, of all its labels or of one value.
+fn sum(figures: &Figures, name: &str, label: Option<&str>) -> u64 {
+    let all = figures.instances.iter().flat_map(|row| &row.counters).filter(|(found, ..)| found == name);
+    all.filter(|(_, labels, _)| label.is_none_or(|of| labels[0].1 == of)).map(|(.., value)| value).sum()
+}
+
+/// The plan, the calls of the stages, reading local files and the waits are all that the compute threads have time
+/// for, in every process of a run.
+#[test]
+fn the_times_of_every_process_add_up_to_its_wall_time() {
+    let scenes = Scenes::new(6);
+    let daemons = Daemons::start(2);
+    let document = Scenes::per_month(json!("collect"));
+    for others in [0, 2] {
+        let (cluster, record) = (first(&daemons, others), registry());
+        scenes.server.hold();
+        std::thread::scope(|scope| {
+            // Long beside all that is not timed.
+            let answering = scope.spawn(|| {
+                let start = Instant::now();
+                while scenes.server.held() == 0 && start.elapsed() < LONG {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                scenes.server.release();
+            });
+            run_on(&document, &scenes.constants, options(), &cluster, &record, &mut || false).unwrap();
+            answering.join().unwrap();
+        });
+        let mut all = vec![Figures::of(&record.snapshot(), "local")];
+        all.extend(cluster.figures.read());
+        assert_eq!(all.len(), others + 1);
+        for figures in &all {
+            let (wall, plan) = (sum(figures, "run.wall_micros", None), sum(figures, "run.plan_micros", None));
+            let had = figures.threads * (wall - plan);
+            let names = ["runtime.step_micros", "io.wait_micros", "runtime.idle_micros"];
+            let told: u64 = names.iter().map(|name| sum(figures, name, None)).sum();
+            let what = format!("{} of {}: {told} of {had}", figures.node, others + 1);
+            // A thread can start a moment before the plan counts as made, and it takes a moment to end.
+            assert!(told.abs_diff(had) <= had / 20 + 20_000, "{what}");
+            // The cells were held back for that long, and no thread had anything else to do.
+            assert!(sum(figures, "runtime.idle_micros", Some("store")) >= 400_000, "{what}");
+            assert!(sum(figures, "run.plan_micros", Some("store")) > 0, "{what}");
+            let waited = sum(figures, "run.plan_micros", Some("process"));
+            assert_eq!(waited > 0, others > 0, "{what}");
+        }
+    }
+}
+
 /// A probe connects and says nothing, and `explain` asks the daemons only what they bring.
 #[test]
 fn a_probe_and_an_explain_leave_the_daemons_free() {
@@ -318,18 +408,69 @@ fn a_probe_and_an_explain_leave_the_daemons_free() {
     assert!(!healthcheck(&roster[1].0, roster[1].1, patience), "a daemon that has stopped listens no more");
 }
 
-/// The daemon is the second process that plans, and the server gives it an image whose tiles lie elsewhere.
+/// What is read of an image, header or cells, crosses the network from the store once, whichever processes need it.
 #[test]
-fn a_daemon_that_reads_other_inputs_is_refused() {
-    let scenes = Scenes::new(1);
-    // Equal cells pack to far fewer bytes than the random ones of the first image.
-    scenes.server.put_later("0.tif", tiff(&vec![7; SIDE * SIDE], [SIDE; 2], TILE, 2));
-    let daemons = Daemons::start(1);
+fn the_processes_of_a_run_read_every_byte_from_the_store_once() {
+    // Fewer images than processes, as many, and more.
+    for count in [1, 3, 7] {
+        let scenes = Scenes::new(count);
+        let document = Scenes::per_month(json!("collect"));
+        let mut requests = vec![];
+        for others in [0, 2] {
+            let daemons = Daemons::start(others);
+            let tables =
+                run_on(&document, &scenes.constants, options(), &daemons.cluster(), &registry(), &mut || false);
+            scenes.check(tables.unwrap()[0].as_ref().unwrap(), &format!("{count} images"));
+            requests.push(scenes.server.take_requests());
+        }
+        assert_eq!(requests[1][0], count as u64, "headers");
+        assert_eq!(requests[1], requests[0], "{count} images on three processes and on one");
+    }
+}
+
+/// The daemons keep what they have read, and the caller does not outlive its run. A header is read again by every run,
+/// because its answer says whether the image is still the one that was kept.
+#[test]
+fn the_next_run_finds_what_the_daemons_have_kept_unless_the_image_was_replaced() {
+    let mut scenes = Scenes::new(7);
+    let daemons = Daemons::start(2);
     let document = Scenes::per_month(json!("collect"));
-    let run = run_on(&document, &scenes.constants, options(), &daemons.cluster(), &registry(), &mut || false);
-    let error = run.unwrap_err();
-    let differ = "worker-0@127.0.0.1: this process reads other inputs than the calling process: the splits differ";
-    assert_eq!((error.kind, &*error.message), (ErrorKind::Data, differ));
+    let run = |scenes: &Scenes, what: &str| {
+        let tables = run_when_free(&document, &scenes.constants, &daemons.cluster()).unwrap();
+        scenes.check(tables[0].as_ref().unwrap(), what);
+        scenes.server.take_requests()
+    };
+    let first = run(&scenes, "the first run");
+    let second = run(&scenes, "the second run");
+    assert_eq!(second[0], first[0]);
+    assert!(second[1] < first[1], "{second:?} requests after {first:?}");
+
+    // Every image shows something else at the same address.
+    let pixels = vec![7u16; SIDE * SIDE];
+    for scene in 0..7 {
+        scenes.server.put(&format!("{scene}.tif"), tiff(&pixels, [SIDE; 2], TILE, 2));
+    }
+    scenes.expected.values_mut().for_each(|of| of[0] = 7.0);
+    run(&scenes, "after the images were replaced");
+}
+
+/// Whichever process has the header to read, its error is that of the run, and the others end too.
+#[test]
+fn a_header_that_one_process_cannot_read_fails_the_run_with_its_address() {
+    let daemons = Daemons::start(2);
+    // Those that read the other headers are still at it when the third process has failed, or are not.
+    for (bad, delay) in (0..3).flat_map(|bad| [(bad, 0), (bad, 300)]) {
+        let scenes = Scenes::new(3);
+        scenes.server.remove(&format!("{bad}.tif"));
+        scenes.server.delay(Duration::from_millis(delay));
+        let document = Scenes::per_month(json!("collect"));
+        let run = || run_when_free(&document, &scenes.constants, &daemons.cluster());
+        let start = Instant::now();
+        let error = run().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io, "{error}");
+        assert!(error.message.contains(&format!("/{bad}.tif: ")), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{bad}: the others waited for {:?}", start.elapsed());
+    }
 }
 
 #[test]
@@ -338,7 +479,7 @@ fn a_daemon_with_too_little_memory_refuses_with_its_sizes() {
     let out = tempfile::tempdir().unwrap();
     let target = out.path().join("sums.parquet");
     let document = weather.sums(&["month"], json!({"write_parquet": {"path": target}}));
-    let small = Options { threads: Some(2), memory: Some(1 << 20) };
+    let small = Options { threads: Some(2), memory: Some(1 << 20), cache: None };
     let daemons = Daemons::with(&[options(), small], Security::default());
 
     let error = run_on(&document, &[], options(), &daemons.cluster(), &registry(), &mut || false).unwrap_err();

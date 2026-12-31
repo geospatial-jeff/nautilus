@@ -127,8 +127,8 @@ nautilus explain PIPELINE [options]
 | `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); plan for a run that is divided among them and this process |
 
 With `--daemons` the daemons must be running, because each is asked for its threads and its memory limit; they read
-nothing. The text then has a line per process with the splits that it would read, and the stages and the memory of
-this process.
+nothing. The text then has a line per process with its parts of the input and about how much there is to read in them,
+and the splits, the stages and the memory of this process.
 
 Example: `uv run nautilus explain jobs:write --memory 2GB`
 
@@ -150,9 +150,10 @@ nautilus worker [options]
 | `--healthcheck` | none | do not start a daemon: connect to the `HOST:PORT` of one within two seconds, and exit with `0` if it accepts and `1` if not. Sends no secret |
 | `--threads` | one per core | threads that compute in this process, in every run that it takes part in |
 | `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
+| `--cache` | an eighth of the memory limit | how much of `--memory` keeps what was read from distant stores, mostly for later runs; `0` keeps nothing |
 
-The defaults of `--listen` and `--bind` are all interfaces, on which a daemon refuses to listen without
-`NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is to reach need no secret: give them `127.0.0.1` as the host
+The defaults of `--listen` and `--bind` are `0.0.0.0`: every IPv4 address of the machine, and no IPv6 address. A daemon
+refuses to listen there without `NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is to reach need no secret: give them `127.0.0.1` as the host
 of `--listen`, and in `--advertise` and `--bind`.
 
 Ctrl-C stops the daemon, and fails the run that it takes part in.

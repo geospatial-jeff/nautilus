@@ -1,8 +1,11 @@
 """Inputs that look ordinary and that the engine could take for something else: masks beside the pixels, bytes in another
-order, images of other places, files without rows. Each gives the right result or is refused by name.
+order, images of other places, samples of other types, files without rows. Each gives the right result or is refused by
+name.
 """
 
+import dataclasses
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -40,10 +43,30 @@ def write_image(path: pathlib.Path, pixels: np.ndarray, **profile: Any) -> str:
     return str(path)
 
 
+@dataclasses.dataclass
+class Images:
+    """An ``ImageSource`` as a user would write it, for images with an item each."""
+
+    files: Mapping[str, list[str]]
+    named: Mapping[str, nt.Band]
+
+    def items(self) -> pa.Table:
+        first = next(iter(self.files.values()))
+        return pa.table({**self.files, "item": range(len(first))})
+
+    def bands(self) -> Mapping[str, nt.Band]:
+        return self.named
+
+
+def read(files: Mapping[str, list[str]], **bands: nt.Band) -> nt.Dataset:
+    """A window of ``SIDE`` x ``SIDE`` pixels. Without ``bands`` each column of files is one."""
+    source = Images(files, bands or {name: nt.Band(name) for name in files})
+    return nt.read_geotiff(source, window=nt.Window(0, 0, SIDE, SIDE))
+
+
 def pixels_per_field(image: str, labels: Any, missing: int | None = None) -> dict[int, int]:
-    """How many pixels of a window of ``SIDE`` x ``SIDE`` lie in each field."""
-    window = nt.Window(0, 0, SIDE, SIDE)
-    pixels = nt.read_cog({"red": [image]}, bands=["red"], window=window, align_to="red")
+    """How many pixels of the window lie in each field."""
+    pixels = read({"red": [image]})
     fields = pixels.select("red", field=nt.raster(labels, missing=missing)).group_by("field")
     counted = fields.agg(n=col("red").count()).collect().to_pylist()
     return {row["field"]: row["n"] for row in counted}
@@ -103,25 +126,77 @@ def test_a_raster_of_big_endian_integers(red: str, kind: str) -> None:
         nt.raster(memoryview(labels))
 
 
-def test_a_mask_in_a_file_beside_an_image_is_refused(tmp_path: pathlib.Path) -> None:
+def test_a_mask_in_the_file_of_an_image_is_refused(tmp_path: pathlib.Path) -> None:
     image = write_image(tmp_path / "red.tif", np.ones((SIDE, SIDE), "uint16"))
     labels = np.ones((SIDE, SIDE), "int32")
     assert pixels_per_field(image, labels) == {1: SIDE * SIDE}
-    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=False), rasterio.open(image, "r+") as file:
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.open(image, "r+") as file:
         file.write_mask(np.eye(SIDE) > 0)
-    assert (tmp_path / "red.tif.msk").exists()
-    with pytest.raises(NotImplementedError, match=r"^read_cog: .*red\.tif\.msk.*nodata value"):
+    assert [path.name for path in tmp_path.iterdir()] == ["red.tif"]
+    with pytest.raises(NotImplementedError, match=r"^read_geotiff: .*red\.tif: a mask .*nodata"):
         pixels_per_field(image, labels)
 
 
-def pixels_per_scene(scenes: dict[str, list[str]], align_to: str = "red") -> list[int]:
-    bands, first = list(scenes), next(iter(scenes.values()))
-    table = pa.table(scenes | {"scene": range(len(first))})
-    pixels = nt.read_cog(
-        table, bands=bands, window=nt.Window(0, 0, SIDE, SIDE), align_to=align_to
-    ).filter(col(bands[0]) + col(bands[-1]) > 0)
-    counted = pixels.group_by("scene").agg(n=nt.count()).collect().sort_by("scene")
+def pixels_per_item(files: dict[str, list[str]]) -> list[int]:
+    bands = list(files)
+    pixels = read(files).filter(col(bands[0]) + col(bands[-1]) > 0)
+    counted = pixels.group_by("item").agg(n=nt.count()).collect().sort_by("item")
     return counted["n"].to_pylist()
+
+
+KINDS = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64"]  # fmt: skip
+
+
+@pytest.mark.parametrize("interleave", ["pixel", "band"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_samples_of_every_type(tmp_path: pathlib.Path, kind: str, interleave: str) -> None:
+    """Two flights with three samples a pixel, of which two are read, in tiles and in strips."""
+    flights = np.random.default_rng(5).integers(0, 100, (2, 3, 40, 48)).astype(kind)
+    layouts = ({"tiled": True, "blockxsize": 16, "blockysize": 16}, {"blockysize": 7})
+    files = []
+    for number, (pixels, layout) in enumerate(zip(flights, layouts, strict=True)):
+        size = {"count": 3, "height": 40, "width": 48, "dtype": kind}
+        path = tmp_path / f"{number}.tif"
+        with rasterio.open(
+            path, "w", driver="GTiff", interleave=interleave, compress="deflate", **size, **layout
+        ) as file:
+            file.write(pixels)
+        files.append(str(path))
+    bands = {"first": nt.Band("image"), "last": nt.Band("image", sample=3, missing=7)}
+    first, last = col("first"), col("last")
+    found = read({"image": files}, **bands).group_by("item")
+    result = found.agg(first=first.sum(), last=last.sum(), n=last.count(), most=first.max())
+    seen = flights[:, :, :SIDE, :SIDE].astype("int64")
+    assert result.collect().sort_by("item").to_pylist() == [
+        {
+            "item": number,
+            "first": red.sum(),
+            "last": blue[blue != 7].sum(),
+            "n": (blue != 7).sum(),
+            "most": red.max(),
+        }
+        for number, (red, _, blue) in enumerate(seen)
+    ]
+
+
+def test_scale_and_offset_apply_to_stored_numbers_that_are_not_missing(
+    tmp_path: pathlib.Path,
+) -> None:
+    stored = np.random.default_rng(6).integers(0, 5, (SIDE, SIDE), dtype="uint16") * 1000
+    stored[:4] = 65535
+    image = write_image(tmp_path / "red.tif", stored, nodata=65535)
+    red = nt.Band("image", missing=0, scale=0.0001, offset=-0.1)
+    counted = read({"image": [image]}, red=red).group_by("item")
+    [row] = counted.agg(least=col("red").min(), n=col("red").count()).collect().to_pylist()
+    valid = (stored != 0) & (stored != 65535)
+    assert row["n"] == valid.sum()
+    assert row["least"] == pytest.approx(0, abs=1e-7), "1000 is the least that is stored"
+
+
+def test_a_sample_that_an_image_does_not_have_is_refused(red: str) -> None:
+    pixels = read({"image": [red]}, blue=nt.Band("image", sample=3))
+    with pytest.raises(ValueError, match=r"^read_geotiff: .*red\.tif: blue is sample 3"):
+        pixels.group_by("item").agg(n=nt.count()).collect()
 
 
 #: Another place: the transform and the coordinate system, and what the message says of it.
@@ -141,12 +216,12 @@ def test_images_of_different_places_are_refused(tmp_path: pathlib.Path, place: s
     there = write_image(tmp_path / "there.tif", ones, transform=transform, crs=f"EPSG:{system}")
     again = write_image(tmp_path / "again.tif", ones, transform=HERE, crs="EPSG:32613")
     nowhere = write_image(tmp_path / "nowhere.tif", ones)
-    # Beside a scene, and beside a band of the same scene.
-    for scenes in ({"red": [here, there]}, {"red": [nowhere, here], "nir": [again, there]}):
-        with pytest.raises(NotImplementedError, match=r"^read_cog: .*there\.tif") as raised:
-            pixels_per_scene(scenes)
+    # Beside another item, and beside a band of the same item.
+    for files in ({"red": [here, there]}, {"red": [nowhere, here], "nir": [again, there]}):
+        with pytest.raises(NotImplementedError, match=r"^read_geotiff: .*there\.tif") as raised:
+            pixels_per_item(files)
         assert message in str(raised.value) and "here.tif" in str(raised.value)
-    assert pixels_per_scene({"red": [here, nowhere, again]}) == [SIDE * SIDE] * 3
+    assert pixels_per_item({"red": [here, nowhere, again]}) == [SIDE * SIDE] * 3
 
 
 @pytest.mark.parametrize("point", [False, True])
@@ -156,7 +231,7 @@ def test_bands_of_other_resolutions_lie_on_the_same_ground(
     """Also if a file gives the middle of its first pixel, which differs with the size of the pixels."""
     tags = {"AREA_OR_POINT": "Point"} if point else {}
     files = {}
-    for name, step in (("red", 1), ("scl", 2)):
+    for name, step in (("red", 1), ("swir", 2)):
         side = SIDE // step
         path = tmp_path / f"{name}.tif"
         place = {
@@ -168,7 +243,7 @@ def test_bands_of_other_resolutions_lie_on_the_same_ground(
         with rasterio.open(path, "r+") as file:
             file.update_tags(**tags)
         files[name] = [str(path)]
-    assert pixels_per_scene(files) == [SIDE * SIDE]
+    assert pixels_per_item(files) == [SIDE * SIDE]
 
 
 def test_a_rotated_image_lies_where_its_matrix_says(tmp_path: pathlib.Path) -> None:
@@ -178,9 +253,9 @@ def test_a_rotated_image_lies_where_its_matrix_says(tmp_path: pathlib.Path) -> N
         write_image(tmp_path / f"{number}.tif", ones, transform=transform, crs="EPSG:32613")
         for number, transform in enumerate([turned, turned, HERE])
     ]
-    assert pixels_per_scene({"red": paths[:2]}) == [SIDE * SIDE] * 2
+    assert pixels_per_item({"red": paths[:2]}) == [SIDE * SIDE] * 2
     with pytest.raises(NotImplementedError, match="same ground"):
-        pixels_per_scene({"red": paths})
+        pixels_per_item({"red": paths})
 
 
 @pytest.mark.parametrize("kind", ["int16", "int32", "int64", "uint32", "uint64"])

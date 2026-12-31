@@ -20,21 +20,21 @@ field and week. Both results come from one pass over the images:
 import nautilus as nt
 from nautilus import col
 
-# `scenes` is a pyarrow.Table with a row per scene: its month, its week, and the addresses of its images.
-images = nt.read_cog(
-    scenes, bands=["red", "nir", "scl"], window=nt.Window(4096, 4096, 6144, 6144), align_to="red"
-)
+scenes = nt.Sentinel2(["S2B_14TPL_20230517_0_L2A", "S2A_14TPL_20230601_0_L2A"], bands=["red", "nir"])
+images = nt.read_geotiff(scenes, window=nt.Window(4096, 4096, 6144, 6144))
 red, nir = col("red").cast("float32"), col("nir").cast("float32")
-clear = images.filter(col("scl").is_in([4, 5, 6, 7, 11]))
-ndvi = clear.select(
-    "month", "week", "y", "x",
+ndvi = images.select(
+    "month", "iso_week", "y", "x",
     ndvi=(nir - red) / (nir + red),
     field=nt.raster(fields, missing=0),    # an array of integers in the shape of the window
 )
 monthly = ndvi.group_by("month", "y", "x").agg(greenest=col("ndvi").max())
-weekly = ndvi.group_by("week", "field").agg(mean=col("ndvi").mean(), pixels=col("ndvi").count())
+weekly = ndvi.group_by("iso_week", "field").agg(mean=col("ndvi").mean(), pixels=col("ndvi").count())
 nt.run([monthly.write_zarr("monthly.zarr"), weekly.write_parquet("weekly.parquet")], memory="2GB")
 ```
+
+`Sentinel2` knows where the public archive has the images. For another archive you write a class with two methods that
+says where its images are: [how to](docs/examples.md#read-images-of-another-archive).
 
 Tables and arrays are described in the same way, and a small result can come back as a `pyarrow.Table`:
 
@@ -104,10 +104,10 @@ A prototype, being built. **This is all that a computation can consist of today:
 
 | Step | What there is |
 |---|---|
-| Read | `read_cog`, `read_zarr` (format 3), `read_parquet` |
+| Read | `read_geotiff`, `read_zarr` (format 3), `read_parquet` |
 | Per cell | `filter` and `select` with `+ - * /`, comparisons, `& \| ~`, `is_in`, `cast` |
 | Per group | `group_by(...).agg(...)` with `sum`, `count`, `min`, `max`, `mean` |
-| Key | a column of the scenes, a dimension, a raster of labels, or one integer column whose values span at most 4,194,304 |
+| Key | a column of the table of scenes, a dimension, a raster of labels, or one integer column whose values span at most 4,194,304 |
 | Result | `write_zarr`, `write_parquet` or `collect`, each only after `group_by(...).agg(...)` |
 
 There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error before any data is

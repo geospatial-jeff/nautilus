@@ -17,7 +17,6 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use common::cluster::Daemons;
 use common::{Random, document, registry, tiff};
 
-/// Tiles of red and nir; those of scl are half as wide.
 const TILE: usize = 32;
 /// The images are 4 x 3 tiles, and the window leaves out the first row and the first and last column of tiles.
 const IMAGE: [usize; 2] = [4 * TILE, 3 * TILE + 6];
@@ -51,30 +50,23 @@ fn equals_a_loop_over_all_pixels() {
     // Scenes of both months in turns, so that the planned order is not the order of the list.
     let scenes: Vec<(&str, i64)> =
         vec![("2023-05", 18), ("2023-06", 22), ("2023-05", 22), ("2023-05", 18), ("2023-06", 23)];
-    let mut addresses = vec![vec![]; 3];
+    let mut addresses = vec![vec![]; 2];
     let mut monthly = BTreeMap::new();
     let mut weekly = BTreeMap::<(i64, i32), (f64, i64)>::new();
     for (scene, (month, week)) in scenes.iter().enumerate() {
-        let half = IMAGE.map(|cells| cells.div_ceil(2));
-        let mut image = |size: [usize; 2], end: u64| -> Vec<u16> {
-            (0..size[0] * size[1]).map(|_| random.below(end) as u16).collect()
-        };
+        let mut image = || -> Vec<u16> { (0..IMAGE[0] * IMAGE[1]).map(|_| random.below(40) as u16).collect() };
         // Small enough that both bands are 0 in some places.
-        let (red, nir, scl) = (image(IMAGE, 40), image(IMAGE, 40), image(half, 12));
-        for (band, (name, pixels, size, tile, bytes)) in
-            [("red", &red, IMAGE, TILE, 2), ("nir", &nir, IMAGE, TILE, 2), ("scl", &scl, half, TILE / 2, 1)]
-                .into_iter()
-                .enumerate()
-        {
+        let (red, nir) = (image(), image());
+        for (band, (name, pixels)) in [("red", &red), ("nir", &nir)].into_iter().enumerate() {
             let path = folder.path().join(format!("{scene}-{name}.tif"));
-            fs::write(&path, tiff(pixels, size, tile, bytes)).unwrap();
+            fs::write(&path, tiff(pixels, IMAGE, TILE, 2)).unwrap();
             addresses[band].push(path.to_str().unwrap().to_string());
         }
         let cells = monthly.entry(*month).or_insert_with(|| vec![(f32::NAN, 0u16); rows * columns]);
         for (at, cell) in cells.iter_mut().enumerate() {
             let (row, column) = (row_off + at / columns, col_off + at % columns);
             let (r, n) = (red[row * IMAGE[1] + column] as f32, nir[row * IMAGE[1] + column] as f32);
-            if r == 0. || n == 0. || ![4, 5, 6, 7, 11].contains(&scl[row / 2 * half[1] + column / 2]) {
+            if r == 0. || n == 0. {
                 continue;
             }
             let ndvi = (n - r) / (n + r);
@@ -90,7 +82,7 @@ fn equals_a_loop_over_all_pixels() {
     let weeks: ArrayRef = Arc::new(Int64Array::from_iter_values(scenes.iter().map(|scene| scene.1)));
     let years: ArrayRef = Arc::new(Int64Array::from(vec![2023; scenes.len()]));
     let mut table = vec![("month", months), ("iso_year", years), ("iso_week", weeks)];
-    for (name, addresses) in ["red", "nir", "scl"].into_iter().zip(addresses) {
+    for (name, addresses) in ["red", "nir"].into_iter().zip(addresses) {
         table.push((name, Arc::new(StringArray::from(addresses))));
     }
     let constants = [
@@ -105,11 +97,11 @@ fn equals_a_loop_over_all_pixels() {
         let out = tempfile::tempdir().unwrap();
         let (group, file) = (out.path().join("monthly.zarr"), out.path().join("weekly.parquet"));
         let mut plan = document("season");
-        plan["nodes"][0]["read_cog"]["window"] =
+        plan["nodes"][0]["read_geotiff"]["window"] =
             serde_json::json!({"row": row_off, "column": col_off, "height": rows, "width": columns});
         plan["outputs"][0]["sink"]["write_zarr"]["path"] = group.to_str().into();
         plan["outputs"][1]["sink"]["write_parquet"]["path"] = file.to_str().into();
-        let options = Options { threads: Some(threads), memory: None };
+        let options = Options { threads: Some(threads), ..Options::default() };
         let registry = registry();
         run_on(&plan.to_string(), &constants, options, &cluster, &registry, &mut || false).unwrap();
         let record = registry.snapshot();
@@ -124,9 +116,8 @@ fn equals_a_loop_over_all_pixels() {
             assert_eq!((last("memory.unreturned_bytes"), last("state.groups_open")), (0, 0));
             // The number of groups is per block for the months.
             let (months, cells) = (monthly.len() as u64, (rows * columns) as u64);
-            // The filter of both outputs is the same. That some pixels are in no field shows only in the groups.
-            let kept: u64 = monthly.values().flatten().map(|cell| cell.1 as u64).sum();
-            assert_eq!(of_outputs(&record, "scan", "output.rows_kept"), [kept; 2]);
+            // Both outputs get every row. A missing pixel and one that is in no field show only in the groups.
+            assert_eq!(of_outputs(&record, "scan", "output.rows_kept"), [read; 2]);
             assert_eq!(of_outputs(&record, "sink", "output.rows_written"), [months * cells, weekly.len() as u64]);
             let weeks = scenes.iter().map(|scene| scene.1).collect::<std::collections::BTreeSet<_>>().len() as u64;
             assert_eq!(of_outputs(&record, "state", "output.groups_closed"), [months * 4, weeks]);
@@ -140,7 +131,7 @@ fn equals_a_loop_over_all_pixels() {
             let expected = &monthly[name.as_str().unwrap()];
             for place in [[0, 0], [0, 1], [1, 0], [1, 1]] {
                 let largest = chunk(&group, "ndvi_max", month, place, TILE * TILE * 4);
-                let count = chunk(&group, "clear_count", month, place, TILE * TILE * 2);
+                let count = chunk(&group, "observations", month, place, TILE * TILE * 2);
                 for at in 0..TILE * TILE {
                     let cell = (place[0] * TILE + at / TILE) * columns + place[1] * TILE + at % TILE;
                     let largest = f32::from_le_bytes(largest[4 * at..][..4].try_into().unwrap());
@@ -161,7 +152,7 @@ fn equals_a_loop_over_all_pixels() {
                 let week = table["iso_week"].as_primitive::<Int64Type>().value(row);
                 let field = table["field_id"].as_primitive::<Int32Type>().value(row);
                 let mean = table["mean_ndvi"].as_primitive::<Float64Type>().value(row);
-                let count = table["n_clear"].as_primitive::<Int64Type>().value(row);
+                let count = table["pixels"].as_primitive::<Int64Type>().value(row);
                 assert!(found.insert((week, field), (mean, count)).is_none());
             }
         }
@@ -193,9 +184,9 @@ fn groups_are_in_rising_order_although_the_newest_scene_is_listed_first() {
 
     let group = folder.path().join("out.zarr");
     let plan = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "nodes": [
-            {"read_cog": {"items": 0, "bands": ["red"], "align_to": "red",
+            {"read_geotiff": {"items": 0, "bands": common::bands(&["red"]),
                 "window": {"row": 0, "column": 0, "height": TILE, "width": TILE}}},
             {"group_by": {"input": 0, "keys": ["year", "month", "y", "x"], "aggregates": [
                 {"name": "most", "function": "max", "value": {"column": "red"}},
@@ -203,7 +194,7 @@ fn groups_are_in_rising_order_although_the_newest_scene_is_listed_first() {
         ],
         "outputs": [{"input": 1, "sink": {"write_zarr": {"path": group}}}]
     });
-    let options = Options { threads: Some(4), memory: None };
+    let options = Options { threads: Some(4), ..Options::default() };
     run(&plan.to_string(), &[Constant::Table(table)], options, &registry(), &mut || false).unwrap();
 
     let metadata: serde_json::Value = serde_json::from_slice(&fs::read(group.join("zarr.json")).unwrap()).unwrap();

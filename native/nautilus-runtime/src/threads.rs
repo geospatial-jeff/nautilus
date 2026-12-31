@@ -5,15 +5,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{Builder, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
-use nautilus_core::telemetry::{InstanceRecorder, RunRecorder, Tier};
-use nautilus_core::{Error, FetchedSplit, Lease, Operator, Out, Payload, Rank, Result, Split, To};
-use nautilus_store::Store;
+use nautilus_core::telemetry::{InstanceRecorder, Origin, RunRecorder, Tier};
+use nautilus_core::{Error, FetchedBlock, Lease, Operator, Out, Payload, Rank, Result, Split, To};
 
 use crate::budget::{Budget, Credit};
 use crate::registry::Place;
@@ -34,13 +34,18 @@ enum Work {
         output: usize,
         payload: Payload,
     },
-    /// A split of local files, which the thread that decodes it reads: there is no wait to hide.
-    ReadLocal(Arc<Split>),
+    /// A block of local files, which the thread that decodes it reads: there is no wait to hide.
+    ReadLocal {
+        split: Arc<Split>,
+        index: usize,
+    },
     Advance(Rank),
 }
 
 struct Frame {
     work: Work,
+    /// Who put it in a queue.
+    origin: Origin,
     ticket: Arc<Ticket>,
 }
 
@@ -70,30 +75,41 @@ impl Drop for Ticket {
 
 /// A split whose requests are under way.
 ///
-/// If the store drops it instead of answering, the run fails. No ticket exists yet, so nobody else would miss the
-/// split, and the run would wait for it for ever.
+/// Each block goes to the scan as it arrives. If the cache drops this before the last one, the run fails: the split
+/// would count as finished with the ticket.
 struct Awaited {
     shared: Arc<Shared>,
-    split: Option<(Rank, Arc<Split>, Credit)>,
+    rank: Rank,
+    split: Arc<Split>,
+    /// Blocks that have not arrived.
+    left: usize,
+    /// Until the last block has it, or the run has failed.
+    ticket: Option<Arc<Ticket>>,
 }
 impl Awaited {
-    fn answer(mut self, bytes: Result<Vec<Bytes>>) {
-        let Some((rank, split, credit)) = self.split.take() else { return };
-        match bytes {
-            Ok(bytes) => {
-                let payload = Payload::Split(FetchedSplit { split, bytes });
-                self.shared.deliver(rank, Work::Data { output: 0, payload }, credit);
+    fn answer(&mut self, block: Result<(usize, Vec<Bytes>)>) {
+        match block {
+            Ok((index, bytes)) => {
+                self.left -= 1;
+                let ticket = if self.left == 0 { self.ticket.take() } else { self.ticket.clone() };
+                let Some(ticket) = ticket else { return };
+                let payload = Payload::Block(FetchedBlock { split: self.split.clone(), index, bytes });
+                self.shared.scan(Work::Data { output: 0, payload }, Origin::Store, ticket);
             }
             Err(error) => {
-                self.shared.fail_at(Place { phase: "read", split: Some(rank), ..Place::default() }, error);
+                // Only the first error counts, and none does once every block is there.
+                if self.ticket.take().is_some() {
+                    self.shared.fail_at(Place { phase: "read", split: Some(self.rank), ..Place::default() }, error);
+                }
             }
         }
     }
 }
 impl Drop for Awaited {
     fn drop(&mut self) {
-        if let Some((rank, ..)) = &self.split {
-            self.shared.fail(Error::internal(format!("the store has dropped the requests of split {rank}")));
+        if self.ticket.is_some() {
+            let rank = self.rank;
+            self.shared.fail(Error::internal(format!("the cache has dropped the reads of split {rank}")));
         }
     }
 }
@@ -112,12 +128,46 @@ struct StageQueues {
     shared: Option<Mutex<VecDeque<Frame>>>,
 }
 
-/// An instance that has a frame waiting, or `None` for a thread to end.
-type Turn = Option<(usize, usize)>;
+/// The instances that have a frame waiting, and the threads' way to them: a thread takes an instance of the last
+/// stage that has one.
+struct Ready {
+    /// Per stage, the instances that wait for a thread, in the order in which they began to.
+    waiting: Vec<(Sender<usize>, Receiver<usize>)>,
+    /// `true` once for every instance in `waiting`, sent after the instance is there, and `false` for a thread to
+    /// end. So a thread that has taken a `true` finds an instance.
+    wake: Sender<bool>,
+}
+
+impl Ready {
+    fn new(stages: usize) -> (Ready, Receiver<bool>) {
+        let (wake, woken) = unbounded();
+        (Ready { waiting: (0..stages).map(|_| unbounded()).collect(), wake }, woken)
+    }
+
+    fn put(&self, stage: usize, instance: usize) {
+        let _ = self.waiting[stage].0.send(instance);
+        let _ = self.wake.send(true);
+    }
+
+    /// The stage and the instance for a thread that has taken a `true`.
+    fn take(&self) -> (usize, usize) {
+        loop {
+            let last_first = self.waiting.iter().enumerate().rev();
+            let found =
+                last_first.into_iter().find_map(|(stage, (_, waiting))| Some((stage, waiting.try_recv().ok()?)));
+            if let Some(turn) = found {
+                return turn;
+            }
+            // Another thread took the instance that this one was woken for, and the one for that thread came to a
+            // stage that this one had already looked at.
+            std::hint::spin_loop();
+        }
+    }
+}
 
 struct Shared {
     stages: Vec<StageQueues>,
-    ready: Sender<Turn>,
+    ready: Ready,
     track: Mutex<Track>,
     budget: Arc<Budget>,
     /// `None` if the run records nothing.
@@ -188,7 +238,7 @@ impl Shared {
     fn schedule(&self, stage: usize, instance: usize) -> bool {
         let first = !self.stages[stage].instances[instance].scheduled.swap(true, SeqCst);
         if first {
-            let _ = self.ready.send(Some((stage, instance)));
+            self.ready.put(stage, instance);
         }
         first
     }
@@ -222,16 +272,15 @@ impl Shared {
         Some(())
     }
 
-    /// Gives a split to the scan.
-    fn deliver(self: &Arc<Self>, rank: Rank, work: Work, credit: Credit) {
-        let ticket = self.ticket(Cause::Split(rank), Some(credit));
+    /// Gives a block to the scan.
+    fn scan(&self, work: Work, origin: Origin, ticket: Arc<Ticket>) {
         if let Some(queue) = &self.stages[0].shared {
-            self.put_any(0, queue, Frame { work, ticket });
+            self.put_any(0, queue, Frame { work, origin, ticket });
         }
     }
 
     fn finished(self: &Arc<Self>, cause: Cause) {
-        self.progress(|track| {
+        self.progress(Origin::Thread, |track| {
             track.finished(cause);
             if let (Cause::Split(rank), Some(recorder)) = (cause, &self.recorder) {
                 recorder.splits_done.add(1);
@@ -241,7 +290,8 @@ impl Shared {
     }
 
     /// Changes what is known about the run, and tells the stages, and the other processes, what follows from it.
-    fn progress(self: &Arc<Self>, change: impl FnOnce(&mut Track)) {
+    /// `origin` is who brings the change.
+    fn progress(self: &Arc<Self>, origin: Origin, change: impl FnOnce(&mut Track)) {
         let mut track = lock(&self.track);
         // Behind the lock, so that a run which `cancel` has ended does not commit.
         if self.has_failed() {
@@ -265,7 +315,7 @@ impl Shared {
             }
             let ticket = self.ticket(Cause::Advance { stage, mark }, None);
             for instance in 0..self.stages[stage].instances.len() {
-                self.put(stage, instance, Frame { work: Work::Advance(mark), ticket: ticket.clone() });
+                self.put(stage, instance, Frame { work: Work::Advance(mark), origin, ticket: ticket.clone() });
             }
         }
         if over {
@@ -278,14 +328,24 @@ impl Shared {
         own.or_else(|| stage.shared.as_ref().and_then(|queue| lock(queue).pop_front()))
     }
 
-    fn turn(self: &Arc<Self>, stage_number: usize, number: usize, store: &Store) {
+    /// Adds to the time that threads had nothing to do.
+    fn was_idle(&self, time: Duration, ended_by: Origin) {
+        if let Some(recorder) = &self.recorder {
+            recorder.was_idle(time, ended_by);
+        }
+    }
+
+    /// Gives an instance the thread for a few frames. `idle` is how long the thread has waited for something to do. It
+    /// is counted and set to zero with the first frame, and kept if another thread took the frame that woke this one.
+    fn turn(self: &Arc<Self>, stage_number: usize, number: usize, cache: &Cache, idle: &mut Duration) {
         let stage = &self.stages[stage_number];
         let instance = &stage.instances[number];
         let mut operator = lock(&instance.operator);
         let of_stage = self.recorder.as_ref().map(|recorder| &recorder.stages[stage_number]);
         let recorder = of_stage.map(|stage| &stage.instances[number]);
         for _ in 0..if stage.shared.is_some() { 1 } else { FRAMES_PER_TURN } {
-            let Some(Frame { work, ticket }) = self.next(stage, instance) else { break };
+            let Some(Frame { work, origin, ticket }) = self.next(stage, instance) else { break };
+            self.was_idle(std::mem::take(idle), origin);
             if let Some(of_stage) = of_stage {
                 of_stage.queue_depth.sub(1);
             }
@@ -300,12 +360,12 @@ impl Shared {
                     out.received(&payload);
                     operator.on_data(output, payload, &out)
                 }
-                Work::ReadLocal(split) => {
-                    let bytes = store.read_local(&split.reads);
+                Work::ReadLocal { split, index } => {
+                    let bytes = cache.read_local(&split.reads[split.reads_of(index)]);
                     if let Some(timer) = &mut timer {
                         timer.has_read();
                     }
-                    let payload = Payload::Split(FetchedSplit { split, bytes: bytes? });
+                    let payload = Payload::Block(FetchedBlock { split, index, bytes: bytes? });
                     out.received(&payload);
                     operator.on_data(0, payload, &out)
                 }
@@ -343,7 +403,7 @@ impl Shared {
     }
 
     /// Admits the splits in rank order, each when its bytes and the state it opens are paid for.
-    fn read(self: &Arc<Self>, splits: Vec<Split>, mut state: Vec<StateCost>, store: &Store) -> Result<()> {
+    fn read(self: &Arc<Self>, splits: Vec<Split>, mut state: Vec<StateCost>, cache: &Cache) -> Result<()> {
         state.sort_by_key(|s| s.opens);
         let mut state = state.into_iter().peekable();
         for (rank, split) in splits.into_iter().enumerate() {
@@ -360,13 +420,18 @@ impl Shared {
                 recorder.splits_admitted.add(1);
                 recorder.groups_open.add(groups);
             }
-            if split.reads.iter().all(|r| Store::is_local(&r.object)) {
-                self.deliver(rank, Work::ReadLocal(Arc::new(split)), credit);
+            let (split, ticket) = (Arc::new(split), self.ticket(Cause::Split(rank), Some(credit)));
+            let blocks = split.blocks.len();
+            if split.reads.iter().all(|r| Cache::is_local(&r.object)) {
+                for index in 0..blocks {
+                    let work = Work::ReadLocal { split: split.clone(), index };
+                    self.scan(work, Origin::Reader, ticket.clone());
+                }
                 continue;
             }
-            let reads = split.reads.clone();
-            let awaited = Awaited { shared: self.clone(), split: Some((rank, Arc::new(split), credit)) };
-            store.start(reads, move |bytes| awaited.answer(bytes))?;
+            let (shared, reads) = (self.clone(), split.clone());
+            let mut awaited = Awaited { shared, rank, split, left: blocks, ticket: Some(ticket) };
+            cache.start(&reads.reads, blocks, move |block| awaited.answer(block));
         }
         Ok(())
     }
@@ -415,7 +480,7 @@ impl Out for Call<'_> {
             return Err(wrong());
         }
         self.sends(&payload);
-        let frame = Frame { work: Work::Data { output, payload }, ticket: self.ticket.clone() };
+        let frame = Frame { work: Work::Data { output, payload }, origin: Origin::Thread, ticket: self.ticket.clone() };
         self.shared.put_to(to, frame).ok_or_else(wrong)
     }
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()> {
@@ -479,7 +544,8 @@ impl Inbound {
             lock(&shared.track).arrives();
             let taken: Option<Taken> = Some(Box::new(taken));
             let ticket = Ticket { cause: Cause::Remote, shared: shared.clone(), credit: None, taken };
-            let frame = Frame { work: Work::Data { output, payload }, ticket: Arc::new(ticket) };
+            let work = Work::Data { output, payload };
+            let frame = Frame { work, origin: Origin::Process, ticket: Arc::new(ticket) };
             let wrong = || Error::internal(format!("another process has sent a payload to {to:?}, which is not there"));
             // The frame is dropped if nobody takes it, and its ticket then says so to the run.
             delivered = shared.put_to(to, frame).ok_or_else(wrong);
@@ -490,14 +556,14 @@ impl Inbound {
     /// Another process says that it has sent all its parts.
     pub fn closed(&self) {
         if let Some(shared) = self.0.upgrade() {
-            guard(&shared, || shared.progress(|track| track.peer_closed()));
+            guard(&shared, || shared.progress(Origin::Process, |track| track.peer_closed()));
         }
     }
 
     /// Another process says that it has sent everything.
     pub fn done(&self) {
         if let Some(shared) = self.0.upgrade() {
-            guard(&shared, || shared.progress(|track| track.peer_done()));
+            guard(&shared, || shared.progress(Origin::Process, |track| track.peer_done()));
         }
     }
 
@@ -538,7 +604,7 @@ fn guard(shared: &Shared, work: impl FnOnce()) {
 pub(crate) struct Threads {
     shared: Arc<Shared>,
     /// Until [`Threads::end`].
-    store: Option<Arc<Store>>,
+    cache: Option<Cache>,
     over: Receiver<()>,
     workers: Vec<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
@@ -547,9 +613,9 @@ pub(crate) struct Threads {
 impl Threads {
     pub(crate) fn start(graph: Graph, limits: Limits, registry: &Arc<RecorderRegistry>) -> Threads {
         let recorder = registry.start(&graph);
-        let (ready, turns) = unbounded::<Turn>();
-        let (over, is_over) = unbounded();
         let count = graph.stages.len();
+        let (ready, woken) = Ready::new(count);
+        let (over, is_over) = unbounded();
         let stages = graph.stages.into_iter().map(|stage| StageQueues {
             name: stage.name,
             shared: (!stage.keyed).then(Mutex::default),
@@ -587,20 +653,27 @@ impl Threads {
         if let Some(attach) = attach {
             attach(Inbound(Arc::downgrade(&shared)));
         }
-        let store = Arc::new(graph.store);
+        let cache = graph.cache;
         let mut threads = Threads {
             shared: shared.clone(),
-            store: Some(store.clone()),
+            cache: Some(cache.clone()),
             over: is_over,
             workers: vec![],
             reader: None,
         };
         for _ in 0..limits.threads {
-            let (shared, store, turns) = (shared.clone(), store.clone(), turns.clone());
+            let (shared, cache, woken) = (shared.clone(), cache.clone(), woken.clone());
             let work = move || {
-                while let Ok(Some((stage, instance))) = turns.recv() {
-                    guard(&shared, || shared.turn(stage, instance, &store));
+                let mut idle = Duration::ZERO;
+                loop {
+                    let since = Instant::now();
+                    let is_woken = woken.recv();
+                    idle += since.elapsed();
+                    let Ok(true) = is_woken else { break };
+                    let (stage, instance) = shared.ready.take();
+                    guard(&shared, || shared.turn(stage, instance, &cache, &mut idle));
                 }
+                shared.was_idle(idle, Origin::End);
             };
             match Builder::new().name("nautilus-compute".into()).spawn(work) {
                 Ok(worker) => threads.workers.push(worker),
@@ -612,13 +685,13 @@ impl Threads {
         }
         // Ends an empty run, which has no ticket whose drop could do it.
         if graph.splits.is_empty() {
-            shared.progress(|_| {});
+            shared.progress(Origin::Reader, |_| {});
         }
         let read = {
             let shared = shared.clone();
             move || {
                 guard(&shared, || {
-                    if let Err(error) = shared.read(graph.splits, graph.state, &store) {
+                    if let Err(error) = shared.read(graph.splits, graph.state, &cache) {
                         shared.fail(error);
                     }
                 })
@@ -641,18 +714,27 @@ impl Threads {
         self.over.recv_timeout(time).is_ok()
     }
 
-    /// Ends all threads, those of the store too, and drops every frame and every request.
+    /// Ends the threads of the run and drops every frame and every request.
     fn end(&mut self) {
+        // Before the joins, which last as long as the longest call of an operator that is under way: after a failure
+        // the store would send requests for all that time, and it may be what failed. In a run that ended well this
+        // process waits for none, because every split that was admitted has reached the scan, and the others do not
+        // either: it ends only when the outputs are complete.
+        if let Some(cache) = &self.cache {
+            cache.stop();
+        }
         for _ in &self.workers {
-            let _ = self.shared.ready.send(None);
+            let _ = self.shared.ready.wake.send(false);
         }
         for thread in self.workers.drain(..).chain(self.reader.take()) {
             if thread.join().is_err() {
                 self.shared.fail(Error::internal("a thread of the runtime panicked"));
             }
         }
-        // The last owner: this ends the io threads, and with them the requests that are still open.
-        drop(self.store.take());
+        // Waits until every read has dropped its callback, which holds `shared`.
+        if let Some(cache) = self.cache.take() {
+            cache.close();
+        }
         // What is still in line for another process holds bytes of the reader, and a call of another process that is
         // under way holds `shared`. `finish` counts both.
         if let Some(peers) = &self.shared.peers {
@@ -690,7 +772,7 @@ impl Threads {
 impl Drop for Threads {
     fn drop(&mut self) {
         // Not after `finish`: this is for a panic of the caller, who then no longer waits for the run.
-        if self.store.is_some() {
+        if self.cache.is_some() {
             let error = Error::cancelled("the caller has panicked");
             self.shared.fail(error.clone());
             self.end();

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crossbeam_channel::{Receiver, bounded};
 use nautilus_core::telemetry::{PeerRecorder, TransportRecorder};
 use nautilus_core::{Error, ErrorKind, Payload, Result, To};
 use nautilus_runtime::{Held, Inbound, Peers};
@@ -36,6 +37,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::link::{Connection, Ended, Link, Meter, Out};
 use crate::wire::{self, Control};
 use crate::{Net, lock, on_net_thread, until};
+
+/// What [`Links::control_written`] returns, under a name for whoever keeps it: a receiver of `crossbeam-channel`.
+pub type Written = Receiver<()>;
 
 /// What [`Links`] needs to know of the run.
 pub struct LinksConfig {
@@ -248,16 +252,48 @@ impl Links {
     /// and after `Peers::close`, until [`shutdown`](Links::shutdown). An error if the connection to the process has
     /// ended; that the control is in line does not say that it will arrive.
     pub fn control(&self, process: usize, control: Control) -> Result<()> {
+        self.put_in_line(process, control, None)
+    }
+
+    /// As [`control`](Links::control), and returns what tells when the control is written. For whoever sends a
+    /// control again and again of which only the newest is of use: it leaves one out while the last is not
+    /// written, so that they do not collect in the line to a process that does not read.
+    ///
+    /// The receiver gets one `()` when the system has taken the bytes of the control, which does not say that the
+    /// other process has read them. Until then `try_recv` fails with an error whose `is_empty()` is true. Its
+    /// `is_disconnected()` is true if the control will never be written, because the connection has ended or can
+    /// no longer be written, and after the `()` has been taken.
+    pub fn control_written(&self, process: usize, control: Control) -> Result<Written> {
+        let (written, wait) = bounded(1);
+        let tell = Box::new(move || {
+            let _ = written.send(());
+        });
+        self.put_in_line(process, control, Some(tell))?;
+        Ok(wait)
+    }
+
+    fn put_in_line(&self, process: usize, control: Control, written: Option<Box<dyn FnOnce() + Send>>) -> Result<()> {
         let Some(Some(link)) = self.links.get(process) else {
             return Err(Error::internal(format!("process {process} is not another process of this run")));
         };
-        if link.push(Out::Control { control, written: None }) {
+        if link.push(Out::Control { control, written }) {
             return Ok(());
         }
         match self.is_down.load(SeqCst) {
             true => Err(Error::internal("the connections of the run are shut down")),
             false => Err(Error::lost(format!("{} is gone", self.name(process)))),
         }
+    }
+
+    /// Whether the connection to `process` has ended, for whatever reason. `false` for a process to which this one
+    /// has no connection: itself, and a number that the run does not have.
+    ///
+    /// For whoever waits for a control and has to stop waiting when it cannot come any more. A control that the
+    /// other process wrote before it closed is handed to [`LinksConfig::on_control`] before this turns `true`,
+    /// unless the connection broke or was ended from this side first. So look for the control once more after
+    /// this says `true`.
+    pub fn has_ended(&self, process: usize) -> bool {
+        matches!(self.links.get(process), Some(Some(link)) if link.has_ended())
     }
 
     /// For the process that has the sinks only: tells every other process that the outputs are complete, which
@@ -268,7 +304,8 @@ impl Links {
 
     /// Closes all connections. What is in line is written first, except payloads, which nobody takes in any more,
     /// and each connection is then read until its other side has closed too, so that the other side loses nothing
-    /// of what was written. Returns when all are closed, and after `patience` at the latest: what is not written
+    /// of what was written. The other side closes when it has read that this one did, whether or not it calls
+    /// `shutdown` itself. Returns when all are closed, and after `patience` at the latest: what is not written
     /// by then is dropped. On a thread of the net it closes at once, without writing.
     ///
     /// The run should be over here. One that is not loses its connections and is not told.

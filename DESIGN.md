@@ -23,7 +23,7 @@ plan, `run` hands it over once, and the interpreter lock stays released until th
 
 The price is that a Python function cannot be part of a computation. Everything must be an expression that the
 engine knows. A model or a scipy filter on pixels cannot run here, and a function the user already has, such as
-the season's `clear_ndvi`, must be written again as an expression.
+the season's `ndvi_of`, must be written again as an expression.
 
 ## One data model: a table of cells, stored in chunks
 
@@ -53,8 +53,8 @@ one; two keys that vary within a split, such as `latitude` and `field_id`, are n
 declares to be missing: the nodata value of a GeoTIFF, an Arrow null, the `_FillValue` or `missing_value` attribute
 of a Zarr array. The `fill_value` of a Zarr v3 array is not such a mark. It is what a chunk that was never written
 reads as, it is 0.0 unless the writer chose otherwise, and taking it for missing would drop real zeros from a mean
-without an error. The user can name one more value of a Zarr array with `read_zarr(missing=...)`, because many files
-do not declare theirs.
+without an error. The user can name one more value, with `read_zarr(missing=...)` or `Band(missing=...)`, because many
+files do not declare theirs.
 
 An operation with a missing operand gives a missing cell, except that `&` and `|` follow Arrow's three-valued logic.
 A filter drops the cells for which its condition is missing. Aggregates skip missing values, and `group_by` skips
@@ -62,8 +62,7 @@ rows whose key is missing, as xarray and pandas do. NaN that an expression compu
 table, a group without rows is absent; in an array, its cell is missing and its count is 0.
 
 **A mask is carried only where it can matter.** What stands in a cell that the filter drops is not defined, so a column
-needs no mask if the filter can be true only where its inputs are present, as `red != 0` is for `red`. That is why a
-nodata value costs the season's monthly state no byte per pixel.
+needs no mask if the filter can be true only where its inputs are present, as `red != 0` is for `red`.
 
 **A result that does not fit is an error, never a wrapped number.** That holds for sums, which have 64 bits for
 integers, for counts and for the `cast` of an aggregate. Inside an expression integers wrap around, and a cast of NaN
@@ -87,11 +86,16 @@ reads, in rank order -> scan ------------------> state -----------------> encode
    +------ bytes given back when the last frame of a split is gone
 ```
 
-A **block** is the smallest region in which the chunks of all columns line up: for the season, one 1,024-pixel
-tile of red and nir and the 512-pixel tile of scl on the same ground. Nothing is cut or glued while computing;
-a block at the edge of the window or of the image is only smaller.
+A **block** is the smallest region in which the chunks of all columns line up: for a band with tiles of 1,024 pixels
+and one of half its resolution with tiles of 512, one tile of each on the same ground. Nothing is cut or glued while
+computing; a block at the edge of the window or of the image is only smaller.
 A **split** is one or more neighbouring blocks of one item (a scene, a time step, a row group), fetched together.
 It is the unit that is read, counted and saved.
+
+**A block is decoded while the rest of its split arrives.** Blocks are fetched together because requests are slow, and
+nothing in the first of them needs the bytes of the last. So the answer of a store is handed over block by block, and a
+free thread decodes the first during the download of the others. The blocks of a split share its ticket and its bytes,
+so progress and memory are counted per split as if it had come at once.
 
 **Decoding belongs to no one; state has one owner.** Each stage consists of **instances**. The scan has no key, so
 any free instance decodes any split. State too large to keep per thread, which means one value per pixel, is divided
@@ -112,9 +116,14 @@ block and writes it as a chunk, and the sink only learns that it exists.
 never waits, neither for memory nor for another operator. Frames arrive in no promised order, because several scan
 instances work at once: what depends on order must use ranks and advances.
 
+**A free thread takes an instance of the last stage that has a frame waiting.** What the scan has sent is then folded,
+compressed and written before the next split is decoded, so no more waits between the stages than the splits under way
+have sent. When threads took instances in the order in which their frames had arrived, the scan came round as often as
+each instance behind it and sent more in a turn than they took in theirs: on one thread the season had up to 1,014
+pieces of pixels waiting, about 300 MB, until the reader had no bytes left to admit a split with.
+
 **Expressions run as a list of kernels over strips of about a thousand cells,** which keeps temporaries in the
-first cache. In the engine's benchmark, NDVI with the season's filter takes 1.65 times the thread time of a loop written
-by hand. In the probe, where it took 2.5 times, it was 4 thread-seconds of 34 and cost the season no wall time. That is
+first cache. In the engine's benchmark, NDVI with a filter took 1.65 times the thread time of a loop written by hand. In the probe, where it took 2.5 times, it was 4 thread-seconds of 34 and cost the season no wall time. That is
 why there is no code generation.
 
 ## Progress is counted, not sent
@@ -176,11 +185,20 @@ believes it uses.
    admitted before have finished, no more is open than the planner computed.
 4. **Blocks of 64 KiB and more come straight from the operating system,** because the allocator keeps blocks that
    another thread frees: with blocks up to 1 MiB left to it, a test graph of the runtime with a limit of 400 MB had
-   520 to 560 MB resident. A freed block of 1 MiB or more goes back at once. Smaller ones must not: the columns of a
-   table need them again at once, and giving them back took the Parquet probe from 1,753M to 1,413M rows/s, where
-   1,729M remained with the line at 1 MiB. So a few MB of them wait for the next use, and a decoder hands over at most
-   65,536 rows of a table at a time, to stay below that line. The price is about 4% more CPU time on the season, and
-   no wall time that could be seen.
+   520 to 560 MB resident. A freed block waits for the next block of its size where that is safe, because one that
+   goes back and is mapped anew costs a page fault for every 4 KiB of it.
+   - **During a run** a block of up to 64 MiB waits as long as the blocks in use and the waiting ones fit together
+     into what the limit has for splits and state (rules 2 and 3). Those are bytes that the run may use and does not
+     use at that moment, so the process is no larger for them than the limit allows. When every freed block of 1 MiB
+     or more went back at once, the test `satellite-images` of `benchmarks/cluster/` had 906,000 page faults on one
+     pod with one CPU and spent 2.0 of its 9.1 CPU seconds in the kernel. Letting all of them wait, whatever the
+     limit, left 299,000 faults and 1.2 seconds, but 1,226 MB were resident where 840 had been. Within the limit, and
+     with threads taking the last stage first, it is 210,000 faults, 1.0 seconds and 811 MB, and the test takes 7.6 s
+     where it took 8.8.
+   - **Between runs,** and in a run whose limit has no such room, a few MB of blocks up to 1 MiB wait and every other
+     goes back at once. The columns of a table need such blocks again at once: giving them back took the Parquet
+     probe from 1,753M to 1,413M rows/s, where 1,729M remained with the line at 1 MiB. So a decoder hands over at
+     most 65,536 rows of a table at a time, to stay below that line.
 
 **The order of the splits is what makes memory small.** The planner tries the order of the source, item after item, and
 for each output the one that reads group by group and within a group block row by block row. It takes the one that needs
@@ -190,15 +208,21 @@ save is 5 to 53 MB, where reading scene by scene makes it up to 232 MB, in the s
 ## A run on several processes
 
 `run(outputs, daemons=[...])` divides one run among the process that called it and worker daemons, which wait on other
-machines for such calls. What is divided is the reading. Decoding is most of the work of a run, 25 of the season's 34
+machines for such calls. What is divided is the decoding. Decoding is most of the work of a run, 14 of the season's 22
 thread-seconds, and it is the same work wherever it is done. So every process reads, decodes and folds a share of the
-splits, and only what a group has been folded to crosses between them: no pixel leaves the machine that read it.
+splits, and no pixel leaves the machine that read it: only headers ("Reading from a distant store") and what a group has
+been folded to cross between them.
 
 ```
 calling process                                       each worker daemon
   asks every daemon for its threads and memory
-  plans, orders the splits, deals them  --- job --->  opens the inputs itself, plans in the same order,
-                                                      compares its splits with the caller's, checks its memory
+                                        --- job --->
+  reads the headers of the first item
+  divides the run into parts and deals them
+                                        --- deal -->
+every process, at the same time as the others:
+  reads the headers of the items in its parts
+  plans its parts and checks its memory for them
                                         <-- ready --  (or refuses, and says why)
   --- go ---> to all
 
@@ -213,15 +237,19 @@ every process, on its range of the splits:
   encode --> the calling process   in a daemon: finished parts cross compressed and are written there
 ```
 
-**The calling process plans once and deals the splits.** It orders them as for one process and gives each process one
-contiguous range of that order, in proportion to its threads. A plan cannot be sent as it is, because it holds open
-files, and a daemon needs the headers anyway to read its share. So each daemon opens the inputs itself and compares what
-it would read with the caller's plan: the names, the byte ranges and the sizes that the headers give, and the groups and
-keys that follow from them. A daemon that finds another layout refuses before a cell is read. The cells themselves are
-not compared, because that would take reading them all: two copies with one layout and other values pass, and their
-values end in one result. Each planning for itself with no caller was the design before this was built. It leaves two
-things undecided that one process can simply decide: which order to take, when the one that needs the least memory
-depends on how many threads a process has, and what holds when two machines list a folder differently.
+**The calling process divides the run before it has opened the images.** The headers of a large input are many, and a run
+that opened all of them in every process, or in one, would not start faster on more machines. What the run needs in
+order to be divided is little: the table of the items says which month an image is of, and the first image says how
+large all of them are and how their blocks lie. So the parts are dealt by estimates of their size. Each process then
+opens the items of its own parts, and refuses one that does not fit the first. For Parquet the calling process reads all
+footers, because only they say how many row groups there are; the others get a summary and open only their own files.
+
+The price is that a deal by estimates is less even than one by the sizes in the headers, and that an image which does
+not fit is found by the process that opens it, after the run was dealt.
+
+The files must be the same for all. An object in a store has a version, and the calling process sends those that it
+has met. For a local path the blocks and row groups are compared, and a process that finds others refuses the run. The
+values are not compared, because that would take reading them all.
 
 **A process gets a range of the order, not a set of blocks.** Inside its range a process counts ranks from zero, has
 its own mark and closes its groups by it, and computes its own memory: the runtime of one process runs a share
@@ -268,22 +296,84 @@ that does not answer in time, or that is busy with another run. A daemon then wa
 end its job within ten seconds ends its own process instead, so that whatever started it starts a new one: a daemon that
 hangs would keep its port and its memory. Nothing is resumed, because nothing is saved yet.
 
+**Every two processes of a run have two connections, which are made for the run and closed at its end.** One carries the
+run and one the headers that the caches ask each other for. They do so while the processes plan, when nobody takes
+messages from the connection of the run. The calling process dials every daemon, and of two daemons the one that comes
+first in the roster dials the other, before the run is dealt.
+No connection is kept for the next run, because the end of a connection then has one meaning: the process at the other end is
+lost to the run, or has given the run up. A caller that gives up before the run only drops its connections, a daemon
+whose caller is gone ends its job, and nothing is sent twice or connected again. A connection that outlived its run
+would need messages for all of that, would have to be watched while no run uses it, and made again when it had broken.
+The price is paid at the start of every run and grows with the square of the number of processes: N processes make
+N(N-1) connections, 12 for four and 240 for sixteen. Each takes the handshake of TCP, that of TLS if there are
+certificates, and the proof of the secret, and a daemon plans only when it has its connections to all the others.
+Every process records when it had its connections, as the event `run.connected`.
+
+**A connection on which nothing arrives for 30 seconds is ended.** Each side of a connection writes a few
+bytes that carry nothing whenever it has written nothing for five seconds. So a side that has waited 30 seconds for a byte takes it that the
+other is gone and could close nothing: its machine is lost or cut off, or the process is stopped as a whole. The run
+then fails as for any connection that is lost. Before this, only the system's own checks ended such a connection, and
+they take minutes while bytes are on their way to the side that is gone. A daemon sends its figures twice a second, so
+the daemons of a calling machine that had vanished stayed busy for those minutes and refused every other caller. The
+price is that a process which is stopped for more than 30 seconds, by a signal or with its container, fails its run.
+
 **A daemon does what a caller sends,** which includes reading any file that the plan names. So both ends of every
 connection prove that they know a shared secret before anything else is said, and a daemon does not start without one
 unless it listens on the local machine only. The proof does not hide what is sent afterwards; on a network that others
 can read, certificates on both ends encrypt it.
 
-Not measured yet: what a run gains from a second machine, and what a slow machine costs the others at the end of a
-run.
+Not measured yet: what a slow machine costs the others at the end of a run.
 
 ## Reading from a distant store
 
 Requests, not bytes, are what a distant store is slow at. Neighbouring blocks of a file often lie next to each other,
 and the planner then joins their byte ranges: 1,344 requests for the season in place of 7,104, and 3.9 s in place of
-9.2 s at 100 ms per request. This needs the chunk index of every file before the first split is ordered, so opening a
-dataset reads all headers first. Sources only describe byte ranges. The runtime fetches them, which keeps retries,
+9.2 s at 100 ms per request. This needs the chunk index of a file before its splits are ordered, so a process reads the
+headers of all its items first. Sources only describe byte ranges. The runtime fetches them, which keeps retries,
 memory and cancellation in one place. A local file is read by the thread that decodes it, because there is no wait to
 hide.
+
+**The processes of a run share a cache of byte ranges, whose owners follow from how the run was divided.** An image has
+one header, which every process that works on the image needs, and many chunks, each of which one process needs, because
+a block is made of whole chunks. So a process reads its chunks from the store itself and keeps them. The header of an
+image is read once for all, by the first process in the deal that has a part of the image, and the others ask that
+process for it. What the calling process has read before it could divide the run, such as the header of the first image
+or the footers of Parquet files, it gives to the others. If a process cannot be reached, whoever asked it reads from the
+store.
+
+This is groupcache without its hash. groupcache names the owner of a key by a consistent hash, because it cannot know
+who will ask for the key. Here the deal says it before the first chunk is read, and all processes have the deal. With a
+hash, three quarters of the chunks of a run on four machines were read by one that did not need them and crossed the
+network a second time, and every one of the cluster tests took longer than without a cache.
+
+- *The version is part of the key.* groupcache assumes that the value of a key never changes. An object can be replaced
+  under its name, so the key has the `ETag`. A run learns it from the first answer for an object, which it always takes
+  from the store, and only then finds what an earlier run has kept.
+- *A daemon keeps its cache from run to run, and the calling process does not,* because it ends with its run. A run that
+  is divided like an earlier one finds its chunks where they are needed. One that is divided in another way reads those
+  again that another process has, which costs a request and no wrong value.
+- *A chunk is read by each process that needs it* in the two cases where there are several: an image that many items
+  name, such as one elevation model beside every scene, and an image with larger tiles than the first one has.
+- *The memory of the cache is set aside* under the limit of the process, before the first read.
+
+**A process keeps what it has of a store from one run to the next:** the clients with their open connections and
+their credentials, the two io threads, and the addresses of the names it has looked up. A daemon outlives its runs so
+that a run does not start from nothing, and a connection that is opened anew costs a lookup of the name, a TCP
+handshake and a TLS handshake. What a run decides stays the run's: how many requests it keeps open, when it is
+cancelled, and what it counts. The store that each run makes holds only those.
+
+**Each open request has a connection of its own** (HTTP/1.1), which Amazon S3 requires. Over HTTP/2 all requests
+to a server would share one connection, on which the client takes in 5 MB at a time for all of them together, and
+one lost packet would hold up every answer.
+
+**The connections to a server ask for its addresses once.** They open together, because the first requests of a run
+each open one, so one lookup answers all that wait for it and those that follow shortly. On EKS, where each connection
+still asked by itself, a pod sent the name server of the cluster 600 packets in one run on S3. In most runs on four
+pods a few of the answers were lost, and each lost answer kept a thread waiting for 5 seconds.
+
+An address never says how its store is reached. The endpoint and the credentials of a bucket come from the
+environment of the process that reads, so no plan, `explain` text, report or error holds a credential, and a daemon,
+which opens the inputs itself, reads with its own.
 
 ## What the planner refuses
 
@@ -299,15 +389,24 @@ that:
 - Bands whose grids do not divide each other: resampling would change values.
 - Scenes that lie in different places: a window counts pixels from the corner of each image, so one group would mix
   different ground.
-- A mask that is stored beside the values, in the image or in a file next to it: its pixels would count as values.
+- A mask that is stored in the image beside the values: its pixels would count as values.
 
-Three cases are not refused, and the documentation of `read_cog` names them. Over HTTP the engine does not look for the
-file of a mask, because that would be one more request per image. An image that does not say where it lies is taken to
-lie where the others do. A scale or an offset that an image declares is not applied; for a Zarr array it is refused.
+Three cases are not refused, and the documentation of `read_geotiff` names them. The engine does not look for a mask in
+a file beside the image, because that would be one more request per image. An image that does not say where it lies is
+taken to lie where the others do. A scale or an offset that an image declares is not applied, and the user gives it with
+the band; for a Zarr array it is refused.
 
 An array cannot be written for a window that does not begin at the corner of a block, and the message names the nearest
 one that does. The chunks of an array begin at its first cell, so each would be glued from up to four blocks; reading
 such a window into a table is no problem.
+
+## What the engine knows of an archive of images
+
+Nothing. The engine reads GeoTIFFs whose addresses stand in a table, with a row per item, and `read_geotiff` gets that
+table from an `ImageSource`. How an archive names its files, which band is which, what the fill value is and what the
+date of a scene is are facts of the archive and not of the format, so they are Python that whoever knows the archive
+writes. `Sentinel2` is such a source and has no way into the engine that another one lacks. It is asked once, before the
+plan is made, so no Python runs during a run and none is needed on a daemon.
 
 ## Outputs appear complete or not at all
 
@@ -332,6 +431,11 @@ is taken more often, the cells that a filter keeps: the scan counts them in ever
 nobody can count it any more. Nothing is timed below a frame. So the report says that the scan is busy, and a profiler
 says with which expression.
 
+**The times of a process add up to its wall time.** Planning, the calls of the stages, reading local files and waiting
+are all measured, so no second of a run is left for the reader to guess at. A thread that waits can lack several things
+at once, and what it waited *for* would be a judgement. So the engine records what came first and ended the wait, such
+as an answer of the store or a payload of another process.
+
 **Recording changes nothing in a run.** No thread of the engine reads a recorder to decide something: the memory limit
 and the progress of the splits have their own numbers. So a run does the same at every level, and recording can be off.
 At the default level it costs less than runs differ among themselves: the season took 28 to 31 CPU seconds when the
@@ -342,8 +446,8 @@ thread before, during and after a run, also after one that failed. So the report
 the account of an error are one mechanism. The compute threads do not wait for a reader, so in the middle of a run two
 numbers of a snapshot can be a frame apart. Halting the threads to make them fit would slow the run for figures that
 are out of date a moment later. The hardware figures come from a Python thread that reads them twice a second beside the
-run and sees no data. In a run on several processes each daemon sends its snapshot to the calling process twice a
-second and once more at the end, so the report there has the rows of every process, each with the name of its process,
+run and sees no data. In a run on several processes each daemon sends its snapshot to the calling process at most
+twice a second and once more at the end, so the report there has the rows of every process, each with the name of its process,
 and whoever asks for it still waits for nobody.
 
 **The live dashboard is one more reader,** in the process of the run. It serves the report of the moment as JSON, and the
@@ -363,11 +467,13 @@ from there, and a test fails on a metric that the engine records and nobody has 
 
 ## What is ours and what is borrowed
 
-Codecs, Parquet, HTTP and TLS are borrowed, because they are the same work for everybody and their cost dominates:
-inflating COG tiles is 25 of the season's 34 thread-seconds, zstd is 4.8 of the 5.6 ns per cell of the Zarr job.
+Codecs, Parquet, GeoTIFF, HTTP, S3 and TLS are borrowed, because they are the same work for everybody and their cost
+dominates: inflating COG tiles is 14 of the season's 22 thread-seconds, zstd is 4.8 of the 5.6 ns per cell of the Zarr
+job. GeoTIFF is the crate `async-tiff`, which reads the headers and decodes the tiles. Its own way to fetch a tile is not
+used: the planner has to know the byte range of every block before anything is fetched, to join them and to pay for them.
 Arrow is the form in which tables enter and leave. The planner, the runtime, the state layouts and the memory
-accounting are ours, because the target jobs are decided there. So is the code that reads the headers of GeoTIFF and
-Zarr, because the planner needs the byte range of every block before anything is fetched.
+accounting are ours, because the target jobs are decided there. So is the code that reads the metadata of Zarr, for the
+same byte ranges.
 
 ## Alternatives not taken
 

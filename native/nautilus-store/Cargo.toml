@@ -1,6 +1,6 @@
 [package]
 name = "nautilus-store"
-description = "Byte ranges from HTTP servers and local files"
+description = "Byte ranges from HTTP servers, S3 buckets and local files"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

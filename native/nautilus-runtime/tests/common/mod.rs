@@ -1,9 +1,9 @@
 //! Random graphs that check from inside what the runtime promises to operators.
 //!
-//! Every split carries a few values for every output. A value passes the stages that its output visits; some of them
-//! keep it until its group closes and some send it on at once, and the last stage keeps it as the result. A [`Ledger`]
-//! notes every payload from the moment it is sent until its handler returns, so an operator that is told to advance
-//! can see whether the runtime was right to tell it.
+//! Every split carries a few values for every output, divided among its blocks. A value passes the stages that its
+//! output visits; some of them keep it until its group closes and some send it on at once, and the last stage keeps it
+//! as the result. A [`Ledger`] notes every payload from the moment it is sent until its handler returns, so an operator
+//! that is told to advance can see whether the runtime was right to tell it.
 
 #![allow(dead_code)] // each test file compiles this module for itself
 
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, UInt64Array};
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::Tier;
 use nautilus_core::*;
@@ -156,14 +157,20 @@ impl Job {
         (0..mix(&[self.seed, output as u64, rank as u64, 1]) % 4).map(|n| rank as u64 * 8 + n).collect()
     }
 
+    /// The number of blocks of a split.
+    fn blocks(&self, rank: usize) -> usize {
+        1 + mix(&[self.seed, rank as u64]) as usize % 3
+    }
+
     fn split(&self, rank: usize) -> Split {
         let random = |n: u64, most| mix(&[self.seed, rank as u64, n]) % most;
+        let blocks = self.blocks(rank) as u64;
         let part = |n| {
             let start = random(n, 100_000);
             ReadRange::part(server::address(self.delay_us, rank, n), start..start + 1 + random(n + 10, 5000))
         };
-        let reads = self.remote.iter().flat_map(|_| (2..3 + random(2, 3)).map(part)).collect();
-        Split { item: rank as u32, blocks: vec![0], reads, decoded_bytes: random(1, 200) }
+        let reads = self.remote.iter().flat_map(|_| (2..2 + blocks * (1 + random(2, 3))).map(part)).collect();
+        Split { item: rank as u32, blocks: (0..blocks as u32).collect(), reads, decoded_bytes: random(1, 200) }
     }
 
     fn state(&self) -> Vec<StateCost> {
@@ -186,8 +193,9 @@ impl Job {
     }
 
     pub fn graph(&self) -> (Graph, Arc<Mutex<Ledger>>) {
+        let blocks = |rank| (0..self.blocks(rank)).map(move |index| (rank as Rank, index));
         let ledger = Ledger {
-            splits: (0..self.splits as Rank).collect(),
+            blocks: (0..self.splits).flat_map(blocks).collect(),
             advanced: (0..=self.sink()).map(|stage| vec![None; self.instances(stage)]).collect(),
             ..Ledger::default()
         };
@@ -216,7 +224,7 @@ impl Job {
             state: self.state(),
             fixed_bytes: self.fixed_bytes,
             outputs: vec![GraphOutput::default(); self.outputs.len()],
-            store: Store::new(self.remote.unwrap_or(1)),
+            cache: Cache::alone(Store::new(self.remote.unwrap_or(1))),
             remote: None,
         };
         (graph, ledger)
@@ -236,12 +244,16 @@ impl Job {
             assert_eq!(found, (0..self.splits).flat_map(of_rank).collect::<Vec<_>>(), "output {output}");
         }
         let ledger = lock(ledger);
-        assert!(ledger.under_way.is_empty() && ledger.splits.is_empty());
+        assert!(ledger.under_way.is_empty() && ledger.blocks.is_empty());
         assert_eq!(ledger.commits, self.outputs.len());
         assert!(ledger.advanced.iter().flatten().all(|mark| *mark == Some(self.splits as Rank)));
         let instances = |stage| record.of(STAGES[stage]).count();
         assert!((0..=self.sink()).all(|stage| instances(stage) == self.instances(stage)));
-        assert_eq!(self.sum(record, "operator.batches_in"), ledger.sent + self.splits as u64);
+        assert_eq!(self.sum(record, "operator.batches_in"), ledger.sent + self.all_blocks());
+    }
+
+    fn all_blocks(&self) -> u64 {
+        (0..self.splits).map(|rank| self.blocks(rank) as u64).sum()
     }
 
     /// The sum of a counter over all stages.
@@ -257,8 +269,9 @@ impl Job {
         assert_eq!(record.gauge("run", "run.splits_total").unwrap().last, splits);
         assert_eq!(["run.splits_admitted", "run.splits_done"].map(|name| record.counter("run", name)), [splits; 2]);
         assert_eq!(record.gauge("run", "state.groups_open").unwrap().last, self.state().len() as u64);
-        // A split comes from the reader, and all else from an operator.
-        assert_eq!(self.sum(record, "operator.batches_in"), self.sum(record, "operator.batches_out") + splits);
+        // A block comes from the reader, and all else from an operator.
+        let sent = self.sum(record, "operator.batches_out") + self.all_blocks();
+        assert_eq!(self.sum(record, "operator.batches_in"), sent);
         assert_eq!(self.sum(record, "operator.errors"), 0);
         let queues = record.of("run").flat_map(|run| &run.gauges).filter(|(name, ..)| *name == "edge.queue_depth");
         assert!(queues.map(|(.., depth)| depth).all(|depth| depth.last == 0));
@@ -309,7 +322,7 @@ pub fn graph(splits: usize, reads: Vec<ReadRange>, scan: Box<dyn Operator>, sink
         state: vec![],
         fixed_bytes: 0,
         outputs: vec![],
-        store: Store::new(4),
+        cache: Cache::alone(Store::new(4)),
         remote: None,
     }
 }
@@ -327,8 +340,8 @@ pub enum Cause {
 pub struct Ledger {
     /// Payloads that were sent and whose handler has not returned.
     under_way: HashMap<u64, Cause>,
-    /// Splits that the scan has not handled.
-    splits: BTreeSet<Rank>,
+    /// The blocks that the scan has not handled, by their split and their place in it.
+    blocks: BTreeSet<(Rank, usize)>,
     /// Per stage and instance the last mark whose handler has returned.
     advanced: Vec<Vec<Option<Rank>>>,
     sent: u64,
@@ -347,8 +360,8 @@ impl Ledger {
     /// Whether it was right to tell `stage` of `mark`.
     fn check_advance(&self, stage: usize, mark: Rank) -> Result<()> {
         let wrong = |what: String| Err(Error::internal(format!("stage {stage} was told {mark} too early: {what}")));
-        if let Some(rank) = self.splits.first().filter(|rank| **rank < mark) {
-            return wrong(format!("split {rank} is not handled"));
+        if let Some((rank, index)) = self.blocks.first().filter(|(rank, _)| *rank < mark) {
+            return wrong(format!("block {index} of split {rank} is not handled"));
         }
         let is_before = |cause: &Cause| match *cause {
             Cause::Split(rank) => rank < mark,
@@ -482,19 +495,20 @@ impl Operator for Node {
         self.maybe_fail()?;
         self.wait();
         match payload {
-            Payload::Split(FetchedSplit { split, bytes }) => {
-                server::check(&split.reads, &bytes)?;
+            Payload::Block(FetchedBlock { split, index, bytes }) => {
+                server::check(&split.reads[split.reads_of(index)], &bytes)?;
                 let rank = split.item as Rank;
                 if Some(rank) < self.passed {
                     return Err(Error::internal(format!("split {rank} came after {:?}", self.passed)));
                 }
                 for output in 0..self.job.outputs.len() {
-                    let (group, values) =
-                        (self.job.group(output, rank as usize), self.job.values(output, rank as usize));
+                    let group = self.job.group(output, rank as usize);
+                    let values = self.job.values(output, rank as usize);
+                    let values = values.into_iter().skip(index).step_by(split.blocks.len()).collect();
                     self.take(output, group, values, Lease::none(), Cause::Split(rank), out)?;
                 }
-                if !lock(&self.ledger).splits.remove(&rank) {
-                    return Err(Error::internal(format!("split {rank} came twice")));
+                if !lock(&self.ledger).blocks.remove(&(rank, index)) {
+                    return Err(Error::internal(format!("block {index} of split {rank} came twice")));
                 }
             }
             Payload::State(State { group, columns, lease, .. }) => {

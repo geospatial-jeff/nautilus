@@ -108,8 +108,13 @@ patches:
 
 `my-data` is a PersistentVolumeClaim of yours in the same namespace, of a kind that pods on several nodes can mount
 together (`ReadWriteMany`). The daemons only read from it, and need it only for inputs that are files: images and Zarr
-arrays that every pod reaches over HTTP need no volume there. Outputs are files that the pod of the Job writes, so they
-must go to a volume: what a pipeline writes elsewhere is gone with the pod.
+arrays that every pod reaches over HTTP need no volume there, and neither do Parquet files in an S3 bucket. For a
+bucket at AWS, give the service account of the Job and of the daemons a role that may read it, and no key is stored
+anywhere. For another store, give both its `AWS_` variables from a Secret, as both get `NAUTILUS_CLUSTER_SECRET`. The
+[deployment guide](https://geospatial-jeff.github.io/nautilus/deployment/#inputs-and-outputs) has the variables and
+the order in which a process looks for credentials.
+Outputs are files that the pod of the Job writes, so they must go to a volume: what a pipeline writes elsewhere is gone
+with the pod.
 
 Only the Job runs your Python. The daemons are sent the plan and need neither your file nor the packages it imports,
 but they must have the same version of nautilus as the Job. A pipeline that needs more Python packages needs an image
@@ -147,6 +152,7 @@ so it needs no Service and no token.
 | placement | the overlay | `cross-node` uses the cores of several nodes; `intra-node` shows what a run costs without the network between them |
 | threads | `limits.cpu` of each pod | one per whole CPU of the limit; without a limit one per core of the node |
 | memory | `--memory` and `limits.memory` of each pod | keep `--memory` about a quarter below the limit |
+| cache | `--cache` of the daemons | the part of `--memory` in which a daemon keeps what it has read from a bucket or over HTTP, mostly for later runs. The pods find each other by the names in `NAUTILUS_DAEMONS`; nothing else has to be set |
 | workload size of the smoke test | `NAUTILUS_BENCH_ROWS` / `_KEYS` in `base/kustomization.yaml` | bigger `_ROWS` = longer, steadier run |
 
 Kubernetes kills a pod that exceeds `limits.memory`, and that limit also counts things outside the engine, such as files

@@ -1,8 +1,8 @@
 //! A worker daemon: [`serve`] takes the jobs of calling processes, one at a time, and runs its part of each.
 //!
 //! Every connection of a caller gets a thread, which follows the messages of `protocol` to the end of the job: it
-//! says what the daemon brings, plans the job as the caller did, connects to the other daemons, runs its part of the
-//! splits, and sends its figures.
+//! says what the daemon brings, connects to the other processes, plans its part of the job when the caller has divided
+//! it, runs it, and sends its figures. What the cache has kept stays for the next job.
 //!
 //! What must not be broken here:
 //!
@@ -10,8 +10,8 @@
 //!   one that accepts the connections of other daemons, and it has stopped accepting when it gives the slot up. Two
 //!   that accepted at once would take each other's connections and drop them as strangers.
 //! - **The slot is taken with the job, and is free before the caller is told that the job is over or refused.** A
-//!   caller that only asks what the daemon brings, as `explain` does, or that plans for long, keeps no other caller
-//!   out. A caller that has heard from every daemon may start its next run at once, and must find them free.
+//!   caller that only asks what the daemon brings, as `explain` does, keeps no other caller out. A caller that has
+//!   heard from every daemon may start its next run at once, and must find them free.
 //! - **A job waits without a limit of time only for its caller,** and every such wait ends when the caller's
 //!   connection ends or the daemon is told to stop. For another daemon it waits only as long as its caller does.
 //! - **A thread that is watched ([`Watch`]) waits for nothing longer than [`ABORT_GRACE`] without a look.** The
@@ -19,27 +19,30 @@
 
 use std::cell::Cell;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use nautilus_cache::Kept;
+use nautilus_core::plan::Plan;
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, ErrorKind, Payload, Result, To};
-use nautilus_net::{Connection, Control, Links, LinksConfig, Listener, Net, Security};
+use nautilus_net::{Connection, Control, Links, LinksConfig, Listener, Net, Security, Written};
 use nautilus_net::{decode_constants, must_have_secret};
 use nautilus_runtime::{Graph, Held, Limits, Peers, RecorderRegistry, Remote};
 use nautilus_store::Store;
 
-use crate::caller::{DIAL_PATIENCE, SHUTDOWN_PATIENCE};
+use crate::caller::SHUTDOWN_PATIENCE;
+use crate::connections::{Connections, GLANCE};
 use crate::figures::Figures;
 use crate::memory::Need;
-use crate::order::Leader;
-use crate::planner::Part;
-use crate::protocol::{self, Job, Message, VERSION};
-use crate::{LOOK, Options, REQUESTS, deal, graph, plan};
+use crate::peers::{self, Arrival, CacheLinks, Target, Use};
+use crate::planner::Outline;
+use crate::protocol::{Job, Message, VERSION};
+use crate::{LOOK, Options, REQUESTS, attended, graph};
 
 /// How long a job may take to end once it is told to stop, before the process ends. `main` gave a task as long.
 const ABORT_GRACE: Duration = Duration::from_secs(10);
@@ -47,7 +50,8 @@ const ABORT_GRACE: Duration = Duration::from_secs(10);
 /// How long a caller that has connected may take to say hello.
 const HELLO_PATIENCE: Duration = Duration::from_secs(10);
 
-/// How long a connection on the data listener may take to say which daemon it is from.
+/// How long a connection may take to say which process it is from, and how long one of a caller's cache waits for the
+/// job of its run.
 const PEER_PATIENCE: Duration = Duration::from_secs(10);
 
 /// How often a daemon sends its figures during a run.
@@ -55,9 +59,6 @@ const HEARTBEAT: Duration = Duration::from_millis(500);
 
 /// How often the watchdog looks at the jobs.
 const TICK: Duration = Duration::from_millis(250);
-
-/// The patience for a connection that is only asked whether something has arrived.
-const GLANCE: Duration = Duration::from_millis(1);
 
 /// A daemon: `nautilus worker`.
 pub struct Daemon {
@@ -102,9 +103,11 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         data,
         advertise,
         limits,
+        kept: Arc::new(Kept::new(options.cache_bytes(limits))),
         sample,
         stopping: AtomicBool::new(false),
         busy: AtomicBool::new(false),
+        visitors: Mutex::default(),
         watches: Mutex::default(),
         is_over: AtomicBool::new(false),
     });
@@ -180,12 +183,15 @@ struct Shared {
     /// The host under which they reach it.
     advertise: String,
     limits: Limits,
+    /// What the cache keeps, from job to job.
+    kept: Arc<Kept>,
     /// See [`Daemon::sample`].
     sample: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     /// Set when the daemon was told to stop. Every wait of a job looks at it.
     stopping: AtomicBool,
     /// Whether a job has the daemon. See [`Slot`].
     busy: AtomicBool,
+    visitors: Mutex<Visitors>,
     /// One per thread of a caller that has not ended.
     watches: Mutex<Vec<Arc<Watch>>>,
     /// Set when `serve` returns, for the watchdog.
@@ -194,6 +200,41 @@ struct Shared {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The connections that callers have dialed for their caches. They come in where callers do, each on a thread of its
+/// own, and may be there before the job that they belong to.
+#[derive(Default)]
+struct Visitors {
+    /// Each with the name of its run and the time when it came.
+    waiting: Vec<(String, Connection, Instant)>,
+    /// The run whose job waits for its connection now.
+    expected: Option<(String, Sender<Arrival>)>,
+}
+
+impl Visitors {
+    fn came(&mut self, run: String, connection: Connection) {
+        match &self.expected {
+            Some((expected, arrive)) if *expected == run => drop(arrive.send(of_the_caller(connection))),
+            _ => {
+                // Those of runs that never sent their job.
+                self.waiting.retain(|(_, _, since)| since.elapsed() < PEER_PATIENCE);
+                self.waiting.push((run, connection, Instant::now()));
+            }
+        }
+    }
+
+    /// Sends the connection of `run` to `arrive`, now or when it comes.
+    fn expect(&mut self, run: &str, arrive: Sender<Arrival>) {
+        match self.waiting.iter().position(|(theirs, _, _)| theirs == run) {
+            Some(at) => drop(arrive.send(of_the_caller(self.waiting.swap_remove(at).1))),
+            None => self.expected = Some((run.to_string(), arrive)),
+        }
+    }
+}
+
+fn of_the_caller(connection: Connection) -> Arrival {
+    Arrival { process: 0, used_for: Use::Cache, connection: Ok(connection) }
 }
 
 /// The daemon's one place for a job. It is given up once: by [`Slot::free`], or when this is dropped.
@@ -352,24 +393,33 @@ struct Prepared {
     graph: Graph,
     /// See [`Need::room`].
     room: u64,
-    /// The connection to every other daemon at the number of its process, and `None` elsewhere.
-    connections: Vec<Option<Connection>>,
+    /// The connections of the cache that `graph` has. The other processes may still plan when this one has, and ask it.
+    cache_links: CacheLinks,
     /// Of this job. It has begun.
     registry: Arc<RecorderRegistry>,
 }
 
 /// A job that every process of the run is ready for.
 struct Started<'a> {
-    caller: Connection,
     job: Job,
+    connections: Connections,
     prepared: Prepared,
     slot: Slot<'a>,
 }
 
-/// The thread of one caller, from its hello to the end of its job.
+/// The thread of one connection of a caller: from its hello to the end of its job, or until it is handed to the job
+/// whose cache it is for.
 fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
-    let Some(run) = greet(shared, &caller) else { return };
-    // The caller plans now, for as long as it takes.
+    let Some(first) = next(shared, &caller, Some(HELLO_PATIENCE)) else { return };
+    let run = match Message::of(&first, caller.peer()) {
+        Ok(Message::Hello { version, run }) => match welcome(shared, &caller, &version) {
+            true => run,
+            false => return,
+        },
+        Ok(Message::Peer { run, process: 0, cache: true }) => return lock(&shared.visitors).came(run, caller),
+        _ => return,
+    };
+    // The caller waits for the other daemons to take part.
     let Some(control) = next(shared, &caller, None) else { return };
     let Ok(Message::Job(job)) = Message::of(&control, caller.peer()) else { return };
     // Another caller may have brought its job since the hello.
@@ -377,21 +427,20 @@ fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
         let _ = caller.send(&Message::refuse(&busy()).control());
         return;
     };
-    let mut must_halt = || {
-        let halt = interrupted(shared, &caller);
-        if halt.is_some() {
-            // All that is left for the job is to end.
-            watch.watched();
-        }
-        halt
-    };
-    let prepared = match prepare(shared, &job, &run, control.bytes, &mut must_halt) {
+    let others = (1..job.names.len()).map(|_| None);
+    let mut connections = Connections::new(job.names.clone(), std::iter::once(Some(caller)).chain(others).collect());
+    let prepared = prepare(shared, &job, &run, control.bytes, &mut connections, watch);
+    let Ok(caller) = connections.get(0) else { return };
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(halt) => {
             slot.free();
             if let Halt::Refuse(error) = halt {
                 // A caller that has gone meanwhile needs no answer.
                 let _ = caller.send(&Message::refuse(&error).control());
+                // It may be sending the deal now. A connection that is closed under it can lose the refusal, so the
+                // caller closes it.
+                while next(shared, caller, None).is_some() {}
             }
             return;
         }
@@ -400,9 +449,12 @@ fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
         return;
     }
     // The caller waits for the other daemons now. Anything but its go means that there is no run.
-    let go = next(shared, &caller, None).map(|control| Message::of(&control, caller.peer()));
+    let waiting = Instant::now();
+    let go = next(shared, caller, None);
+    prepared.registry.waited_for_others(waiting.elapsed());
+    let go = go.map(|control| Message::of(&control, caller.peer()));
     if matches!(go, Some(Ok(Message::Go))) {
-        run_part(shared, Started { caller, job, prepared, slot }, watch);
+        run_part(shared, Started { job, connections, prepared, slot }, watch);
     }
 }
 
@@ -411,24 +463,22 @@ fn busy() -> Error {
     Error::lost("this daemon takes part in another run, and in one at a time")
 }
 
-/// Takes the caller in: answers its hello with what this daemon brings, and returns the name of the caller's run.
-/// `None` if there is no job to come: the caller says nothing or is of another version, or another job has the
-/// daemon, which the caller is told. The connection is then closed by whoever drops it.
-fn greet(shared: &Shared, caller: &Connection) -> Option<String> {
-    let hello = next(shared, caller, Some(HELLO_PATIENCE))?;
-    let Ok(Message::Hello { version, run }) = Message::of(&hello, caller.peer()) else { return None };
+/// Answers the hello of a caller of this version with what this daemon brings. `false` if there is no job to come: the
+/// caller is of another version or another job has the daemon, which the caller is told, or it has gone. The connection
+/// is then closed by whoever drops it.
+fn welcome(shared: &Shared, caller: &Connection, version: &str) -> bool {
     if version != VERSION {
         let error = Error::invalid(format!(
             "this daemon runs nautilus {VERSION}, and the calling process {version}: all processes of a run must have \
              the same version"
         ));
         let _ = caller.send(&Message::refuse(&error).control());
-        return None;
+        return false;
     }
     // Only looked at: the caller learns before it plans that there is no place for its run now.
     if shared.busy.load(SeqCst) {
         let _ = caller.send(&Message::refuse(&busy()).control());
-        return None;
+        return false;
     }
     let welcome = Message::Welcome {
         version: VERSION.to_string(),
@@ -438,8 +488,7 @@ fn greet(shared: &Shared, caller: &Connection) -> Option<String> {
         host: shared.advertise.clone(),
         port: shared.data.port(),
     };
-    caller.send(&welcome.control()).ok()?;
-    Some(run)
+    caller.send(&welcome.control()).is_ok()
 }
 
 /// The next control of the caller. `None` if its connection has ended, if the daemon is told to stop, or after
@@ -458,51 +507,81 @@ fn next(shared: &Shared, caller: &Connection, patience: Option<Duration>) -> Opt
     }
 }
 
-/// Whether a job that prepares its run must give up, and why. The caller says nothing while a daemon prepares, so a
-/// word of it is an error like the end of its connection.
-fn interrupted(shared: &Shared, caller: &Connection) -> Option<Halt> {
-    if shared.stopping.load(SeqCst) {
-        return Some(Halt::Refuse(Error::lost("the daemon was stopped")));
-    }
-    match caller.receive(GLANCE) {
-        Ok(None) => None,
-        Ok(Some(control)) => {
-            let said = Message::of(&control, caller.peer()).map_or("something", |message| message.name());
-            let early = format!("the calling process said {said} before this daemon was ready");
-            Some(Halt::Refuse(Error::internal(early)))
-        }
-        Err(_) => Some(Halt::Gone),
-    }
+/// Whether a job that prepares its run must give up, and why.
+fn interrupted(shared: &Shared, caller: &Connection, watch: &Watch) -> Option<Halt> {
+    let halt = if shared.stopping.load(SeqCst) {
+        Halt::Refuse(Error::lost("the daemon was stopped"))
+    } else if caller.has_ended() {
+        Halt::Gone
+    } else {
+        return None;
+    };
+    // All that is left for the job is to end.
+    watch.watched();
+    Some(halt)
 }
 
-/// Does all that a job needs before it can run: plans its part, and connects to every other daemon of the run. Both
-/// go on at once, because the other daemons dial as soon as they have their jobs.
+/// Does all that a job needs before it can run: connects to every other process of the run, and plans its part once the
+/// caller has divided it.
 ///
-/// `run` is the run that the caller named in its hello, and `constants` are the bytes of the job's control.
-/// `must_halt` is asked a few times a second, and its answer ends this. When this returns, nothing of the job
-/// accepts on the data listener any more.
+/// `run` is the run that the caller named in its hello, `constants` are the bytes of the job's control, and
+/// `connections` has the caller and gets the other daemons. When this returns, nothing of the job accepts on the data
+/// listener any more.
 fn prepare(
     shared: &Shared,
     job: &Job,
     run: &str,
-    constants: Vec<u8>,
-    must_halt: &mut dyn FnMut() -> Option<Halt>,
+    constants: Bytes,
+    connections: &mut Connections,
+    watch: &Watch,
 ) -> std::result::Result<Prepared, Halt> {
     let processes = job.names.len();
     let is_whole =
-        (1..processes).contains(&job.process) && job.deal.len() == processes && job.roster.len() + 1 == processes;
+        (1..processes).contains(&job.process) && job.threads.len() == processes && job.roster.len() + 1 == processes;
     let Some(tier) = Tier::from_number(job.tier).filter(|_| is_whole && job.run == run) else {
-        let (ranges, addresses) = (job.deal.len(), job.roster.len());
+        let (threads, addresses) = (job.threads.len(), job.roster.len());
         let of = format!("run {} at tier {}, after the hello of run {run}", job.run, job.tier);
-        let lists = format!("{processes} names, {ranges} ranges and {addresses} addresses");
+        let lists = format!("{processes} names, {threads} thread counts and {addresses} addresses");
         return Err(Error::internal(format!("a job for process {} of {of}, with {lists}", job.process)).into());
     };
     let registry = RecorderRegistry::new(tier, job.events);
+    registry.begin(shared.limits)?;
+    let began = Instant::now();
+    let caller = connections.get(0)?;
+    let mut to_caches: Vec<_> = job.names.iter().map(|_| None).collect();
+    for (process, used_for, connection) in connect(shared, job, &mut || interrupted(shared, caller, watch))? {
+        match used_for {
+            Use::Run => connections.add(process, connection),
+            Use::Cache => to_caches[process] = Some(connection),
+        }
+    }
+    registry.waited_for_others(began.elapsed());
+    registry.event(Tier::Counters, "run.connected", || {
+        vec![("connections", (processes - 2).into()), ("micros", (began.elapsed().as_micros() as u64).into())]
+    });
+    plan_part(shared, job, constants, registry, connections.get(0)?, to_caches, watch)
+}
+
+/// Makes the connections of the job that are still missing: two to every other daemon, and that of the caller's cache.
+/// `must_halt` is asked a few times a second, and its answer ends this.
+fn connect(
+    shared: &Shared,
+    job: &Job,
+    must_halt: &mut dyn FnMut() -> Option<Halt>,
+) -> std::result::Result<Vec<(usize, Use, Connection)>, Halt> {
     let (arrive, arrivals) = channel();
-    dial_higher(&shared.net, job, &arrive);
+    lock(&shared.visitors).expect(&job.run, arrive.clone());
+    for process in job.process + 1..job.names.len() {
+        for used_for in [Use::Run, Use::Cache] {
+            let (name, address) = (job.names[process].clone(), job.roster[process - 1].clone());
+            let target = Target { process, name, address, used_for };
+            peers::dial(&shared.net, &job.run, job.process, target, &arrive);
+        }
+    }
     let abandoned = AtomicBool::new(false);
-    std::thread::scope(|scope| -> std::result::Result<Prepared, Halt> {
-        let (lower, abandoned) = (1..job.process, &abandoned);
+    std::thread::scope(|scope| {
+        let abandoned = &abandoned;
+        let lower: Vec<_> = (1..job.process).flat_map(|lower| [(lower, Use::Run), (lower, Use::Cache)]).collect();
         if lower.is_empty() {
             drop(arrive);
         } else {
@@ -510,52 +589,29 @@ fn prepare(
             // Without the thread the lower daemons would never arrive.
             Builder::new().name("nautilus-gather".into()).spawn_scoped(scope, gathering).map_err(Error::from)?;
         }
-        let planned = plan_part(shared, job, constants, &registry, must_halt);
-        let prepared = planned.and_then(|(graph, room)| {
-            let connections = connections(processes, &arrivals, must_halt)?;
-            Ok(Prepared { graph, room, connections, registry })
-        });
+        let connected = peers::arrived(2 * (job.names.len() - 2) + 1, &arrivals, must_halt);
+        lock(&shared.visitors).expected = None;
         // Also after a success, when the gathering has ended by itself.
         abandoned.store(true, SeqCst);
-        prepared
+        connected
     })
 }
 
-/// A connection to another daemon of the job as it is made, with the number of its process, or why there is none.
-type Arrival = (usize, Result<Connection>);
-
-/// Dials every daemon that comes after this one in the job, each on a thread of its own that sends the connection
-/// to `arrive`. The lower of two daemons dials, so that there is one connection between them.
+/// Takes from the data listener the connections `missing` of the daemons that come before this one in the job and dial
+/// it, and sends each to `arrive`. Ends when all have come or the job is `abandoned`.
 ///
-/// The threads are left to themselves: one whose job was given up meanwhile ends with its dial, at most
-/// [`DIAL_PATIENCE`] later, and closes what it dialed.
-fn dial_higher(net: &Arc<Net>, job: &Job, arrive: &Sender<Arrival>) {
-    for process in job.process + 1..job.names.len() {
-        let (host, port) = job.roster[process - 1].clone();
-        let name = job.names[process].clone();
-        let (net, tell) = (net.clone(), arrive.clone());
-        let peer = Message::Peer { run: job.run.clone(), process: job.process }.control();
-        let dial = move || {
-            let connection = net.dial(&host, port, DIAL_PATIENCE);
-            let connection = connection.and_then(|connection| connection.send(&peer).map(|()| connection));
-            let _ = tell.send((process, connection.map_err(|error| error.at(name))));
-        };
-        if let Err(error) = Builder::new().name("nautilus-dial".into()).spawn(dial) {
-            let _ = arrive.send((process, Err(error.into())));
-        }
-    }
-}
-
-/// Takes from the data listener the connections of the daemons `lower`, which come before this one in the job and
-/// dial it, and sends each to `arrive`. Ends when all have come or the job is `abandoned`.
-///
-/// A connection counts when its first control is the [`Message::Peer`] of this run and of a daemon that is still
+/// A connection counts when its first control is the [`Message::Peer`] of this run and it is one that is still
 /// missing. Every other is dropped without a word: it is left from a job that was given up, or it is no daemon.
 ///
 /// It waits for the lower daemons without a limit of time. A daemon that cannot dial tells the caller, the caller's
 /// run fails, and the job is abandoned.
-fn gather(data: &Listener, run: &str, lower: Range<usize>, abandoned: &AtomicBool, arrive: &Sender<Arrival>) {
-    let mut missing: Vec<usize> = lower.collect();
+fn gather(
+    data: &Listener,
+    run: &str,
+    mut missing: Vec<(usize, Use)>,
+    abandoned: &AtomicBool,
+    arrive: &Sender<Arrival>,
+) {
     // Those that have connected and not said who they are, each with the time when it connected.
     let mut silent: Vec<(Connection, Instant)> = vec![];
     while !missing.is_empty() && !abandoned.load(SeqCst) {
@@ -564,7 +620,8 @@ fn gather(data: &Listener, run: &str, lower: Range<usize>, abandoned: &AtomicBoo
             Ok(Some(connection)) => silent.push((connection, Instant::now())),
             Ok(None) => {}
             Err(error) => {
-                let _ = arrive.send((missing[0], Err(error)));
+                let (process, used_for) = missing[0];
+                let _ = arrive.send(Arrival { process, used_for, connection: Err(error) });
                 return;
             }
         }
@@ -572,13 +629,15 @@ fn gather(data: &Listener, run: &str, lower: Range<usize>, abandoned: &AtomicBoo
             match connection.receive(GLANCE) {
                 Ok(None) if since.elapsed() < PEER_PATIENCE => silent.push((connection, since)),
                 Ok(Some(control)) => {
-                    let Ok(Message::Peer { run: theirs, process }) = Message::of(&control, connection.peer()) else {
+                    let Ok(Message::Peer { run: theirs, process, cache }) = Message::of(&control, connection.peer())
+                    else {
                         continue;
                     };
-                    let at = missing.iter().position(|lower| *lower == process).filter(|_| theirs == run);
-                    if let Some(at) = at {
+                    let used_for = if cache { Use::Cache } else { Use::Run };
+                    let at = missing.iter().position(|lower| *lower == (process, used_for));
+                    if let Some(at) = at.filter(|_| theirs == run) {
                         missing.swap_remove(at);
-                        let _ = arrive.send((process, Ok(connection)));
+                        let _ = arrive.send(Arrival { process, used_for, connection: Ok(connection) });
                     }
                 }
                 // Closed, broken, or silent for too long.
@@ -588,94 +647,81 @@ fn gather(data: &Listener, run: &str, lower: Range<usize>, abandoned: &AtomicBoo
     }
 }
 
-/// Waits until the connection to every other daemon of the job has arrived. `must_halt` as in [`prepare`].
-fn connections(
-    processes: usize,
-    arrivals: &Receiver<Arrival>,
-    must_halt: &mut dyn FnMut() -> Option<Halt>,
-) -> std::result::Result<Vec<Option<Connection>>, Halt> {
-    let mut connections: Vec<Option<Connection>> = (0..processes).map(|_| None).collect();
-    // All but the caller and this process.
-    let mut missing = processes - 2;
-    while missing > 0 {
-        match arrivals.recv_timeout(LOOK) {
-            Ok((process, Ok(connection))) => {
-                if connections[process].replace(connection).is_none() {
-                    missing -= 1;
-                }
-            }
-            Ok((_, Err(error))) => return Err(error.into()),
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(halt) = must_halt() {
-                    return Err(halt);
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(Error::internal("the connections to the other daemons ended without a word").into());
-            }
-        }
-    }
-    Ok(connections)
-}
-
-/// Plans the job as the caller did, keeps this process's part of it, and builds the graph. Returns the graph and
-/// the room for what other processes send ([`Need::room`]).
+/// Waits for the caller's [`Message::Deal`], plans this process's part of it, and builds the graph. `to_caches` are the
+/// connections to the caches of the other processes.
 ///
-/// What the caller is told if this fails: with an error of kind `Data` that the inputs which this process reads are
-/// not the caller's, and with an error of kind `Memory` what the part needs and what the limit of this process is.
+/// With an error of kind `Memory` the caller is told what the part needs and what the limit of this process is.
 fn plan_part(
     shared: &Shared,
     job: &Job,
-    constants: Vec<u8>,
-    registry: &Arc<RecorderRegistry>,
-    must_halt: &mut dyn FnMut() -> Option<Halt>,
-) -> std::result::Result<(Graph, u64), Halt> {
+    constants: Bytes,
+    registry: Arc<RecorderRegistry>,
+    caller: &Connection,
+    to_caches: Vec<Option<Connection>>,
+    watch: &Watch,
+) -> std::result::Result<Prepared, Halt> {
     let limits = shared.limits;
-    registry.begin(limits)?;
     let store = Store::with_recorder(REQUESTS, registry.store());
-    let part = Part::Worker { leader: Leader::from_number(job.leader) };
+    // Before the wait: another process that has the deal earlier asks this one for headers.
+    let (cache, cache_links) = CacheLinks::start(store, shared.kept.clone(), job.process, to_caches)?;
+    let plan = Plan::from_json(&job.document)?;
     let decoded = decode_constants(&constants)?;
     // They can be as large as a raster, and the plan keeps what it needs of the decoded ones.
     drop(constants);
+
+    let waiting = Instant::now();
+    let deal = loop {
+        if let Some(halt) = interrupted(shared, caller, watch) {
+            return Err(halt);
+        }
+        let said = caller.receive(LOOK).map_err(|_| Halt::Gone)?;
+        match said.map(|control| Message::of(&control, caller.peer())).transpose()? {
+            None => {}
+            Some(Message::Deal { deal, versions }) => {
+                cache.learn(versions);
+                break deal;
+            }
+            Some(other) => return Err(Error::internal(format!("{} where deal was due", other.name())).into()),
+        }
+    };
+    registry.waited_for_others(waiting.elapsed());
+
     let mut halt = None;
-    let planned = plan(&job.document, &decoded, &store, limits.threads, part, &mut || {
-        halt = must_halt();
+    let mut must_halt = || {
+        halt = interrupted(shared, caller, watch);
         halt.is_some()
+    };
+    let planned = attended(&cache, &mut must_halt, || {
+        let outline = Outline::open_with(&plan, &decoded, &cache, &deal)?;
+        cache.own(outline.owners(&deal)?);
+        outline.plan(&cache, &deal, job.process, limits.threads)
     });
     if let Some(halt) = halt {
         return Err(halt);
     }
-    let mut planned = planned?;
+    let plan = planned?.physical;
     drop(decoded);
-    if protocol::hex(&deal::digest(&planned.physical)) != job.digest {
-        let differ = "this process reads other inputs than the calling process: the splits differ";
-        return Err(Error::data(differ).into());
-    }
-    let ranges: Vec<_> = job.deal.iter().map(|&(start, end)| start..end).collect();
-    deal::cut(&mut planned, &ranges, job.process)?;
-    let plan = planned.physical;
-    let need = Need::of(&plan)?;
+    let need = Need::of(&plan, Some(&shared.kept))?;
     need.check(limits.memory)?;
     // No text of the plan: the figures of a daemon carry none, and the caller has that of the whole run.
     registry.opens(|| Ok(String::new()))?;
-    Ok((graph(plan, need.fixed(), store)?, need.room()))
+    Ok(Prepared { graph: graph(plan, need.fixed(), cache)?, room: need.room(), cache_links, registry })
 }
 
 /// Runs this process's part of a job to its end, sends the caller the last figures, and closes the connections of
 /// the run.
 fn run_part(shared: &Shared, started: Started<'_>, watch: &Watch) {
-    let Started { caller, job, prepared, slot } = started;
-    let Prepared { mut graph, room, mut connections, registry } = prepared;
+    let Started { job, connections, prepared, slot } = started;
+    let Prepared { mut graph, room, cache_links: _cache_links, registry } = prepared;
     // The run must get on from here, or end.
     watch.watched();
-    connections[0] = Some(caller);
     let name = job.names[job.process].clone();
     let others = job.names.len() - 1;
     let links = Links::start(
         &shared.net,
         LinksConfig {
             process: job.process,
-            connections,
+            connections: connections.into_each(),
             room,
             recorder: registry.transport(&job.names),
             names: job.names,
@@ -717,13 +763,21 @@ fn run_part(shared: &Shared, started: Started<'_>, watch: &Watch) {
     links.shutdown(SHUTDOWN_PATIENCE);
 }
 
-/// Sends the caller the figures of this process every [`HEARTBEAT`], until the run is `over`.
+/// Sends the caller the figures of this process every [`HEARTBEAT`], until the run is `over`. A beat is left out
+/// while the one before it is not written: the caller uses only the newest figures, and the beats to a caller that
+/// does not read would otherwise collect in the line, which has no bound.
 fn heartbeat(shared: &Shared, registry: &RecorderRegistry, name: &str, links: &Links, over: &Flag) {
+    // Tells when the beat that was sent last is written.
+    let mut last: Option<Written> = None;
     while !over.wait(HEARTBEAT) {
+        if last.as_ref().is_some_and(|written| written.try_recv().is_err_and(|error| error.is_empty())) {
+            continue;
+        }
         let beat = Message::Heartbeat { figures: figures(shared, registry, name) };
-        // The connection to the caller has ended, and the run ends by that.
-        if links.control(0, beat.control()).is_err() {
-            return;
+        match links.control_written(0, beat.control()) {
+            Ok(written) => last = Some(written),
+            // The connection to the caller has ended, and the run ends by that.
+            Err(_) => return,
         }
     }
 }
@@ -829,6 +883,67 @@ mod tests {
             assert!(flag.wait(Duration::from_secs(60)));
         });
         assert!(flag.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_heartbeat_is_left_out_while_the_one_before_it_is_not_written() {
+        let net = Arc::new(Net::new(Security::default()).unwrap());
+        // The caller is a socket that reads nothing until this test tells it to.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connection = net.dial("127.0.0.1", port, Duration::from_secs(10)).unwrap();
+        let (mut caller, _) = listener.accept().unwrap();
+        // `sample` is called once for every beat that is made.
+        let beats = Arc::new(AtomicU64::new(0));
+        let made = beats.clone();
+        let shared = Shared {
+            data: net.listen("127.0.0.1", 0).unwrap(),
+            net: net.clone(),
+            advertise: String::new(),
+            limits: Limits { threads: 1, memory: 1 << 30 },
+            kept: Arc::new(Kept::new(0)),
+            visitors: Mutex::default(),
+            sample: Some(Box::new(move || {
+                made.fetch_add(1, SeqCst);
+                None::<String>
+            })),
+            stopping: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            watches: Mutex::default(),
+            is_over: AtomicBool::new(false),
+        };
+        let links = Links::start(
+            &net,
+            LinksConfig {
+                process: 1,
+                names: ["local", "worker-0@a"].map(String::from).to_vec(),
+                connections: vec![Some(connection), None],
+                room: 1 << 20,
+                recorder: None,
+                on_control: Box::new(|_, _| {}),
+            },
+        );
+        // More bytes than the system takes for a socket that nobody reads, so the line stands still behind them.
+        links.control(0, Control { text: String::new(), bytes: vec![0; 64 << 20].into() }).unwrap();
+
+        let (registry, over) = (RecorderRegistry::new(Tier::Off, 0), Flag::default());
+        std::thread::scope(|scope| {
+            // Also when an assertion fails, so that the scope does not wait for the thread for ever.
+            let _over = SetAtEnd(&over);
+            scope.spawn(|| heartbeat(&shared, &registry, "worker-0@a", &links, &over));
+            std::thread::sleep(6 * HEARTBEAT);
+            assert_eq!(beats.load(SeqCst), 1, "the first beat is in line, and none is made behind it");
+
+            // The caller reads from now on, and the beats go on. The wait is shorter than the silence that ends a
+            // connection, because this caller writes nothing.
+            std::thread::spawn(move || std::io::copy(&mut caller, &mut std::io::sink()));
+            let start = Instant::now();
+            while beats.load(SeqCst) < 3 && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(GLANCE);
+            }
+            links.shutdown(Duration::ZERO);
+        });
+        assert!(beats.load(SeqCst) >= 3, "{} beats", beats.load(SeqCst));
     }
 
     #[test]

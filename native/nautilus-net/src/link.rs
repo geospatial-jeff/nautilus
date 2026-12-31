@@ -16,25 +16,36 @@
 //! - **The task that reads says why a connection has ended, if it can.** A write often fails because the other side
 //!   has closed, and what it said before, such as its error, is then still to be read. So a write that fails stops
 //!   the writing at once and ends the link only [`LAST_WORDS`] later, if the task that reads has not ended it first.
-//! - **A connection whose line is shut is read until the other side has closed too** ([`Link::shut`]). The system
-//!   answers bytes that arrive on a closed socket with a reset, and the other side may then lose what it has not
-//!   read yet: the last that this side wrote, which is often the error of the run.
+//! - **Each side closes its own direction in order.** The side whose line is shut first ([`Link::shut`]) writes
+//!   what is in line, says that nothing follows, and goes on reading until the other side has closed too. The
+//!   system answers bytes that arrive on a closed socket with a reset, and the other side may then lose what it
+//!   has not read yet: the last that this side wrote, which is often the error of the run. The other side, when
+//!   its task that reads comes to that end, drops what it has in line, says in its own direction that nothing
+//!   follows, and ends the link. With TLS it is the closing message of TLS that says so, and a side that ended
+//!   without it would be read as a connection that was cut.
+//! - **Only a wait for bytes counts as silence** ([`SILENCE`], [`Timed`]). A task that waits for room or for a run
+//!   does not read, on purpose, and no limit may lie around those waits; the crate's documentation says why.
+//! - **A frame of the kind `Idle` waits for no run and changes nothing.** It also comes before a run has the
+//!   connection, so the task that reads drops it where it reads it.
 //! - **No lock of a link is held while the engine or the run is called,** with one exception that [`Link::adopt`]
 //!   explains. The calls come back into this crate.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{RecvTimeoutError, bounded};
 use nautilus_core::telemetry::{PeerRecorder, TransportRecorder};
 use nautilus_core::{Error, Payload, Result, To};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
+use tokio::time::{Sleep, sleep_until, timeout};
 
 use crate::links::{Arrival, Run};
 use crate::wire::{self, Arriving, Control, Frame, Header, Kind};
@@ -43,33 +54,105 @@ use crate::{lock, not_on_net_thread, remaining, until};
 /// Bytes that the task that reads asks the system for at a time. A body that is larger is read straight into its
 /// place.
 const READ_AHEAD: usize = 1 << 16;
+/// Bytes of a frame that the task that writes gathers before it hands them to the system: a frame that is smaller
+/// leaves in one write, and so do the small parts of a larger one that follow each other. A part of this size or
+/// more is written as it lies and not copied.
+const GATHER: usize = 1 << 16;
 /// The most that is written in one piece. After each piece [`Link::written`] moves, by which [`Connection::send`]
 /// tells a slow connection from one that stands still.
 const PIECE: usize = 1 << 20;
-/// How long [`Connection::send`] waits without a byte being written before it gives the connection up.
+/// How long [`Connection::send`] waits without a byte being written before it gives the connection up. It looks
+/// once in this time whether [`Link::written`] has moved, so it gives up one to two of these times after the count
+/// last moved. A piece under [`GATHER`] bytes moves the count when it is gathered, so a look can find the count
+/// moved by bytes that the system has not taken.
 const STALL: Duration = Duration::from_secs(30);
 /// How long the task that reads has, after a write has failed, to come to what the other side said last.
 const LAST_WORDS: Duration = Duration::from_secs(2);
+/// How long the task that reads gives the task that writes to close this side's direction, once the other side has
+/// closed. A side that closed in order still reads, so only a frame that is being written takes longer, and that
+/// frame is then cut.
+const CLOSE: Duration = Duration::from_secs(1);
+/// How long the task that writes has nothing to write before it writes a frame of the kind [`Kind::Idle`], so that
+/// the other side reads something from a live process about this often.
+pub(crate) const IDLE_TIME: Duration = Duration::from_secs(5);
+/// How long the task that reads waits for a byte before it ends the link as broken.
+///
+/// It is six times [`IDLE_TIME`] because a live process can be late. Its task that writes shares the two threads of
+/// the net with all connections of its process, and gets no turn while both make a step that does not wait: one
+/// encodes or decodes the Arrow stream of a table, encrypts or decrypts for TLS, or calls into the run. A silence
+/// that such a step could reach would end the links of a process that is only busy, so this stays well above the
+/// idle time and the longest such step together.
+pub(crate) const SILENCE: Duration = Duration::from_secs(30);
+
+/// [`IDLE_TIME`] and [`SILENCE`], or the shorter times that a test gave its `Net`.
+#[derive(Clone, Copy)]
+pub(crate) struct Times {
+    pub(crate) idle: Duration,
+    pub(crate) silence: Duration,
+}
 
 /// A stream that is through TLS, if there is any, and through the handshake.
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub(crate) type Stream = Box<dyn Io>;
-pub(crate) type Reader = BufReader<ReadHalf<Stream>>;
-pub(crate) type Writer = WriteHalf<Stream>;
+pub(crate) type Reader = BufReader<Timed<ReadHalf<Stream>>>;
+pub(crate) type Writer = BufWriter<WriteHalf<Stream>>;
 
-/// The two directions of a stream, each for its task.
-pub(crate) fn split(stream: Stream) -> (Reader, Writer) {
+/// The two directions of a stream, each for its task. A read fails when it has waited `silence` for a byte.
+pub(crate) fn split(stream: Stream, silence: Duration) -> (Reader, Writer) {
     let (reader, writer) = tokio::io::split(stream);
-    (BufReader::with_capacity(READ_AHEAD, reader), writer)
+    let reader = Timed { inner: reader, silence, limit: None, is_waiting: false };
+    (BufReader::with_capacity(READ_AHEAD, reader), BufWriter::with_capacity(GATHER, writer))
+}
+
+/// The reading direction of a stream, on which a wait for bytes has an end: a read that has waited `silence` and got
+/// no byte fails with `no byte arrived for {silence}`.
+///
+/// The time counts from where a read began to wait, and every read that returns ends that wait. So it limits how
+/// long nothing arrives and not how long a body takes that keeps arriving, and no time counts while the task that
+/// reads waits for something else than bytes.
+pub(crate) struct Timed<R> {
+    inner: R,
+    silence: Duration,
+    /// Runs out when the wait that is under way has lasted `silence`. Made at the first wait.
+    limit: Option<Pin<Box<Sleep>>>,
+    /// A read waits for bytes, and `limit` is set for that wait.
+    is_waiting: bool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Timed<R> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if read.is_ready() {
+            this.is_waiting = false;
+            return read;
+        }
+        if !this.is_waiting {
+            this.is_waiting = true;
+            let end = tokio::time::Instant::now() + this.silence;
+            match this.limit.as_mut() {
+                Some(limit) => limit.as_mut().reset(end),
+                None => this.limit = Some(Box::pin(sleep_until(end))),
+            }
+        }
+        match this.limit.as_mut().map(|limit| limit.as_mut().poll(cx)) {
+            Some(Poll::Ready(())) => {
+                let silent = format!("no byte arrived for {:?}", this.silence);
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, silent)))
+            }
+            _ => Poll::Pending,
+        }
+    }
 }
 
 /// What waits to be written.
 pub(crate) enum Out {
     Control {
         control: Control,
-        /// Told when the control is written, for [`Connection::send`]. Dropped untold if it never is.
-        written: Option<Sender<()>>,
+        /// Called when the control is written, for [`Connection::send`], [`Connection::post_held`] and
+        /// `Links::control_written`. Dropped without a call if it never is, and never behind a lock of the link.
+        written: Option<Box<dyn FnOnce() + Send>>,
     },
     Payload {
         seq: u64,
@@ -90,7 +173,8 @@ pub(crate) enum Out {
 pub(crate) enum Ended {
     /// The other side closed it between two frames.
     Closed,
-    /// It broke: the system reported an error, it was closed in the middle of a frame, or it stood still.
+    /// It broke: the system reported an error, it was closed in the middle of a frame or without the closing message
+    /// of TLS, no byte arrived for [`SILENCE`], or none could be written for [`STALL`].
     Broken(String),
     /// What arrived is no frame, or what was to be sent has none.
     Fault(Error),
@@ -155,13 +239,17 @@ pub(crate) struct Link {
     out: Mutex<Outbox>,
     /// Wakes the task that writes: something is in line, or the line is shut.
     more: Notify,
+    /// How long the task that writes has nothing to write before it writes a frame of the kind `Idle`.
+    idle: Duration,
+    /// Told by the task that writes when it writes no more: it has closed its direction, or a write has failed.
+    write_over: Notify,
     inward: Mutex<Inward>,
     /// Told when `inward` changes, for [`Connection::receive`] and [`Link::wait_ended`].
     changed: Condvar,
     /// Wakes the task that reads when a run takes the connection.
     taken_over: Notify,
     tasks: Mutex<Tasks>,
-    /// Bytes written so far.
+    /// Bytes that the task that writes has handed on so far: to the system, or to what it gathers.
     written: AtomicU64,
     /// A run has the connection, so dropping the [`Connection`] no longer closes it.
     adopted: AtomicBool,
@@ -189,6 +277,13 @@ async fn read(link: Arc<Link>, _ending: Ending, mut reader: Reader, first: Optio
         Ok(never) => match never {},
         Err(cause) => cause,
     };
+    if matches!(cause, Ended::Closed) {
+        // This side closes its direction before the link ends: the task that writes finds its line shut and empty,
+        // and shuts the stream. If that task has stopped before, it has told so, and this does not wait.
+        link.stop_writing();
+        link.more.notify_one();
+        let _ = timeout(CLOSE, link.write_over.notified()).await;
+    }
     link.end(cause);
 }
 
@@ -202,13 +297,19 @@ async fn write(link: Arc<Link>, mut ending: Ending, mut writer: Writer) {
                 None => None,
             }
         };
-        let Some(out) = next else {
+        let written = match next {
+            Some(out) => link.write_out(&mut writer, out).await,
             // `push` leaves a permit if nobody waits here yet, so what it put in line meanwhile is not missed.
-            link.more.notified().await;
-            continue;
+            None => match timeout(link.idle, link.more.notified()).await {
+                Ok(()) => continue,
+                // Nothing to write for that long: the other side is to read that this one is still there. The
+                // frame is none of a run, and is not counted in the traffic of one.
+                Err(_) => link.write_frame(&mut writer, Frame::word(Kind::Idle, 0)).await,
+            },
         };
-        if let Err(cause) = link.write_out(&mut writer, out).await {
+        if let Err(cause) = written {
             link.stop_writing();
+            link.write_over.notify_one();
             if matches!(cause, Ended::Broken(_)) {
                 tokio::time::sleep(LAST_WORDS).await;
             }
@@ -217,19 +318,30 @@ async fn write(link: Arc<Link>, mut ending: Ending, mut writer: Writer) {
         }
     }
     // The line is shut and written. The other side is told that nothing follows, and the link is left to the task
-    // that reads, which ends it when the other side has closed too.
+    // that reads: it ends the link when the other side has closed too, and waits for this if the other side closed
+    // first.
     let _ = writer.shutdown().await;
+    link.write_over.notify_one();
     ending.0 = None;
 }
 
 impl Link {
-    /// Starts the two tasks of a connection. `first` is the header of the first frame if it is read already. To be
-    /// called in a task of the net, which is where connections are made.
-    pub(crate) fn start(reader: Reader, writer: Writer, peer: String, first: Option<Header>) -> Arc<Link> {
+    /// Starts the two tasks of a connection. `first` is the header of the first frame if it is read already, and
+    /// `idle` is [`IDLE_TIME`] unless a test has another. To be called in a task of the net, which is where
+    /// connections are made.
+    pub(crate) fn start(
+        reader: Reader,
+        writer: Writer,
+        peer: String,
+        first: Option<Header>,
+        idle: Duration,
+    ) -> Arc<Link> {
         let link = Arc::new(Link {
             peer,
             out: Mutex::new(Outbox { line: VecDeque::new(), shut: false }),
             more: Notify::new(),
+            idle,
+            write_over: Notify::new(),
             inward: Mutex::new(Inward { mode: Mode::Before { controls: VecDeque::new(), at_run: false }, ended: None }),
             changed: Condvar::new(),
             taken_over: Notify::new(),
@@ -300,6 +412,11 @@ impl Link {
     pub(crate) fn shut(&self) {
         lock(&self.out).shut = true;
         self.more.notify_one();
+    }
+
+    /// Whether the link has ended.
+    pub(crate) fn has_ended(&self) -> bool {
+        lock(&self.inward).ended.is_some()
     }
 
     /// Waits until the link has ended, or until `deadline`.
@@ -401,21 +518,29 @@ impl Link {
             Out::End => (Frame::word(Kind::End, 0), None),
             Out::Failed(error) => (Frame::failed(&error), None),
         };
+        let bytes = frame.bytes();
+        self.write_frame(writer, frame).await?;
+        if let Some(meter) = self.meter() {
+            meter.frames_sent.add(1);
+            meter.bytes_sent.add(bytes);
+        }
+        if let Some(written) = written {
+            written();
+        }
+        Ok(())
+    }
+
+    /// Writes one frame whole. An error leaves the connection in the middle of a frame.
+    async fn write_frame(&self, writer: &mut Writer, frame: Frame) -> std::result::Result<(), Ended> {
         for part in frame.parts() {
             for piece in part.chunks(PIECE) {
                 writer.write_all(piece).await?;
                 self.written.fetch_add(piece.len() as u64, SeqCst);
             }
         }
-        // TLS keeps what it is given until it is told to send it.
+        // The frame is complete. Its parts under `GATHER` bytes have only been gathered until here, and TLS may
+        // still hold what the socket did not take at once.
         writer.flush().await?;
-        if let Some(meter) = self.meter() {
-            meter.frames_sent.add(1);
-            meter.bytes_sent.add(frame.bytes());
-        }
-        if let Some(written) = written {
-            let _ = written.send(());
-        }
         Ok(())
     }
 
@@ -478,6 +603,8 @@ impl Link {
                         _ => run.arrived(Arrival::Failed(wire::error(&head)?))?,
                     }
                 }
+                // Not counted: the traffic of a run is what the run sent.
+                Kind::Idle => {}
             }
         }
     }
@@ -528,11 +655,11 @@ impl Link {
 }
 
 /// An authenticated stream of frames to one other process. Before the run, the engine talks on it with
-/// [`send`](Connection::send) and [`receive`](Connection::receive); for the run it hands it to
+/// [`send`](Connection::send), [`post`](Connection::post) and [`receive`](Connection::receive); for the run it hands it to
 /// [`Links::start`](crate::Links::start). Dropping it closes the connection at once: what the other side has sent
 /// and this side has not read is lost.
 ///
-/// Neither call may be made where a control is handed over
+/// None of the calls that wait may be made where a control is handed over
 /// ([`LinksConfig::on_control`](crate::LinksConfig::on_control)); the crate's documentation says why.
 pub struct Connection {
     link: Arc<Link>,
@@ -554,16 +681,48 @@ impl Connection {
         self.link.peer()
     }
 
+    /// Whether the connection has ended. Controls that arrived before may still be there for
+    /// [`receive`](Connection::receive).
+    pub fn has_ended(&self) -> bool {
+        self.link.has_ended()
+    }
+
+    /// Puts a control in line behind those that were sent before, and does not wait. That it cannot be written is found
+    /// by the next call that needs the connection. An error of kind `Lost` if the connection has ended already.
+    pub fn post(&self, control: Control) -> Result<()> {
+        match self.link.push(Out::Control { control, written: None }) {
+            true => Ok(()),
+            false => Err(self.link.lost()),
+        }
+    }
+
+    /// As [`post`](Connection::post), and drops `held` when the control is written or never will be: for whoever may
+    /// have only so many bytes in line. It is dropped on any thread, so its drop must not wait.
+    pub fn post_held(&self, control: Control, held: Box<dyn Send>) -> Result<()> {
+        match self.link.push(Out::Control { control, written: Some(Box::new(move || drop(held))) }) {
+            true => Ok(()),
+            false => Err(self.link.lost()),
+        }
+    }
+
+    /// Closes the connection as a drop does, while others still use it: a call that waits on it returns at once.
+    pub fn close(&self) {
+        self.link.end(Ended::Here);
+    }
+
     /// Sends a control and waits until it is written. That says nothing about whether the other side has read it.
     ///
-    /// An error of kind `Lost` if the connection has ended, and if no byte could be written for 30 seconds: the
-    /// connection is then closed, because the other side no longer reads. A connection that ended because what
-    /// arrived was no frame returns that fault instead, with the peer in front and its own kind: `Invalid` for a
-    /// listener that expects the handshake of a secret that this side does not have.
+    /// An error of kind `Lost` if the connection has ended, and if no byte could be written for 30 seconds, which
+    /// is found within 60: the connection is then closed, because the other side no longer reads. A connection
+    /// that ended because what arrived was no frame returns that fault instead, with the peer in front and its own
+    /// kind: `Invalid` for a listener that expects the handshake of a secret that this side does not have.
     pub fn send(&self, control: &Control) -> Result<()> {
         not_on_net_thread("Connection::send")?;
         let (written, wait) = bounded(1);
-        if !self.link.push(Out::Control { control: control.clone(), written: Some(written) }) {
+        let tell = Box::new(move || {
+            let _ = written.send(());
+        });
+        if !self.link.push(Out::Control { control: control.clone(), written: Some(tell) }) {
             return Err(self.link.lost());
         }
         let mut seen = self.link.written.load(SeqCst);
@@ -620,5 +779,69 @@ impl Drop for Connection {
         if !self.link.adopted.load(SeqCst) {
             self.link.end(Ended::Here);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{DuplexStream, duplex};
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    /// One end of a connection in memory that says whether its writing direction was shut, which is where a stream
+    /// with TLS sends its closing message. The other end reads the same end of the bytes whether this one is shut
+    /// or dropped, so only this tells the two apart.
+    struct Watched {
+        inner: DuplexStream,
+        is_shut: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for Watched {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Watched {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.is_shut.store(true, SeqCst);
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[test]
+    fn the_side_that_closes_second_shuts_its_direction_before_its_link_ends() {
+        let runtime = Builder::new_current_thread().enable_time().build().expect("a runtime");
+        runtime.block_on(async {
+            let (near, far) = duplex(1 << 16);
+            let is_shut = Arc::new(AtomicBool::new(false));
+            let near: Stream = Box::new(near);
+            let far: Stream = Box::new(Watched { inner: far, is_shut: is_shut.clone() });
+            let start = |stream: Stream, peer: &str| {
+                let (reader, writer) = split(stream, SILENCE);
+                Link::start(reader, writer, peer.to_string(), None, IDLE_TIME)
+            };
+            let (first, second) = (start(near, "second"), start(far, "first"));
+
+            first.shut();
+            let both_ended = async {
+                while !(first.has_ended() && second.has_ended()) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            timeout(Duration::from_secs(10), both_ended).await.expect("both links end");
+            assert!(is_shut.load(SeqCst), "the side that closed second dropped its stream and did not shut it");
+            let causes = [&first, &second].map(|link| lock(&link.inward).ended.clone());
+            assert!(causes.iter().all(|cause| matches!(cause, Some(Ended::Closed))), "{causes:?}");
+        });
     }
 }

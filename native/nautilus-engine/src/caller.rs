@@ -1,56 +1,59 @@
 //! The calling process's side of a run on several processes: [`run_on`] and [`explain_on`].
 //!
-//! The calling process dials the daemons, plans, deals the splits, and sends every daemon its job. When each has
-//! answered that it is ready, it tells all to go and runs its own part like a run on one process, with the daemons
-//! as the other processes of its graph. `protocol` has the messages in their order.
+//! The calling process dials the daemons, sends each its job, divides the run, and tells all how. It plans its own part
+//! while they plan theirs. When each has answered that it is ready, it tells all to go and runs its part like a run on
+//! one process, with the daemons as the other processes of its graph. `protocol` has the messages in their order.
 //!
 //! What must not be broken here:
 //!
-//! - **The calling thread never waits on a connection before the run is over.** It waits for a thread or for the
-//!   runtime, and looks at `cancel` a few times a second while it does. A daemon that does not answer can therefore
-//!   hold up a thread of [`Start`], and never the user's Ctrl-C.
+//! - **The calling thread waits for nothing longer than [`LOOK`] without a look at `cancel`.** So it sends with
+//!   `Connection::post`, which does not wait, and leaves the dials to threads. A daemon that does not answer never holds
+//!   up the user's Ctrl-C.
 //! - **A daemon that has a job is always told how the job ends.** Before the run, giving up means dropping the
 //!   connections, and a daemon whose caller is gone ends its job. Once [`Links`] has the connections, a failure is
 //!   told on them: by the runtime if the run has begun, by this module if it has not.
 //! - **The connections are closed only after the wait for the `Finished` of every daemon.** What [`run_on`] says
-//!   about the last figures and about daemons that are free again rests on that order.
+//!   about the last figures and about daemons that are free again rests on that order. The wait leaves out a daemon
+//!   whose connection has ended, because its `Finished` cannot come any more: of such a daemon there are no last
+//!   figures, and nothing says that it is free again.
 
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Builder;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow::array::RecordBatch;
-use nautilus_core::plan::Constant;
+use bytes::Bytes;
+use nautilus_cache::{Cache, Kept};
+use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, ErrorKind, Result};
 use nautilus_net::{Connection, Control, Links, LinksConfig, Net, Security, encode_constants};
 use nautilus_runtime::{Graph, Limits, Peers, RecorderRegistry, Remote};
 use nautilus_store::Store;
 
+use crate::connections::Connections;
+use crate::deal::Deal;
 use crate::explain::{self, Processes};
 use crate::figures::Others;
 use crate::memory::Need;
-use crate::planner::Part;
+use crate::peers::{self, CacheLinks, Target, Use};
+use crate::planner::Outline;
 use crate::protocol::{self, Job, Message, VERSION};
-use crate::{LOOK, Options, REQUESTS, deal, graph, headers, plan};
+use crate::{LOOK, Options, REQUESTS, attended, graph, headers};
 
-/// How long a daemon is dialed before the run fails.
+/// How long a process tries to connect to a daemon before the run fails: the patience of [`Net::dial`], which says
+/// what a dial can take beyond it.
 pub(crate) const DIAL_PATIENCE: Duration = Duration::from_secs(30);
 
 /// How long a daemon may take to answer the first message. It answers before it plans anything, so one that takes
 /// longer does not work.
 const WELCOME_PATIENCE: Duration = Duration::from_secs(30);
 
-/// How long a daemon may take to be ready for its job beyond [`SLOWER`] times what this process took to plan. The
-/// daemon reads the same headers and then dials the other daemons, so one that takes longer does not work, and a
-/// run without this limit would wait for it until its user gave up.
+/// How long a daemon may take to be ready after this process has planned. It plans at the same time and opens about as
+/// many headers, so one that takes longer does not work.
 const READY_PATIENCE: Duration = Duration::from_secs(120);
-
-/// See [`READY_PATIENCE`]. A daemon may be farther from the inputs than the calling process.
-const SLOWER: u32 = 20;
 
 /// How long the caller waits for the last figures of the daemons after a run that ended well.
 const FINISHED_PATIENCE: Duration = Duration::from_secs(10);
@@ -102,14 +105,15 @@ pub fn run_on(
     let limits = options.limits()?;
     registry.begin(limits)?;
     let mut cancel = Asked { cancel, is_asked: false };
-    let result = run_with_daemons(document, constants, limits, cluster, registry, &mut cancel);
-    // The runtime has said so already if it was reached.
+    let kept = Arc::new(Kept::new(options.cache_bytes(limits)));
+    let result = run_with_daemons(document, constants, limits, &kept, cluster, registry, &mut cancel);
+    // Said already if the run came as far as its connections being in use.
     registry.finish(result.as_ref().err());
     result
 }
 
-/// What [`run_on`] would do with the same arguments, as text: the plan of this process, and how the splits are dealt
-/// to all. It dials the daemons for their threads and their memory limits and closes the connections again, so no
+/// What [`run_on`] would do with the same arguments, as text: the plan of this process, and how the run is dealt to
+/// all. It dials the daemons for their threads and their memory limits and closes the connections again, so no
 /// daemon starts anything. With no daemon it is [`explain_with_cancel`](crate::explain_with_cancel).
 pub fn explain_on(
     document: &str,
@@ -124,80 +128,86 @@ pub fn explain_on(
     let limits = options.limits()?;
     let mut cancel = Asked { cancel, is_asked: false };
     let net = Arc::new(Net::new(cluster.security.clone())?);
-    // The conversations end with this statement, so no daemon is kept from other work while this process plans.
     let welcomes = Start::dial(&net, &cluster.daemons, &run_id())?.welcomes(&mut || cancel.ask())?;
+    // The connections are closed here, so no daemon is kept from other work while this process plans.
+    let welcomes: Vec<_> = welcomes.into_iter().map(|(welcomed, _)| welcomed).collect();
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
-    let store = Store::with_recorder(REQUESTS, recorder.clone());
-    let mut planned = plan(document, constants, &store, limits.threads, Part::Caller, &mut || cancel.ask())?;
+    // It reads the headers of its own part alone, for which it needs no other process.
+    let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
     let team = Team::new(limits, &welcomes);
-    let whole = planned.physical.splits.clone();
-    let ranges = deal::deal(&whole, &team.threads);
-    deal::cut(&mut planned, &ranges, 0)?;
-    let headers = headers(recorder.as_deref());
-    explain::explain_several(&planned.physical, planned.leader, limits, headers, &team.processes(&ranges), &whole)
+    let plan = Plan::from_json(document)?;
+    let (deal, planned) = attended(&cache, &mut || cancel.ask(), || {
+        let mut outline = Outline::open(&plan, constants, &cache)?;
+        let deal = outline.deal(&team.threads)?;
+        let planned = outline.plan(&cache, &deal, 0, limits.threads)?;
+        Ok((deal, planned))
+    })?;
+    let (headers, kept) = (headers(recorder.as_deref()), Kept::new(options.cache_bytes(limits)));
+    explain::explain_several(&planned.physical, planned.leader, limits, headers, &team.processes(&deal), &kept)
 }
 
 fn run_with_daemons(
     document: &str,
     constants: &[Constant],
     limits: Limits,
+    kept: &Arc<Kept>,
     cluster: &Cluster,
     registry: &Arc<RecorderRegistry>,
     cancel: &mut Asked<'_>,
 ) -> Result<Vec<Option<RecordBatch>>> {
+    let plan = Plan::from_json(document)?;
+    // The registry has just begun the run, so this is where the time of `run.connected` counts from.
+    let began = Instant::now();
     let net = Arc::new(Net::new(cluster.security.clone())?);
     let run = run_id();
     // From here to `Links::start`, an error returns at once: the connections are dropped with what holds them, which
     // is how a daemon learns that there will be no run.
-    let start = Start::dial(&net, &cluster.daemons, &run)?;
-    let welcomes = start.welcomes(&mut || cancel.ask())?;
-    let store = Store::with_recorder(REQUESTS, registry.store());
-    let planning = Instant::now();
-    let mut planned = plan(document, constants, &store, limits.threads, Part::Caller, &mut || cancel.ask())?;
-    let patience = READY_PATIENCE + SLOWER * planning.elapsed();
-
+    let welcomes = Start::dial(&net, &cluster.daemons, &run)?.welcomes(&mut || cancel.ask())?;
+    registry.waited_for_others(began.elapsed());
+    registry.event(Tier::Counters, "run.connected", || {
+        vec![("connections", welcomes.len().into()), ("micros", (began.elapsed().as_micros() as u64).into())]
+    });
+    let (welcomes, connections): (Vec<_>, Vec<_>) = welcomes.into_iter().unzip();
     let team = Team::new(limits, &welcomes);
-    let whole = planned.physical.splits.clone();
-    let ranges = deal::deal(&whole, &team.threads);
-    let (tier, events) = recording(registry);
-    let digest = protocol::hex(&deal::digest(&planned.physical));
-    let job = |process: usize| Job {
-        run: run.clone(),
-        process,
-        names: team.names.clone(),
-        leader: planned.leader.number(),
-        deal: ranges.iter().map(|range| (range.start, range.end)).collect(),
-        digest: digest.clone(),
-        roster: team.roster.clone(),
-        tier,
-        events,
-        document: document.to_string(),
-    };
-    // They can be as large as a raster, so the last daemon gets the bytes themselves and not one more copy.
-    let mut constants = Some(encode_constants(constants)?);
-    for worker in 0..welcomes.len() {
-        let bytes = if worker + 1 == welcomes.len() { constants.take() } else { constants.clone() };
-        let control = Control { bytes: bytes.unwrap_or_default(), ..Message::Job(job(worker + 1)).control() };
-        start.launch(worker, control);
-    }
+    let connections = std::iter::once(None).chain(connections.into_iter().map(Some)).collect();
+    let connections = Connections::new(team.names.clone(), connections);
+    send_jobs(document, constants, &run, &team, &connections, registry)?;
 
-    // The daemons plan now. This process does meanwhile what a run on one process does before its first read.
-    deal::cut(&mut planned, &ranges, 0)?;
+    let waiting = Instant::now();
+    let to_caches = connect_caches(&net, &run, &team, &cluster.daemons, cancel)?;
+    registry.waited_for_others(waiting.elapsed());
+    let store = Store::with_recorder(REQUESTS, registry.store());
+    // Kept until the end of this function: the daemons ask this process for headers while they plan.
+    let (cache, _cache_links) = CacheLinks::start(store, kept.clone(), 0, to_caches)?;
+    let (outline, deal) = attended(&cache, &mut || cancel.ask(), || {
+        let mut outline = Outline::open(&plan, constants, &cache)?;
+        let deal = outline.deal(&team.threads)?;
+        cache.own(outline.owners(&deal)?);
+        Ok((outline, deal))
+    })?;
+    connections.post(&Message::Deal { deal: deal.clone(), versions: cache.versions() }.control());
+
+    // The daemons plan at the same time, each its own part. From here on this process does what a run on one process
+    // does before its first read.
+    let planned = attended(&cache, &mut || cancel.ask(), || outline.plan(&cache, &deal, 0, limits.threads))?;
     let mut plan = planned.physical;
-    let need = Need::of(&plan)?;
+    let need = Need::of(&plan, Some(kept))?;
     need.check(limits.memory)?;
     registry.opens(|| {
         let headers = headers(registry.store().as_deref());
-        explain::explain_several(&plan, planned.leader, limits, headers, &team.processes(&ranges), &whole)
+        explain::explain_several(&plan, planned.leader, limits, headers, &team.processes(&deal), kept)
     })?;
     for output in &mut plan.outputs {
         output.sink.open()?;
     }
-    let connections = start.ready(patience, &mut || cancel.ask())?;
+    let waiting = Instant::now();
+    are_ready(&connections, cancel)?;
+    registry.waited_for_others(waiting.elapsed());
+    registry.event(Tier::Counters, "run.ready", || vec![("micros", (waiting.elapsed().as_micros() as u64).into())]);
     // Before the connections are in use, so that an error here needs nobody to be told.
-    let graph = graph(plan, need.fixed(), store)?;
+    let graph = graph(plan, need.fixed(), cache)?;
 
-    let workers = connections.len();
+    let workers = team.roster.len();
     let ended = Arc::new(Ended::new(workers));
     let on_control = {
         let (ended, figures) = (ended.clone(), cluster.figures.clone());
@@ -207,7 +217,7 @@ fn run_with_daemons(
         &net,
         LinksConfig {
             process: 0,
-            connections: std::iter::once(None).chain(connections.into_iter().map(Some)).collect(),
+            connections: connections.into_each(),
             room: need.room(),
             recorder: registry.transport(&team.names),
             names: team.names,
@@ -215,13 +225,84 @@ fn run_with_daemons(
         },
     );
     let result = run_graph(graph, &links, workers, limits, registry, cancel);
+    // The runtime has said so already, unless a daemon was lost before it could start.
+    registry.finish(result.as_ref().err());
+    let returned = Instant::now();
     if result.is_ok() {
         // The sinks have committed, so every daemon has said that it has sent everything.
         links.end();
     }
-    ended.wait(if result.is_ok() { FINISHED_PATIENCE } else { FAILED_PATIENCE }, cancel);
+    let longest = if result.is_ok() { FINISHED_PATIENCE } else { FAILED_PATIENCE };
+    ended.wait(longest, &|worker| links.has_ended(worker + 1), cancel);
     links.shutdown(SHUTDOWN_PATIENCE);
+    // The wall time of the run has ended, so no other figure has what came after.
+    registry.event(Tier::Counters, "run.closed", || {
+        vec![("finished", ended.finished().into()), ("micros", (returned.elapsed().as_micros() as u64).into())]
+    });
     result
+}
+
+/// Connects the cache of this process to that of every daemon. The result has one entry per process.
+fn connect_caches(
+    net: &Arc<Net>,
+    run: &str,
+    team: &Team,
+    daemons: &[(String, u16)],
+    cancel: &mut Asked<'_>,
+) -> Result<Vec<Option<Connection>>> {
+    let (arrive, arrivals) = channel();
+    for (process, address) in (1..).zip(daemons) {
+        let name = team.names[process].clone();
+        let target = Target { process, name, address: address.clone(), used_for: Use::Cache };
+        peers::dial(net, run, 0, target, &arrive);
+    }
+    let mut must_halt = || cancel.ask().then(|| Error::cancelled("the run was cancelled"));
+    let mut connections: Vec<_> = team.names.iter().map(|_| None).collect();
+    for (process, _, connection) in peers::arrived(daemons.len(), &arrivals, &mut must_halt)? {
+        connections[process] = Some(connection);
+    }
+    Ok(connections)
+}
+
+/// Sends every daemon its job.
+fn send_jobs(
+    document: &str,
+    constants: &[Constant],
+    run: &str,
+    team: &Team,
+    connections: &Connections,
+    registry: &RecorderRegistry,
+) -> Result<()> {
+    let (tier, events) = recording(registry);
+    let constants = Bytes::from(encode_constants(constants)?);
+    let workers = team.roster.len();
+    for process in 1..=workers {
+        let job = Job {
+            run: run.to_string(),
+            process,
+            names: team.names.clone(),
+            threads: team.threads.clone(),
+            roster: team.roster.clone(),
+            tier,
+            events,
+            document: document.to_string(),
+        };
+        let control = Control { bytes: constants.clone(), ..Message::Job(job).control() };
+        connections.get(process)?.post(control).map_err(|error| error.at(&team.names[process]))?;
+    }
+    Ok(())
+}
+
+/// Waits until every daemon is ready.
+fn are_ready(connections: &Connections, cancel: &mut Asked<'_>) -> Result<()> {
+    let mut stop = || match cancel.ask() {
+        true => Err(Error::cancelled("the run was cancelled")),
+        false => Ok(()),
+    };
+    connections.hear(&connections.others(), READY_PATIENCE, &mut stop, &mut |process, message| match message {
+        Message::Ready => Ok(()),
+        other => Err(unexpected(connections.name(process), &other, "ready")),
+    })
 }
 
 /// Tells every daemon to go and runs the graph of this process, with the daemons as its other processes.
@@ -302,7 +383,7 @@ impl Team {
         }
     }
 
-    fn processes<'a>(&'a self, deal: &'a [Range<u64>]) -> Processes<'a> {
+    fn processes<'a>(&'a self, deal: &'a Deal) -> Processes<'a> {
         Processes { names: &self.names, threads: &self.threads, memory: &self.memory, deal }
     }
 }
@@ -323,36 +404,25 @@ impl Welcomed {
     }
 }
 
-/// What a conversation with a daemon has reached.
-enum Step {
-    Welcome(Welcomed),
-    /// The daemon is ready, and this is the connection to it, which nothing else has used since.
-    Ready(Connection),
-}
-
-/// The conversations with the daemons before the run, each on a thread of its own, so that the calling thread can
-/// leave one that does not answer.
+/// The first words with the daemons, each on a thread of its own, so that the calling thread can leave one that does not
+/// answer.
 ///
-/// A thread dials, says hello, reports the welcome, waits for the job, sends it, and reports that the daemon is ready
-/// together with the connection. Dropping this ends every conversation: a thread that waits for the job ends at once,
-/// one that waits for the daemon at its next look, and one that dials when the dial is over, at most
-/// [`DIAL_PATIENCE`] later. Each drops its connection as it ends.
+/// A thread dials, says hello, and hands over the connection with what the daemon brings. After this is dropped, a
+/// thread that waits for the daemon ends at its next look, and one that dials when the dial is over, which
+/// [`Net::dial`] bounds at [`DIAL_PATIENCE`] and 20 seconds. Each drops its connection as it ends.
 struct Start {
-    /// The steps of all conversations, with the worker that each is from.
-    steps: Receiver<(usize, Result<Step>)>,
-    /// Per worker, where its thread waits for the job.
-    jobs: Vec<Sender<Control>>,
+    /// What each thread has reached, with the worker that it is for.
+    greeted: Receiver<(usize, Result<(Welcomed, Connection)>)>,
+    workers: usize,
     abandoned: Arc<AtomicBool>,
 }
 
 impl Start {
-    /// Starts a conversation with every daemon of the roster.
+    /// Starts to talk to every daemon of the roster.
     fn dial(net: &Arc<Net>, daemons: &[(String, u16)], run: &str) -> Result<Start> {
-        let (tell, steps) = channel();
-        let mut start = Start { steps, jobs: vec![], abandoned: Arc::default() };
+        let (tell, greeted) = channel();
+        let start = Start { greeted, workers: daemons.len(), abandoned: Arc::default() };
         for (worker, (host, port)) in daemons.iter().enumerate() {
-            let (job, jobs) = channel();
-            start.jobs.push(job);
             let talk = Talk {
                 net: net.clone(),
                 worker,
@@ -362,76 +432,29 @@ impl Start {
                 abandoned: start.abandoned.clone(),
             };
             let tell = tell.clone();
-            Builder::new().name("nautilus-start".into()).spawn(move || talk.run(&jobs, &tell))?;
+            // Nobody listens any more if the caller has given up.
+            let greet = move || drop(tell.send((worker, talk.greet())));
+            Builder::new().name("nautilus-start".into()).spawn(greet)?;
         }
         Ok(start)
     }
 
-    /// Waits until every daemon has taken part, and returns what each brings, in the order of the roster. The first
-    /// error of a conversation is the error of this. `cancel` is called every [`LOOK`].
-    fn welcomes(&self, cancel: &mut dyn FnMut() -> bool) -> Result<Vec<Welcomed>> {
-        let mut welcomes: Vec<_> = self.jobs.iter().map(|_| None).collect();
-        // The threads themselves give up a daemon that does not answer.
-        self.steps(None, cancel, &mut |worker, step| {
-            if let Step::Welcome(welcomed) = step {
-                welcomes[worker] = Some(welcomed);
-            }
-        })?;
-        let all: Option<Vec<_>> = welcomes.into_iter().collect();
-        all.ok_or_else(|| Error::internal("a daemon was ready before it had a job"))
-    }
-
-    /// Hands the thread of a worker the job to send.
-    fn launch(&self, worker: usize, job: Control) {
-        // A thread that has ended has reported why, and `ready` returns that.
-        let _ = self.jobs[worker].send(job);
-    }
-
-    /// Waits until every daemon is ready, and returns the connections in the order of the roster. Errors and
-    /// `cancel` as in [`Start::welcomes`], and an error of kind `Lost` if a daemon is not ready after `patience`.
-    fn ready(self, patience: Duration, cancel: &mut dyn FnMut() -> bool) -> Result<Vec<Connection>> {
-        let mut connections: Vec<_> = self.jobs.iter().map(|_| None).collect();
-        self.steps(Some(patience), cancel, &mut |worker, step| {
-            if let Step::Ready(connection) = step {
-                connections[worker] = Some(connection);
-            }
-        })?;
-        let all: Option<Vec<_>> = connections.into_iter().collect();
-        all.ok_or_else(|| Error::internal("a daemon said twice what it brings"))
-    }
-
-    /// Takes one step of every conversation, within `patience` if there is one.
-    fn steps(
-        &self,
-        patience: Option<Duration>,
-        cancel: &mut dyn FnMut() -> bool,
-        take: &mut dyn FnMut(usize, Step),
-    ) -> Result<()> {
-        let start = Instant::now();
-        let mut is_missing = vec![true; self.jobs.len()];
-        for _ in 0..self.jobs.len() {
-            let (worker, step) = loop {
-                match self.steps.recv_timeout(LOOK) {
-                    Ok(step) => break step,
-                    Err(RecvTimeoutError::Timeout) if cancel() => {
-                        return Err(Error::cancelled("the run was cancelled"));
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if let Some(patience) = patience.filter(|patience| start.elapsed() >= *patience) {
-                            let worker = is_missing.iter().position(|missing| *missing).unwrap_or_default();
-                            let seconds = patience.as_secs();
-                            return Err(Error::lost(format!("worker {worker} was not ready within {seconds}s")));
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(Error::internal("a conversation with a daemon ended without a word"));
-                    }
+    /// Waits until every daemon has taken part, and returns what each brings and the connection to it, in the order of
+    /// the roster. The first error is that of this. `cancel` is called every [`LOOK`].
+    fn welcomes(self, cancel: &mut dyn FnMut() -> bool) -> Result<Vec<(Welcomed, Connection)>> {
+        let mut welcomes: Vec<_> = (0..self.workers).map(|_| None).collect();
+        while welcomes.iter().any(Option::is_none) {
+            // The threads themselves give up a daemon that does not answer.
+            match self.greeted.recv_timeout(LOOK) {
+                Ok((worker, greeted)) => welcomes[worker] = Some(greeted?),
+                Err(RecvTimeoutError::Timeout) if cancel() => return Err(Error::cancelled("the run was cancelled")),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::internal("a conversation with a daemon ended without a word"));
                 }
-            };
-            is_missing[worker] = false;
-            take(worker, step?);
+            }
         }
-        Ok(())
+        Ok(welcomes.into_iter().flatten().collect())
     }
 }
 
@@ -454,28 +477,8 @@ struct Talk {
 }
 
 impl Talk {
-    fn run(&self, jobs: &Receiver<Control>, tell: &Sender<(usize, Result<Step>)>) {
-        // Nobody listens any more if the caller has given up.
-        let tell = |step| drop(tell.send((self.worker, step)));
-        let (connection, name) = match self.greet() {
-            Ok((connection, welcomed)) => {
-                let name = welcomed.name(self.worker);
-                tell(Ok(Step::Welcome(welcomed)));
-                (connection, name)
-            }
-            Err(error) => return tell(Err(error)),
-        };
-        // The caller plans now. It drops its end of `jobs` if it gives up.
-        let Ok(job) = jobs.recv() else { return };
-        let sent = connection.send(&job).map_err(|error| self.closed(error));
-        // Not kept while the daemon plans: the constants in it can be as large as a raster.
-        drop(job);
-        let ready = sent.and_then(|()| self.ready(&connection, &name));
-        tell(ready.map(|()| Step::Ready(connection)));
-    }
-
     /// Dials the daemon and asks it to take part.
-    fn greet(&self) -> Result<(Connection, Welcomed)> {
+    fn greet(&self) -> Result<(Welcomed, Connection)> {
         let connection = self.net.dial(&self.host, self.port, DIAL_PATIENCE)?;
         // Before the hello, with which the daemon would keep itself for a run that is not to be.
         if self.abandoned.load(SeqCst) {
@@ -484,7 +487,7 @@ impl Talk {
         let name = format!("worker {} at {}:{}", self.worker, self.host, self.port);
         let hello = Message::Hello { version: VERSION.to_string(), run: self.run.clone() };
         connection.send(&hello.control()).map_err(|error| self.closed(error))?;
-        match self.answer(&connection, &name, Some(WELCOME_PATIENCE))? {
+        match self.answer(&connection, &name)? {
             Message::Welcome { version, .. } if version != VERSION => Err(Error::invalid(format!(
                 "{name} runs nautilus {version}, and this process {VERSION}: all processes of a run must have the \
                  same version"
@@ -495,23 +498,14 @@ impl Talk {
                 self.worker
             ))),
             Message::Welcome { threads, memory, host, port, .. } => {
-                Ok((connection, Welcomed { threads, memory, host, port }))
+                Ok((Welcomed { threads, memory, host, port }, connection))
             }
             other => Err(unexpected(&name, &other, "welcome")),
         }
     }
 
-    /// Waits until the daemon is ready for the job that it was sent, however long the daemon plans.
-    fn ready(&self, connection: &Connection, name: &str) -> Result<()> {
-        match self.answer(connection, name, None)? {
-            Message::Ready => Ok(()),
-            other => Err(unexpected(name, &other, "ready")),
-        }
-    }
-
-    /// The next message of the daemon. A refusal is returned as the error that it tells, with `name` in front. Waits
-    /// as long as `patience` says, without end if it says nothing, and until the caller gives up.
-    fn answer(&self, connection: &Connection, name: &str, patience: Option<Duration>) -> Result<Message> {
+    /// The answer of the daemon to the hello. A refusal is returned as the error that it tells, with `name` in front.
+    fn answer(&self, connection: &Connection, name: &str) -> Result<Message> {
         let start = Instant::now();
         loop {
             if self.abandoned.load(SeqCst) {
@@ -524,22 +518,22 @@ impl Talk {
                         message => Ok(message),
                     };
                 }
-                None => {
-                    if let Some(patience) = patience.filter(|patience| start.elapsed() >= *patience) {
-                        let seconds = patience.as_secs();
-                        return Err(Error::lost(format!("{name} did not answer within {seconds}s")));
-                    }
+                None if start.elapsed() >= WELCOME_PATIENCE => {
+                    let seconds = WELCOME_PATIENCE.as_secs();
+                    return Err(Error::lost(format!("{name} did not answer within {seconds}s")));
                 }
+                None => {}
             }
         }
     }
 
-    /// What the caller says of a daemon whose connection ends before the daemon is ready, in the words of `main`.
-    /// Other errors stay as they are.
+    /// What the caller says of a daemon whose connection ends before the daemon takes part: an error of kind `Lost`
+    /// that names the daemon by its place in the roster and by the address that was dialed, followed by what
+    /// `nautilus_net` says of how the connection ended. Other errors stay as they are.
     fn closed(&self, error: Error) -> Error {
         match error.kind {
             ErrorKind::Lost | ErrorKind::Io => {
-                Error::lost(format!("worker {} closed before accepting Launch", self.worker))
+                Error::lost(format!("worker {} at {}:{}: {}", self.worker, self.host, self.port, error.message))
             }
             _ => error,
         }
@@ -585,19 +579,30 @@ impl Ended {
         }
     }
 
-    /// Waits until every daemon has finished, at most for `patience`. The wait also ends when `cancel` says so for
-    /// the first time: a run that was cancelled before still waits, because its daemons are stopping and are free
-    /// for another run only when they have said so.
-    fn wait(&self, patience: Duration, cancel: &mut Asked<'_>) {
+    /// How many daemons have said that their part of the run is over.
+    fn finished(&self) -> usize {
+        self.lock().iter().filter(|ended| **ended).count()
+    }
+
+    /// Waits until every daemon has finished or is lost, at most for `patience`. `is_lost` says of a worker whether
+    /// its connection has ended, after which the daemon cannot say that it has finished. It is asked every [`LOOK`],
+    /// so a daemon that is lost during the wait ends it that much later. The wait also ends when `cancel` says so
+    /// for the first time: a run that was cancelled before still waits, because its daemons are stopping and are
+    /// free for another run only when they have said so.
+    fn wait(&self, patience: Duration, is_lost: &dyn Fn(usize) -> bool, cancel: &mut Asked<'_>) {
         let (end, was_asked) = (Instant::now() + patience, cancel.is_asked);
+        let workers = self.lock().len();
         loop {
             let left = end.saturating_duration_since(Instant::now());
             // Not behind the lock: `cancel` is the caller's code, and a thread of the connections needs the lock.
             if left.is_zero() || (!was_asked && cancel.ask()) {
                 return;
             }
+            // Not behind the lock either: this asks for the lock of a connection, and `Links` holds that lock while it
+            // hands over a control that arrived before the run.
+            let lost: Vec<bool> = (0..workers).map(is_lost).collect();
             let daemons = self.lock();
-            if daemons.iter().all(|ended| *ended) {
+            if daemons.iter().zip(&lost).all(|(ended, lost)| *ended || *lost) {
                 return;
             }
             drop(self.changed.wait_timeout(daemons, LOOK.min(left)));
@@ -650,15 +655,36 @@ mod tests {
         ended.take(0, &Message::Finished { figures: figures("local") }.control(), &others);
         ended.take(2, &Message::Finished { figures: figures("worker-1@b") }.control(), &others);
         let start = Instant::now();
-        ended.wait(Duration::from_millis(300), &mut cancel);
+        ended.wait(Duration::from_millis(300), &|_| false, &mut cancel);
         assert!(start.elapsed() >= Duration::from_millis(300), "one daemon has not finished");
 
         ended.take(1, &Message::Finished { figures: figures("worker-0@a") }.control(), &others);
         let start = Instant::now();
-        ended.wait(Duration::from_secs(60), &mut cancel);
+        ended.wait(Duration::from_secs(60), &|_| false, &mut cancel);
         assert!(start.elapsed() < Duration::from_secs(30));
         let nodes: Vec<_> = others.read().into_iter().map(|figures| figures.node).collect();
         assert_eq!(nodes, ["worker-0@a", "worker-1@b"]);
+    }
+
+    #[test]
+    fn the_wait_for_the_daemons_leaves_out_one_whose_connection_has_ended() {
+        let (ended, others) = (Ended::new(2), Others::default());
+        let mut never = || false;
+        let mut cancel = Asked { cancel: &mut never, is_asked: false };
+        let finished = Message::Finished { figures: Figures::of(&Snapshot::default(), "worker-0@a") };
+        ended.take(1, &finished.control(), &others);
+
+        // The second daemon has not finished, and the connection of the first says nothing about the second.
+        let start = Instant::now();
+        ended.wait(Duration::from_millis(300), &|worker| worker == 0, &mut cancel);
+        assert!(start.elapsed() >= Duration::from_millis(300));
+
+        // The connection of the second ends while the caller waits for it.
+        let since = Instant::now();
+        let is_lost = |worker: usize| worker == 1 && since.elapsed() >= Duration::from_millis(300);
+        ended.wait(Duration::from_secs(60), &is_lost, &mut cancel);
+        assert!(since.elapsed() >= Duration::from_millis(300) && since.elapsed() < Duration::from_secs(30));
+        assert_eq!(ended.finished(), 1, "a daemon that is lost has not said that it has finished");
     }
 
     #[test]
@@ -666,13 +692,13 @@ mod tests {
         let ended = Ended::new(1);
         let mut yes = || true;
         let start = Instant::now();
-        ended.wait(Duration::from_secs(60), &mut Asked { cancel: &mut yes, is_asked: false });
+        ended.wait(Duration::from_secs(60), &|_| false, &mut Asked { cancel: &mut yes, is_asked: false });
         assert!(start.elapsed() < Duration::from_secs(30));
 
         // A run that was cancelled waits for its daemons, which are stopping.
         let mut asked = Asked { cancel: &mut yes, is_asked: true };
         let start = Instant::now();
-        ended.wait(Duration::from_millis(300), &mut asked);
+        ended.wait(Duration::from_millis(300), &|_| false, &mut asked);
         assert!(start.elapsed() >= Duration::from_millis(300));
     }
 }

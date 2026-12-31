@@ -1,7 +1,7 @@
 //! `zarr.json` of an array.
 
 use nautilus_core::plan::Literal;
-use nautilus_core::{Error, Result, ValueType, Values};
+use nautilus_core::{Error, Result, Scalar, ValueType, Values};
 use serde_json::{Value, json};
 
 /// NaN as xarray writes the `_FillValue` of floats of any width: the eight bytes of a float64 in base64.
@@ -18,7 +18,7 @@ pub(crate) struct ArrayInfo {
     pub fill: Vec<u8>,
     /// Whether the chunks are compressed with zstd, or stored as they are.
     pub is_compressed: bool,
-    /// The stored values that mean a missing cell; of bools as `UInt8`.
+    /// The stored values that mean a missing cell.
     pub missing: Values<'static>,
 }
 
@@ -107,7 +107,8 @@ impl ArrayInfo {
             value_type,
             dimensions,
             fill: scalar(value_type, &document["fill_value"])
-                .and_then(|fill| cell(value_type, fill))
+                .and_then(|fill| value_type.cell(fill))
+                .map(|fill| fill.as_bytes().to_vec())
                 .ok_or_else(|| Error::unsupported(format!("the fill value {}", document["fill_value"])))?,
             is_compressed,
             missing: missing_values(value_type, attributes, missing)?,
@@ -150,15 +151,7 @@ impl ArrayInfo {
     }
 }
 
-/// A number or a bool of a document. An integer is an `Int` also in an array of floats.
-#[derive(Clone, Copy, Debug)]
-enum Scalar {
-    Bool(bool),
-    Int(i128),
-    Float(f64),
-}
-
-/// How Zarr writes one cell in JSON.
+/// How Zarr writes one cell in JSON. An integer is an `Int` also in an array of floats.
 fn scalar(value_type: ValueType, value: &Value) -> Option<Scalar> {
     match value {
         Value::Bool(value) => Some(Scalar::Bool(*value)),
@@ -185,41 +178,6 @@ fn scalar(value_type: ValueType, value: &Value) -> Option<Scalar> {
     }
 }
 
-/// The bytes of a cell with this value; `None` if no cell of the type can have it.
-fn cell(value_type: ValueType, value: Scalar) -> Option<Vec<u8>> {
-    let float = match value {
-        Scalar::Bool(_) => None,
-        Scalar::Int(value) => Some(value as f64),
-        Scalar::Float(value) => Some(value),
-    };
-    let int = match value {
-        Scalar::Int(value) => Some(value),
-        Scalar::Float(value) if value.fract() == 0.0 && value.abs() < 1e18 => Some(value as i128),
-        _ => None,
-    };
-    macro_rules! int {
-        ($native:ty) => {
-            <$native>::try_from(int?).ok()?.to_le_bytes().to_vec()
-        };
-    }
-    Some(match value_type {
-        ValueType::Bool => match value {
-            Scalar::Bool(value) => vec![value as u8],
-            _ => return None,
-        },
-        ValueType::Float32 => (float? as f32).to_le_bytes().to_vec(),
-        ValueType::Float64 => float?.to_le_bytes().to_vec(),
-        ValueType::Int8 => int!(i8),
-        ValueType::Int16 => int!(i16),
-        ValueType::Int32 => int!(i32),
-        ValueType::Int64 => int!(i64),
-        ValueType::UInt8 => int!(u8),
-        ValueType::UInt16 => int!(u16),
-        ValueType::UInt32 => int!(u32),
-        ValueType::UInt64 => int!(u64),
-    })
-}
-
 /// What `_FillValue`, `missing_value` and the user call missing. A value that no cell can have hides none, as when
 /// the user's `missing` is meant for another array of the plan.
 fn missing_values(value_type: ValueType, attributes: &Value, given: Option<Literal>) -> Result<Values<'static>> {
@@ -236,15 +194,9 @@ fn missing_values(value_type: ValueType, attributes: &Value, given: Option<Liter
             found.push(known.ok_or_else(|| Error::unsupported(format!("the attribute {name} = {value}")))?);
         }
     }
-    found.extend(given.map(|value| match value {
-        Literal::Bool(value) => Scalar::Bool(value),
-        Literal::Int(value) => Scalar::Int(value.into()),
-        Literal::Float(value) => Scalar::Float(value),
-    }));
-    let cells: Vec<_> = found.into_iter().filter_map(|value| cell(value_type, value)).collect();
-    let of_type = if value_type == ValueType::Bool { ValueType::UInt8 } else { value_type };
-    let mut values = Values::zeros(of_type, cells.len());
-    values.as_bytes_mut().copy_from_slice(&cells.concat());
+    found.extend(given.map(Scalar::from));
+    let mut values = Values::with_capacity(value_type, found.len());
+    found.into_iter().filter_map(|value| value_type.cell(value)).for_each(|cell| values.extend(&cell));
     Ok(values)
 }
 

@@ -15,7 +15,8 @@
 //!   little-endian machines only.
 //! - **The format has no version.** Both ends of a connection have to be the same build. Whoever uses this crate
 //!   compares the versions in a control before it sends a payload; a control is a text and an attachment in every
-//!   build.
+//!   build. A frame of the kind `Idle` also crosses before the versions are compared, so it has to stay what it is
+//!   in every build too.
 
 use std::io;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ pub struct Control {
     /// JSON that only the engine reads.
     pub text: String,
     /// An attachment that this crate does not look into, such as the constants of a job.
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
 
 /// Bytes of a header: the kind, then the number of the frame and the lengths of its head and its body as `u64`.
@@ -65,6 +66,9 @@ pub(crate) enum Kind {
     Failed,
     /// The outputs are complete.
     End,
+    /// Nothing. A sender writes it when it has had nothing else to write for a while, so that bytes arrive from a
+    /// process that is there (`link`), and whoever reads it drops it.
+    Idle,
 }
 
 impl Kind {
@@ -77,11 +81,13 @@ impl Kind {
             Kind::Done => 5,
             Kind::Failed => 6,
             Kind::End => 7,
+            Kind::Idle => 8,
         }
     }
 
     fn of(code: u8) -> Option<Kind> {
-        let kinds = [Kind::Control, Kind::Payload, Kind::Taken, Kind::Closed, Kind::Done, Kind::Failed, Kind::End];
+        let kinds =
+            [Kind::Control, Kind::Payload, Kind::Taken, Kind::Closed, Kind::Done, Kind::Failed, Kind::End, Kind::Idle];
         kinds.into_iter().find(|kind| kind.code() == code)
     }
 }
@@ -146,11 +152,22 @@ impl Header {
     }
 }
 
-/// The header of the next frame as it was read, or `None` if the connection was closed between two frames.
+/// The header of the next frame as it was read, or `None` if the connection was closed between two frames. Under
+/// TLS that is only an end which the other side announced with the closing message of TLS. An end without it, of a
+/// connection that the other side dropped or that was cut, is an error with a text of its own, and not the
+/// `UnexpectedEof` of a frame that is cut short.
 pub(crate) async fn read_header<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<[u8; HEADER]>> {
     let mut header = [0; HEADER];
-    if reader.read(&mut header[..1]).await? == 0 {
-        return Ok(None);
+    match reader.read(&mut header[..1]).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        // A connection without TLS ends with a read of no byte and never with this kind, so it is rustls that says
+        // it here, of an end that was not announced.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            let unsaid = "it was closed without the closing message of TLS";
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, unsaid));
+        }
+        Err(error) => return Err(error),
     }
     reader.read_exact(&mut header[1..]).await?;
     Ok(Some(header))
@@ -310,7 +327,7 @@ pub(crate) fn error(head: &[u8]) -> Result<Error> {
 /// The control of a [`Kind::Control`] frame.
 pub(crate) fn control(head: Vec<u8>, body: Vec<u8>) -> Result<Control> {
     let text = String::from_utf8(head).map_err(|_| Error::internal("the text of a control is not UTF-8"))?;
-    Ok(Control { text, bytes: body })
+    Ok(Control { text, bytes: body.into() })
 }
 
 const STATE: u8 = 1;
@@ -320,7 +337,7 @@ const TABLE: u8 = 4;
 
 fn cannot_cross(payload: &Payload) -> Error {
     let what = match payload {
-        Payload::Split(_) => "a split",
+        Payload::Block(_) => "a block",
         Payload::Chunk { .. } => "a chunk",
         Payload::Result(_) => "a result that is not encoded",
         Payload::Encoded(Encoded::Written { .. }) => "a part that is written already",
@@ -343,7 +360,7 @@ pub(crate) fn check_crosses(payload: &Payload) -> Result<()> {
 /// The body of a frame, kept as what it was made from, so that cells are not copied before they are written.
 enum Body {
     None,
-    Bytes(Vec<u8>),
+    Bytes(Bytes),
     /// The cells of its columns, one column after the other.
     State(State),
     /// The objects one after the other.
@@ -443,7 +460,7 @@ impl Frame {
             }
             Payload::Encoded(Encoded::Table(table)) => {
                 head.u8(TABLE);
-                Body::Bytes(table_to_stream(&table)?)
+                Body::Bytes(table_to_stream(&table)?.into())
             }
             other => return Err(cannot_cross(&other)),
         };
@@ -700,10 +717,13 @@ fn labels(shape: [usize; 2], rows: Vec<u32>, ends: Vec<u32>, groups: Vec<u32>, v
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     use arrow::array::{Float64Array, Int32Array, StringArray, UInt16Array};
     use arrow::datatypes::DataType;
     use nautilus_core::Native;
+    use tokio::io::ReadBuf;
 
     use super::*;
 
@@ -864,7 +884,7 @@ mod tests {
     fn a_header_says_what_follows_and_refuses_what_no_frame_begins_with() {
         let header = Header { kind: Kind::Payload, seq: u64::MAX - 1, head: 12, body: 1 << 40 };
         assert_eq!(Header::decode(&header.encode()).unwrap(), header);
-        for kind in [Kind::Taken, Kind::Closed, Kind::Done, Kind::End] {
+        for kind in [Kind::Taken, Kind::Closed, Kind::Done, Kind::End, Kind::Idle] {
             let word = Frame::word(kind, 5).parts().concat();
             let read = Header::decode(word[..].try_into().unwrap()).unwrap();
             assert_eq!(read, Header { kind, seq: 5, head: 0, body: 0 });
@@ -900,9 +920,28 @@ mod tests {
         });
     }
 
+    /// A connection that ends as one under TLS does when the other side has not said that it closes.
+    struct Unsaid;
+
+    impl AsyncRead for Unsaid {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+        }
+    }
+
+    #[test]
+    fn an_end_between_two_frames_without_the_closing_message_of_tls_is_not_taken_for_a_cut_frame() {
+        let error = block_on(read_header(&mut Unsaid)).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(error.to_string(), "it was closed without the closing message of TLS");
+        // Within a frame it is a cut frame, with or without TLS.
+        let error = block_on(read_bytes(&mut Unsaid, 3)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     #[test]
     fn a_control_and_an_error_cross() {
-        let sent = Control { text: "{\"go\": true}".to_string(), bytes: vec![0, 255, 7] };
+        let sent = Control { text: "{\"go\": true}".to_string(), bytes: vec![0, 255, 7].into() };
         let bytes = Frame::control(sent.clone()).parts().concat();
         let header = Header::decode(bytes[..HEADER].try_into().unwrap()).unwrap();
         assert_eq!((header.kind, header.head, header.body), (Kind::Control, 12, 3));

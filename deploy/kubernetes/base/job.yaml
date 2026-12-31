@@ -18,6 +18,11 @@ spec:
         app.kubernetes.io/name: nautilus
     spec:
       restartPolicy: Never
+      # As for the daemons: workers-statefulset.yaml has the reason.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
       initContainers:
         # `run` gives a daemon half a minute to accept, and a daemon whose node still pulls the image needs longer. So
         # the run starts only when every daemon of the roster accepts connections.

@@ -3,16 +3,17 @@
 //!
 //! The daemons are whole ones, as `nautilus worker` starts them, with their own listeners on this machine. Only the
 //! process is shared, so everything that a daemon reads by a path is the same file that the caller reads. A test in
-//! which two processes must see different inputs, or in which a run must last until the test has acted, reads from
-//! the [`Server`].
+//! which a run must last until the test has acted reads from the [`Server`].
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use nautilus_core::Result;
 use nautilus_engine::{Cluster, Daemon, Options, Security, serve};
@@ -34,7 +35,7 @@ struct Running {
 impl Daemons {
     /// This many daemons with two threads each and no secret.
     pub fn start(count: usize) -> Daemons {
-        Daemons::with(&vec![Options { threads: Some(2), memory: None }; count], Security::default())
+        Daemons::with(&vec![Options { threads: Some(2), ..Options::default() }; count], Security::default())
     }
 
     /// One daemon per entry of `options`, in the order of a roster.
@@ -96,10 +97,10 @@ impl Drop for Daemons {
 
 /// A web server on this machine for files in memory, which answers requests for ranges as an object store does.
 ///
-/// A request that begins at the first byte of a file is a *header request*: a planner asks for the header of every
-/// file once, and for nothing else of it. Every other request reads cells. The server tells the two apart so that a
-/// test can let every process plan and still decide when the run reads ([`Server::hold`]), and can give the second
-/// process that plans another file than the first ([`Server::put_later`]).
+/// A request that begins at the first byte of a file is a *header request*: a planner asks for the header of a file, and
+/// for nothing else of it. Every other request reads cells. The server tells the two apart so that a test can let every
+/// process plan and still decide when the run reads ([`Server::hold`]), and can count both. The version of a file, its
+/// `ETag`, is made of its bytes.
 pub struct Server {
     port: u16,
     served: Arc<Served>,
@@ -107,19 +108,16 @@ pub struct Server {
 
 #[derive(Default)]
 struct Served {
-    files: Mutex<BTreeMap<String, File>>,
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    header_requests: AtomicU64,
+    cell_requests: AtomicU64,
+    /// How long a request for a file that is there waits.
+    delay: Mutex<Duration>,
     /// Whether requests that read cells wait.
     is_held: Mutex<bool>,
     released: Condvar,
     /// How many wait now.
     waiting: AtomicU64,
-}
-
-struct File {
-    bytes: Vec<u8>,
-    /// What the file is from its second header request on.
-    later: Option<Vec<u8>>,
-    header_requests: u64,
 }
 
 impl Server {
@@ -138,16 +136,25 @@ impl Server {
         Server { port, served }
     }
 
-    /// Serves a file and returns its address.
+    /// Serves a file, in place of the one of that name, and returns its address.
     pub fn put(&self, name: &str, bytes: Vec<u8>) -> String {
-        let file = File { bytes, later: None, header_requests: 0 };
-        self.served.files.lock().unwrap().insert(name.to_string(), file);
+        self.served.files.lock().unwrap().insert(name.to_string(), bytes);
         format!("http://127.0.0.1:{}/{name}", self.port)
     }
 
-    /// Gives every process but the first that plans these bytes in place of a file that is served already.
-    pub fn put_later(&self, name: &str, bytes: Vec<u8>) {
-        self.served.files.lock().unwrap().get_mut(name).unwrap().later = Some(bytes);
+    /// From now on the server says that there is no such file.
+    pub fn remove(&self, name: &str) {
+        self.served.files.lock().unwrap().remove(name).unwrap();
+    }
+
+    /// From now on the server says at once that a file is missing, and takes this long to answer for one that is there.
+    pub fn delay(&self, delay: Duration) {
+        *self.served.delay.lock().unwrap() = delay;
+    }
+
+    /// How many requests for headers and for cells have come since the last time.
+    pub fn take_requests(&self) -> [u64; 2] {
+        [&self.served.header_requests, &self.served.cell_requests].map(|count| count.swap(0, SeqCst))
     }
 
     /// From now on, requests that read cells are answered only after [`Server::release`].
@@ -193,11 +200,13 @@ fn answer(mut connection: TcpStream, served: &Served) -> std::io::Result<()> {
             drop(served.released.wait_while(served.is_held.lock().unwrap(), |is_held| *is_held).unwrap());
             served.waiting.fetch_sub(1, SeqCst);
         }
-        let bytes = served.files.lock().unwrap().get_mut(&name).map(|file| {
-            file.header_requests += u64::from(is_header);
-            let later = file.later.as_ref().filter(|_| file.header_requests > 1);
-            later.unwrap_or(&file.bytes).clone()
-        });
+        let count = if is_header { &served.header_requests } else { &served.cell_requests };
+        count.fetch_add(1, SeqCst);
+        let bytes = served.files.lock().unwrap().get(&name).cloned();
+        if bytes.is_some() {
+            let delay = *served.delay.lock().unwrap();
+            std::thread::sleep(delay);
+        }
         let (status, range) = match (&bytes, range) {
             (None, _) => (404, 0..0),
             (Some(bytes), Some((from, _))) if from >= bytes.len() => (416, 0..0),
@@ -213,7 +222,9 @@ fn answer(mut connection: TcpStream, served: &Served) -> std::io::Result<()> {
             206 => format!("Content-Range: bytes {}-{}/{}\r\n", range.start, range.end - 1, bytes.len()),
             _ => String::new(),
         };
-        write!(connection, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n{place}\r\n", range.len())?;
+        let version = BuildHasherDefault::<DefaultHasher>::default().hash_one(&bytes);
+        let head = format!("Content-Length: {}\r\nETag: \"{version:x}\"\r\n{place}", range.len());
+        write!(connection, "HTTP/1.1 {status} OK\r\n{head}\r\n")?;
         connection.write_all(&bytes[range])?;
     }
 }

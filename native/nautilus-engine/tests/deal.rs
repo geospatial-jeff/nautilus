@@ -1,30 +1,38 @@
-//! How a run is divided among its processes: the deal of the splits, the plan that each process cuts for itself, and
-//! the digest by which two processes know that they have planned the same run.
+//! How a run is divided among its processes: the deal of its parts, and the plan that each process makes of its own.
 
 // A deal of one process is a list of one range, which clippy takes for a mistaken list of numbers.
 #![allow(clippy::single_range_in_vec_init)]
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::Arc;
 
-use arrow::array::StringArray;
-use common::{Files, Random, document, measurements, raster, season, small_season, weather, zarr};
-use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, PhysicalPlan, Place, Route, Share, StateCost};
-use nautilus_core::plan::{Constant, Plan};
+use common::{
+    Files, Random, document, measurements, measurements_in, plan, plans, raster, season, small_season, weather,
+};
+use nautilus_core::physical::{HeldBy, NEVER, PhysicalOutput, Place, Route, Share, StateCost};
+use nautilus_core::plan::Plan;
 use nautilus_core::{ErrorKind, Rank, ReadRange, Split};
-use nautilus_engine::deal::{cut, deal, digest, largest_payload, merger_bytes};
-use nautilus_engine::order::Leader;
-use nautilus_engine::planner::{self, Part, Planned};
-use serde_json::{Value, json};
-
-fn planned(document: &Value, constants: &[Constant], files: &Files, instances: usize, part: Part<'_>) -> Planned {
-    planner::plan(&Plan::from_json(&document.to_string()).unwrap(), constants, files, instances, part).unwrap()
-}
+use nautilus_engine::deal::{Deal, Part, deal, largest_payload, merger_bytes};
+use nautilus_engine::planner::{Outline, Planned};
+use serde_json::json;
 
 fn share(planned: &Planned) -> &Share {
-    planned.physical.share.as_ref().expect("the plan is cut")
+    planned.physical.share.as_ref().expect("the plan is that of one process of several")
+}
+
+/// Fails unless a process reads the blocks of its parts and no others. It joins and orders them as it likes.
+fn assert_reads_its_parts(deal: &Deal, process: usize, planned: &Planned, what: &str) {
+    let range = deal.ranges[process].start as usize..deal.ranges[process].end as usize;
+    let of_part =
+        |part: &Part| (part.first..part.first + part.count).map(|block| (part.item, block)).collect::<Vec<_>>();
+    let mut expected: Vec<_> = deal.parts[range].iter().flat_map(of_part).collect();
+    let of_split = |split: &Split| split.blocks.iter().map(|&block| (split.item, block)).collect::<Vec<_>>();
+    let mut found: Vec<_> = planned.physical.splits.iter().flat_map(of_split).collect();
+    expected.sort_unstable();
+    found.sort_unstable();
+    assert_eq!(found, expected, "{what}, process {process}");
 }
 
 /// Where the closed groups of one output go, per place and group.
@@ -93,28 +101,22 @@ fn every_range_ends_as_near_to_its_share_as_a_cut_can_be() {
     }
 }
 
-/// The small season has ten splits in the order of its months, which `tests/plans/season.txt` lists. The first
-/// boundary lies within the first month and the second within the second.
+/// The small season has ten parts in the order of its months. The first boundary lies within the first month and the
+/// second within the second.
 #[test]
 fn a_group_that_a_boundary_cuts_is_merged_in_one_home() {
     let mut files = Files::default();
     let (document, constants) = small_season(&mut files);
     let dealt = [0..3, 3..7, 7..10];
-    let caller = planned(&document, &constants, &files, 12, Part::Caller);
-    assert_eq!(caller.leader, Leader::Output(0));
-    let whole = caller.physical.splits.clone();
-    assert_eq!((merger_bytes(&caller.physical).unwrap(), largest_payload(&caller.physical).unwrap()), (0, 0));
+    let alone = plan(&document, &constants, &files, 12).unwrap();
+    assert_eq!((merger_bytes(&alone).unwrap(), largest_payload(&alone).unwrap()), (0, 0));
 
     // The other processes have other numbers of threads, which must change nothing.
-    let mut plans = vec![caller];
-    for instances in [4, 7] {
-        plans.push(planned(&document, &constants, &files, instances, Part::Worker { leader: Leader::Output(0) }));
-    }
-    for (process, planned) in plans.iter_mut().enumerate() {
-        cut(planned, &dealt, process).unwrap();
+    let (deal, plans) = plans(&document, &constants, &files, &[12, 4, 7], Some(&|_| dealt.to_vec()));
+    assert_eq!(deal.parts.len(), 10);
+    for (process, planned) in plans.iter().enumerate() {
         assert_eq!((share(planned).process, share(planned).processes), (process, 3));
-        let own = dealt[process].start as usize..dealt[process].end as usize;
-        assert_eq!(planned.physical.splits, whole[own], "process {process}");
+        assert_reads_its_parts(&deal, process, planned, "the small season");
     }
 
     let here = Route::Here;
@@ -167,21 +169,115 @@ fn a_group_that_a_boundary_cuts_is_merged_in_one_home() {
     assert_eq!(largest[1..], [array.max(table), 0]);
 }
 
+/// Nothing that another process sends may make this one read beyond its lists.
 #[test]
-fn what_cannot_be_cut_is_an_error() {
+fn a_deal_that_does_not_fit_the_run_is_an_error() {
     let mut files = Files::default();
     measurements(&mut files);
-    let mut plan = planned(&document("parquet"), &[], &files, 2, Part::Caller);
-    assert_eq!(plan.physical.splits.len(), 4);
-    // A gap, an end before the last split, a start after the first, a process without a range, and no range.
+    let plan = Plan::from_json(&document("parquet").to_string()).unwrap();
+    let outline = || Outline::open(&plan, &[], &files).unwrap();
+    let sound = outline().deal(&[2, 2]).unwrap();
+    assert_eq!((sound.parts.len(), &sound.ranges[..]), (4, &[0..2, 2..4][..]));
+    let refused = |change: &dyn Fn(&mut Deal), process: usize| {
+        let mut deal = sound.clone();
+        change(&mut deal);
+        let error = outline().plan(&files, &deal, process, 2).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal, "{deal:?} for process {process}: {}", error.message);
+    };
+    // A gap, an end before the last part, a start after the first, a process without a range, and no range.
     let wrong = [(vec![0..2, 3..4], 0), (vec![0..2, 2..3], 0), (vec![1..4], 0), (vec![0..4], 1), (vec![], 0)];
     for (ranges, process) in wrong {
-        let error = cut(&mut plan, &ranges, process).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Internal, "{ranges:?} for process {process}: {}", error.message);
+        refused(&|deal| deal.ranges = ranges.clone(), process);
     }
-    cut(&mut plan, &[0..2, 2..4], 1).unwrap();
-    assert_eq!(plan.physical.splits.len(), 2);
-    assert_eq!(cut(&mut plan, &[0..2], 0).unwrap_err().kind, ErrorKind::Internal, "cut twice");
+    refused(&|deal| deal.parts[0].item = 9, 0);
+    refused(&|deal| deal.parts[0].count = 0, 0);
+    refused(&|deal| deal.parts[0].first = u32::MAX, 0);
+    assert_eq!(outline().plan(&files, &sound, 1, 2).unwrap().physical.splits.len(), 2);
+}
+
+/// On another machine a local path can hold another input. The blocks of a file are known from the deal, so there its
+/// footer is compared.
+#[test]
+fn a_process_that_reads_another_input_refuses_the_deal() {
+    let plan = Plan::from_json(&document("zarr").to_string()).unwrap();
+    let with = |shape: [u64; 3]| {
+        let mut files = Files::default();
+        weather(&mut files, shape, 1);
+        files
+    };
+    let deal = Outline::open(&plan, &[], &with([3, 4, 8])).unwrap().deal(&[2, 2]).unwrap();
+    assert!(Outline::open_with(&plan, &[], &with([3, 4, 8]), &deal).is_ok());
+    let error = Outline::open_with(&plan, &[], &with([3, 4, 9]), &deal).err().expect("another shape");
+    assert_eq!(error.kind, ErrorKind::Data, "{error}");
+
+    let plan = Plan::from_json(&document("parquet").to_string()).unwrap();
+    let mut files = Files::default();
+    measurements(&mut files);
+    let deal = Outline::open(&plan, &[], &files).unwrap().deal(&[2, 2]).unwrap();
+    let mut other = Files::default();
+    measurements_in(&mut other, 30);
+    let error = Outline::open_with(&plan, &[], &other, &deal).err().expect("other row groups");
+    assert_eq!(error.kind, ErrorKind::Data, "{error}");
+}
+
+/// All need the first scene, which says what the images are like. Beside it, each reads the headers of what it has.
+#[test]
+fn a_process_opens_only_the_images_of_its_own_parts() {
+    let mut files = Files::default();
+    let constants = season(&(0..52).collect::<Vec<_>>(), &mut files);
+    let (document, threads) = (document("season"), [1; 4]);
+    let plan = Plan::from_json(&document.to_string()).unwrap();
+    let opened = || -> BTreeSet<String> {
+        let scene = |read: &ReadRange| read.object.split('/').nth(3).unwrap().to_string();
+        files.reads.lock().unwrap().drain(..).map(|read| scene(&read)).collect()
+    };
+    let deal = {
+        let mut outline = Outline::open(&plan, &constants, &files).unwrap();
+        outline.deal(&threads).unwrap()
+    };
+    assert_eq!(opened(), BTreeSet::from(["0".to_string()]), "the run is divided before another image is opened");
+    for (process, range) in deal.ranges.iter().enumerate() {
+        let outline = Outline::open_with(&plan, &constants, &files, &deal).unwrap();
+        outline.plan(&files, &deal, process, 1).unwrap();
+        let own = deal.parts[range.start as usize..range.end as usize].iter().map(|part| part.item);
+        let expected: BTreeSet<_> = own.chain([0]).map(|item| item.to_string()).collect();
+        // A month has 13 scenes, and its parts stay together.
+        assert!(expected.len() <= 14, "{expected:?} of 52 scenes");
+        assert_eq!(opened(), expected, "process {process}");
+    }
+}
+
+/// The images of one month, so that several processes have parts of each.
+#[test]
+fn the_first_process_with_a_part_of_an_image_owns_its_header() {
+    let mut files = Files::default();
+    let constants = season(&(0..13).collect::<Vec<_>>(), &mut files);
+    let plan = Plan::from_json(&document("season").to_string()).unwrap();
+    let mut outline = Outline::open(&plan, &constants, &files).unwrap();
+    let deal = outline.deal(&[1; 4]).unwrap();
+    files.reads.lock().unwrap().clear();
+    let owners = outline.owners(&deal).unwrap();
+
+    let has = |process: usize, item: u32| {
+        let range = &deal.ranges[process];
+        deal.parts[range.start as usize..range.end as usize].iter().any(|part| part.item == item)
+    };
+    let (mut opened, mut shared) = (BTreeSet::new(), 0);
+    for process in 0..4 {
+        let outline = Outline::open_with(&plan, &constants, &files, &deal).unwrap();
+        assert_eq!(outline.owners(&deal).unwrap(), owners, "process {process}");
+        outline.plan(&files, &deal, process, 1).unwrap();
+        opened.extend(files.reads.lock().unwrap().drain(..).map(|read| read.object));
+    }
+    for object in &opened {
+        let item = object.split('/').nth(3).unwrap().parse().unwrap();
+        let first = (0..4).find(|&process| has(process, item));
+        // The calling process has opened the first image to divide the run, and owns what is not named.
+        assert_eq!(owners.get(object).copied(), if item == 0 { None } else { first }, "{object}");
+        shared += usize::from((0..4).filter(|&process| has(process, item)).count() > 1);
+    }
+    assert!(shared > 0, "no image is divided");
+    assert!(owners.keys().all(|object| opened.contains(object)));
 }
 
 /// A table without keys of the items is one group, which every process with a split has a part of.
@@ -189,58 +285,48 @@ fn what_cannot_be_cut_is_an_error() {
 fn a_process_without_splits_takes_no_part() {
     let mut files = Files::default();
     measurements(&mut files);
-    let cut_for = |dealt: &[Range<u64>], process: usize| {
-        let mut plan = planned(&document("parquet"), &[], &files, 2, Part::Caller);
-        cut(&mut plan, dealt, process).unwrap();
-        plan
+    let plans_for = |dealt: &[Range<u64>]| {
+        plans(&document("parquet"), &[], &files, &vec![2; dealt.len()], Some(&|_| dealt.to_vec())).1
     };
     let to_home = [[Route::Merger { process: 1, instance: 0 }]];
-    for (process, splits) in [(0, 0), (1, 1), (2, 3)] {
-        let plan = cut_for(&[0..0, 0..1, 1..4], process);
+    for (process, (plan, splits)) in plans_for(&[0..0, 0..1, 1..4]).iter().zip([0, 1, 3]).enumerate() {
         let held = &plan.physical.outputs[0].held;
         assert_eq!(plan.physical.splits.len(), splits);
         if process == 0 {
-            assert_eq!(routes(&plan, 0), [[Route::Here]]);
+            assert_eq!(routes(plan, 0), [[Route::Here]]);
             assert_eq!((held, plan.physical.state.len()), (&HeldBy::Scan { closes: vec![NEVER].into() }, 0));
         } else {
-            assert_eq!(routes(&plan, 0), to_home);
+            assert_eq!(routes(plan, 0), to_home);
             assert_eq!(held, &HeldBy::Scan { closes: vec![splits as Rank].into() });
         }
         // Two processes have splits, and the first of them is the home.
-        let parts: Vec<_> = share(&plan).mergers.iter().map(|merger| merger.parts.to_vec()).collect();
+        let parts: Vec<_> = share(plan).mergers.iter().map(|merger| merger.parts.to_vec()).collect();
         assert_eq!(parts, if process == 1 { vec![vec![2]] } else { vec![] });
     }
     // All splits in one process: nothing is merged, wherever that process is.
-    for process in 0..2 {
-        let plan = cut_for(&[0..0, 0..4], process);
+    for plan in plans_for(&[0..0, 0..4]) {
         assert_eq!(routes(&plan, 0), [[Route::Here]]);
         assert!(share(&plan).mergers.is_empty());
     }
 }
 
-/// The processes whose range has a split that adds to a group in one place, found by looking at every split.
-fn contributors(
-    whole: &[Split],
-    dealt: &[Range<u64>],
-    output: &PhysicalOutput,
-    block: Option<u32>,
-    group: u32,
-) -> Vec<u32> {
-    let adds = |split: &Split| {
-        let is_there = block.is_none_or(|block| split.blocks.contains(&block));
-        is_there && output.reduction.group_of_item[split.item as usize] == group
+/// The processes that have a part that adds to a group in one place, found by looking at every part.
+fn contributors(deal: &Deal, output: &PhysicalOutput, block: Option<u32>, group: u32) -> Vec<u32> {
+    let adds = |part: &Part| {
+        let is_there = block.is_none_or(|block| (part.first..part.first + part.count).contains(&block));
+        is_there && output.reduction.group_of_item[part.item as usize] == group
     };
     let mut found = vec![];
-    for (process, range) in (0..).zip(dealt) {
-        if whole[range.start as usize..range.end as usize].iter().any(&adds) {
+    for (process, range) in (0..).zip(&deal.ranges) {
+        if deal.parts[range.start as usize..range.end as usize].iter().any(&adds) {
             found.push(process);
         }
     }
     found
 }
 
-/// Random seasons on up to four processes with random ranges, some of them empty. Every process plans and cuts by
-/// itself, with its own number of threads, and what they arrive at is compared with a search through all splits.
+/// Random seasons on up to four processes with random ranges, some of them empty. Every process plans its own part, with
+/// its own number of threads, and what they arrive at is compared with a search through all parts.
 /// The scenes come in any order, the window has up to 3 x 3 blocks, and the run has both outputs or one of them.
 #[test]
 fn every_process_finds_the_same_home_for_every_group() {
@@ -254,7 +340,7 @@ fn every_process_finds_the_same_home_for_every_group() {
         let [(row, height), (column, width)] = [0; 2].map(|_| (1024 * random.below(4), 512 + random.below(2560)));
         constants[1] = raster(height as usize, width as usize);
         let mut document = document("season");
-        document["nodes"][0]["read_cog"]["window"] =
+        document["nodes"][0]["read_geotiff"]["window"] =
             json!({"row": row, "column": column, "height": height, "width": width});
         let outputs = document["outputs"].as_array_mut().unwrap();
         match random.below(4) {
@@ -264,25 +350,22 @@ fn every_process_finds_the_same_home_for_every_group() {
             _ => {}
         }
 
-        let caller = planned(&document, &constants, &files, 1 + random.below(12) as usize, Part::Caller);
-        let (whole, leader, expected) = (caller.physical.splits.clone(), caller.leader, digest(&caller.physical));
-        let processes = 1 + random.below(4) as usize;
-        let mut ends: Vec<_> = (1..processes).map(|_| random.below(whole.len() as u64 + 1)).collect();
-        ends.sort_unstable();
-        ends.push(whole.len() as u64);
-        let starts = std::iter::once(0).chain(ends.iter().copied());
-        let dealt: Vec<Range<u64>> = starts.zip(&ends).map(|(start, &end)| start..end).collect();
-
-        let mut plans = vec![caller];
-        for _ in 1..processes {
-            let instances = 1 + random.below(12) as usize;
-            plans.push(planned(&document, &constants, &files, instances, Part::Worker { leader }));
+        let threads: Vec<_> = (0..1 + random.below(4)).map(|_| 1 + random.below(12) as usize).collect();
+        let cuts: Vec<_> = threads[1..].iter().map(|_| random.below(1 << 20)).collect();
+        let ranges = |parts: u64| {
+            let mut ends: Vec<_> = cuts.iter().map(|cut| cut % (parts + 1)).chain([parts]).collect();
+            ends.sort_unstable();
+            let starts = std::iter::once(0).chain(ends.iter().copied());
+            starts.zip(&ends).map(|(start, &end)| start..end).collect()
+        };
+        let (deal, plans) = plans(&document, &constants, &files, &threads, Some(&ranges));
+        if threads.len() == 1 {
+            // Nothing is merged, and the plan says nothing of others.
+            assert!(plans[0].physical.share.is_none());
+            continue;
         }
-        for (process, planned) in plans.iter_mut().enumerate() {
-            assert_eq!(digest(&planned.physical), expected, "case {case}, process {process}");
-            cut(planned, &dealt, process).unwrap();
-            let own = dealt[process].start as usize..dealt[process].end as usize;
-            assert_eq!(planned.physical.splits, whole[own], "case {case}, process {process}");
+        for (process, planned) in plans.iter().enumerate() {
+            assert_reads_its_parts(&deal, process, planned, &format!("case {case}"));
             // What the runtime asks of the state that its reader pays for.
             let ranks = planned.physical.splits.len() as Rank;
             let closes_in_time = |cost: &StateCost| cost.opens < cost.closes && cost.closes <= ranks;
@@ -297,7 +380,7 @@ fn every_process_finds_the_same_home_for_every_group() {
             };
             for (place, &block) in blocks.iter().enumerate() {
                 for group in 0..output.reduction.groups {
-                    let who = contributors(&whole, &dealt, output, block, group);
+                    let who = contributors(&deal, output, block, group);
                     let home = who.get((group as usize + place) % who.len().max(1)).copied();
                     merged += usize::from(who.len() > 1);
                     for (process, planned) in plans.iter().enumerate() {
@@ -332,70 +415,4 @@ fn every_process_finds_the_same_home_for_every_group() {
             assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "case {case}: {order:?}");
         }
     }
-}
-
-#[test]
-fn the_digest_is_that_of_the_ordered_splits_and_of_the_groups() {
-    let mut files = Files::default();
-    let (document, constants) = small_season(&mut files);
-    let caller = planned(&document, &constants, &files, 12, Part::Caller);
-    let expected = digest(&caller.physical);
-
-    // A process with other threads that is told the leader plans the same run, and one that orders by itself does not.
-    let worker = planned(&document, &constants, &files, 3, Part::Worker { leader: caller.leader });
-    assert_eq!(worker.physical.splits, caller.physical.splits);
-    assert_eq!(digest(&worker.physical), expected);
-    let unordered = planned(&document, &constants, &files, 3, Part::Worker { leader: Leader::Source });
-    assert_eq!(unordered.leader, Leader::Source);
-    assert_ne!(unordered.physical.splits, caller.physical.splits);
-    assert_ne!(digest(&unordered.physical), expected);
-
-    let changed = |change: &dyn Fn(&mut PhysicalPlan)| {
-        let mut planned = planned(&document, &constants, &files, 12, Part::Caller);
-        change(&mut planned.physical);
-        digest(&planned.physical)
-    };
-    assert_eq!(changed(&|_| {}), expected);
-    assert_ne!(changed(&|plan| plan.splits.swap(0, 1)), expected, "the order");
-    assert_ne!(changed(&|plan| plan.splits[3].reads[0].range.as_mut().unwrap().end += 1), expected, "a range");
-    assert_ne!(changed(&|plan| plan.splits[3].reads[0].size += 1), expected, "the size of a read");
-    assert_ne!(changed(&|plan| plan.splits[3].reads[0].object = "elsewhere".into()), expected, "an object");
-    assert_ne!(changed(&|plan| plan.splits[9].decoded_bytes += 1), expected, "the decoded bytes");
-    assert_ne!(changed(&|plan| plan.splits[9].blocks[1] = 0), expected, "a block");
-    let months = |plan: &mut PhysicalPlan| {
-        let spec = Arc::make_mut(&mut plan.outputs[0].reduction);
-        spec.group_keys[0].1 = Arc::new(StringArray::from(vec!["2023-05", "2023-07"]));
-    };
-    assert_ne!(changed(&months), expected, "the values of a key of the groups");
-    let groups = |plan: &mut PhysicalPlan| {
-        let spec = Arc::make_mut(&mut plan.outputs[1].reduction);
-        spec.group_of_item = vec![0, 1, 1, 2, 2].into();
-    };
-    assert_ne!(changed(&groups), expected, "the group of an item");
-
-    // What a process decides for itself is not in it.
-    let sizes = |plan: &mut PhysicalPlan| {
-        plan.instances += 1;
-        plan.fixed_bytes += 1;
-        plan.state.clear();
-    };
-    assert_eq!(changed(&sizes), expected);
-}
-
-/// The key of the mean per latitude is a place along an axis, whose values are a coordinate of the input.
-#[test]
-fn the_digest_tells_apart_the_values_of_a_key_along_an_axis() {
-    let planned_with = |latitudes: [f64; 4]| {
-        let mut files = Files::default();
-        weather(&mut files, [3, 4, 8], 1);
-        let bytes: Vec<u8> = latitudes.iter().flat_map(|latitude| latitude.to_le_bytes()).collect();
-        zarr(&mut files, "input.zarr/latitude", &[4], &[4], "float64", &["latitude"], &bytes);
-        let planned = planned(&document("zarr"), &[], &files, 2, Part::Caller);
-        (planned.physical.splits.clone(), digest(&planned.physical))
-    };
-    let (splits, expected) = planned_with([60.0, 59.75, 59.5, 59.25]);
-    assert_eq!(planned_with([60.0, 59.75, 59.5, 59.25]), (splits.clone(), expected));
-    let (same_splits, other) = planned_with([60.0, 59.75, 59.5, 59.0]);
-    assert_eq!(same_splits, splits);
-    assert_ne!(other, expected);
 }

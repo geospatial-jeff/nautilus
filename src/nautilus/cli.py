@@ -83,14 +83,15 @@ def _tier(name: str) -> Tier:
         raise typer.BadParameter(f"telemetry must be one of: {', '.join(_TIERS)}") from None
 
 
-def _memory(value: str | None) -> int | None:
-    """``--memory`` in bytes: plain digits, or a size as ``nautilus.run`` takes it."""
+def _memory(value: str | None, name: str = "memory") -> int | None:
+    """``--memory``, or the option of another ``name``, in bytes: plain digits, or a size as ``nautilus.run`` takes
+    it."""
     if value is None or value.isdecimal():
         return None if value is None else int(value)
     try:
-        return _bytes(value)
+        return _bytes(value, name)
     except ValueError as e:
-        raise typer.BadParameter(str(e), param_hint="--memory") from None
+        raise typer.BadParameter(str(e), param_hint=f"--{name}") from None
 
 
 def _split_host_port(value: str) -> tuple[str, int]:
@@ -379,6 +380,11 @@ def worker(
     ),
     threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
     memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+    cache: str | None = typer.Option(
+        None,
+        help="How much of --memory keeps what was read from distant stores, mostly for later runs; defaults to an "
+        "eighth of it.",
+    ),
 ) -> None:
     """Run a long-lived worker daemon, which takes part in the runs that name it in --daemons. It listens, prints
     'listening on HOST:PORT', and serves one run at a time until it is stopped.
@@ -406,7 +412,7 @@ def worker(
         )
         raise typer.Exit(code=2)
     host, port = _split_host_port(listen)
-    limit = _memory(memory)
+    limit, kept = _memory(memory), _memory(cache, "cache")
 
     def announce(bound: int) -> None:
         # Plain print, and flushed: whoever started the daemon with port 0 waits for this line on a pipe.
@@ -414,7 +420,14 @@ def worker(
 
     try:
         run_daemon(
-            host, port, bind, advertise_host, threads=threads, memory=limit, on_bound=announce
+            host,
+            port,
+            bind,
+            advertise_host,
+            threads=threads,
+            memory=limit,
+            cache=kept,
+            on_bound=announce,
         )
     except (SecretError, ValueError) as e:
         # Refused before anything listens: no secret for an address that other machines reach, only some of the

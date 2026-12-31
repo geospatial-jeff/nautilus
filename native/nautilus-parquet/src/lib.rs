@@ -20,5 +20,5 @@
 mod read;
 mod write;
 
-pub use read::Files;
+pub use read::{Files, Summary};
 pub use write::FileWriter;

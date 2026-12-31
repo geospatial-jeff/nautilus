@@ -6,12 +6,14 @@
 //! [`PhysicalPlan`]. [`explain_with_cancel`] prints the same plan and stops there.
 //!
 //! [`run_on`] is the same run on several processes: the one that calls it, which has the sinks, and worker daemons,
-//! each of them a process inside [`serve`]. Every process plans the whole run by itself, keeps its part of the splits
-//! ([`deal`]) and runs a graph of its own over them. What the processes agree on before the first read, and in which
-//! order they end, is the work of the modules `caller` and `daemon`, in the words of `protocol`. The connections
-//! themselves are `nautilus_net`'s.
+//! each of them a process inside [`serve`]. The calling process divides the run ([`deal`]), and every process plans
+//! its own part and runs a graph of its own over it. What they read comes from the cache that they share
+//! (`nautilus_cache`), whose connections are in `peers`. What the processes tell each other before the first
+//! split is read, and in which order they end, is the work of the modules `caller` and `daemon`, in the words of
+//! `protocol`. The connections themselves are `nautilus_net`'s.
 
 mod caller;
+mod connections;
 mod daemon;
 pub mod deal;
 pub mod explain;
@@ -19,6 +21,7 @@ pub mod figures;
 mod memory;
 mod names;
 pub mod order;
+mod peers;
 pub mod planner;
 mod protocol;
 
@@ -27,6 +30,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use nautilus_cache::Cache;
 use nautilus_core::physical::{PhysicalOutput, PhysicalPlan, Share};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
@@ -42,7 +46,7 @@ pub use nautilus_net::{Security, TlsFiles, is_loopback, must_have_secret};
 pub use nautilus_runtime::{EVENT_LOG_CAPACITY, Limits, RecorderRegistry, Snapshot, Status};
 
 use memory::Need;
-use planner::{Part, Planned};
+use planner::Planned;
 
 /// Requests that are open at one time. A distant store answers each after its delay, however many there are.
 const REQUESTS: usize = 96;
@@ -57,6 +61,9 @@ pub struct Options {
     pub threads: Option<usize>,
     /// Bytes for the whole process; half of the machine's memory if not set.
     pub memory: Option<u64>,
+    /// Bytes of `memory` for the cache that the processes of a run share; an eighth of it if not set. A run on one
+    /// process has no cache.
+    pub cache: Option<u64>,
 }
 
 impl Options {
@@ -68,6 +75,11 @@ impl Options {
         }
         let machine = || nautilus_runtime::memory::machine_bytes() / 2;
         Ok(Limits { threads, memory: self.memory.unwrap_or_else(machine) })
+    }
+
+    /// See [`Options::cache`].
+    fn cache_bytes(&self, limits: Limits) -> u64 {
+        self.cache.unwrap_or(limits.memory / 8)
     }
 }
 
@@ -86,9 +98,9 @@ pub fn run(
 ) -> Result<Vec<Option<RecordBatch>>> {
     let limits = options.limits()?;
     registry.begin(limits)?;
-    let store = Store::with_recorder(REQUESTS, registry.store());
-    let planned = plan(document, constants, &store, limits.threads, Part::Alone, cancel);
-    let result = planned.and_then(|planned| execute(planned, store, limits, registry, cancel));
+    let cache = Cache::alone(Store::with_recorder(REQUESTS, registry.store()));
+    let planned = plan(document, constants, &cache, limits.threads, cancel);
+    let result = planned.and_then(|planned| execute(planned, cache, limits, registry, cancel));
     // The runtime has said so already if it was reached.
     registry.finish(result.as_ref().err());
     result
@@ -106,39 +118,46 @@ pub fn explain_with_cancel(
 ) -> Result<String> {
     let limits = options.limits()?;
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
-    let store = Store::with_recorder(REQUESTS, recorder.clone());
-    let planned = plan(document, constants, &store, limits.threads, Part::Alone, cancel)?;
+    let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
+    let planned = plan(document, constants, &cache, limits.threads, cancel)?;
     explain::explain(&planned.physical, planned.leader, limits, headers(recorder.as_deref()))
 }
 
-/// Requests that were sent for headers, if the store has sent no others yet.
+/// Requests that this process has sent for headers, if the run has not begun.
 fn headers(recorder: Option<&telemetry::StoreRecorder>) -> u64 {
     recorder.map_or(0, |recorder| recorder.requests.value())
 }
 
-/// Plans for `instances` instances of the scan, on a second thread, so that this one can call the first back from a
-/// server that does not answer. `cancel` is called on this thread every [`LOOK`], until it returns true or the plan
-/// is there.
 fn plan(
     document: &str,
     constants: &[Constant],
-    store: &Store,
+    cache: &Cache,
     instances: usize,
-    part: Part<'_>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Planned> {
     let plan = Plan::from_json(document)?;
+    attended(cache, cancel, || planner::plan(&plan, constants, cache, instances))
+}
+
+/// Does `work`, which reads headers through `cache`, on a second thread, so that this one can call it back from a
+/// server that does not answer. `cancel` is called on this thread every [`LOOK`], until it returns true or the work is
+/// done.
+fn attended<T: Send>(
+    cache: &Cache,
+    cancel: &mut dyn FnMut() -> bool,
+    work: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
     let (send, receive) = channel();
     std::thread::scope(|scope| {
         let planning = scope.spawn(move || {
             // Nobody listens any more if the run was cancelled.
-            let _ = send.send(planner::plan(&plan, constants, store, instances, part));
+            let _ = send.send(work());
         });
         let outcome = loop {
             match receive.recv_timeout(LOOK) {
-                Ok(planned) => break planned,
+                Ok(done) => break done,
                 Err(RecvTimeoutError::Timeout) if cancel() => {
-                    store.stop();
+                    cache.stop();
                     break Err(Error::cancelled("the run was cancelled"));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -152,20 +171,20 @@ fn plan(
 
 fn execute(
     planned: Planned,
-    store: Store,
+    cache: Cache,
     limits: Limits,
     registry: &Arc<RecorderRegistry>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Option<RecordBatch>>> {
     let mut plan = planned.physical;
     // Measured now, so that the headers that were read and the plan itself are in it.
-    let need = Need::of(&plan)?;
+    let need = Need::of(&plan, None)?;
     need.check(limits.memory)?;
     registry.opens(|| explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref())))?;
     for output in &mut plan.outputs {
         output.sink.open()?;
     }
-    nautilus_runtime::run(graph(plan, need.fixed(), store)?, limits, registry, cancel)
+    nautilus_runtime::run(graph(plan, need.fixed(), cache)?, limits, registry, cancel)
 }
 
 /// The graph that runs a plan, with `fixed_bytes` set aside before the first read. The sinks must be open, unless the
@@ -174,7 +193,7 @@ fn execute(
 /// The graph is that of one process by itself. For a part of a run on several, the caller of this adds
 /// [`Graph::remote`], which this leaves empty: the stages can fail to build, and a process that fails before it has
 /// connections to the others has nobody to tell.
-fn graph(plan: PhysicalPlan, fixed_bytes: u64, store: Store) -> Result<Graph> {
+fn graph(plan: PhysicalPlan, fixed_bytes: u64, cache: Cache) -> Result<Graph> {
     let output = |(number, output): (usize, &PhysicalOutput)| GraphOutput {
         name: output.name.clone(),
         groups: nautilus_operators::groups(output) + merged(plan.share.as_ref(), number),
@@ -189,7 +208,7 @@ fn graph(plan: PhysicalPlan, fixed_bytes: u64, store: Store) -> Result<Graph> {
         plan.splits.len(),
         plan.share.as_ref(),
     )?;
-    Ok(Graph { splits: plan.splits, stages, closes, state: plan.state, fixed_bytes, outputs, store, remote: None })
+    Ok(Graph { splits: plan.splits, stages, closes, state: plan.state, fixed_bytes, outputs, cache, remote: None })
 }
 
 /// How many groups of an output the mergers of this process finish. Telemetry counts each of them as a group that

@@ -56,7 +56,7 @@ fn the_open_state_equals_a_replay_of_the_order() {
         let [(row, height), (column, width)] = [0; 2].map(|_| (1024 * random.below(4), 1 + random.below(3 * 1024)));
         constants[1] = raster(height as usize, width as usize);
         let mut document = document("season");
-        document["nodes"][0]["read_cog"]["window"] =
+        document["nodes"][0]["read_geotiff"]["window"] =
             serde_json::json!({"row": row, "column": column, "height": height, "width": width});
         // Both outputs, or one of them, in either order.
         let outputs = document["outputs"].as_array_mut().unwrap();

@@ -5,10 +5,11 @@ members = [
     "nautilus-core",
     "nautilus-runtime",
     "nautilus-store",
+    "nautilus-cache",
     "nautilus-expr",
     "nautilus-reduce",
     "nautilus-operators",
-    "nautilus-cog",
+    "nautilus-geotiff",
     "nautilus-zarr",
     "nautilus-parquet",
     "nautilus-net",
@@ -20,10 +21,11 @@ default-members = [
     "nautilus-core",
     "nautilus-runtime",
     "nautilus-store",
+    "nautilus-cache",
     "nautilus-expr",
     "nautilus-reduce",
     "nautilus-operators",
-    "nautilus-cog",
+    "nautilus-geotiff",
     "nautilus-zarr",
     "nautilus-parquet",
     "nautilus-net",
@@ -41,10 +43,11 @@ publish = false
 nautilus-core = { path = "nautilus-core" }
 nautilus-runtime = { path = "nautilus-runtime" }
 nautilus-store = { path = "nautilus-store" }
+nautilus-cache = { path = "nautilus-cache" }
 nautilus-expr = { path = "nautilus-expr" }
 nautilus-reduce = { path = "nautilus-reduce" }
 nautilus-operators = { path = "nautilus-operators" }
-nautilus-cog = { path = "nautilus-cog" }
+nautilus-geotiff = { path = "nautilus-geotiff" }
 nautilus-zarr = { path = "nautilus-zarr" }
 nautilus-parquet = { path = "nautilus-parquet" }
 nautilus-net = { path = "nautilus-net" }
@@ -53,10 +56,13 @@ nautilus-engine = { path = "nautilus-engine" }
 arrow = { version = "60.3.0", default-features = false }
 parquet = { version = "60.3.0", default-features = false, features = ["arrow", "snap", "zstd"] }
 bytes = "1.12"
-serde = { version = "1", features = ["derive"] }
+# Without its own clients for stores: `nautilus-store` does all reading.
+async-tiff = { version = "0.4", default-features = false }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive", "rc"] }
 # Without the feature a float in a plan is read up to one unit in the last place off, and `==` misses the cell.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-object_store = { version = "0.14.3", default-features = false, features = ["http"] }
+object_store = { version = "0.14.3", default-features = false, features = ["http", "aws"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time"] }
 # For the connections between the processes of a run. All of them are built already for the requests of
 # `object_store`, with the same provider of cryptography (aws-lc-rs), so that none is built twice.
@@ -67,6 +73,7 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 socket2 = { version = "0.6", features = ["all"] }
 futures = "0.3"
 crossbeam-channel = "0.5"
+# The version that parquet uses.
 libdeflater = "1.27"
 # The version that parquet uses, so that zstd is built and linked once.
 zstd = "0.14"

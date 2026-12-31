@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use common::{Tables, operator};
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, ErrorKind, Lease, Operator, Payload, Result, Split, Stage, State, To, Values};
@@ -208,7 +209,7 @@ impl Job {
             let job = job.clone();
             operator(
                 move |payload, out| {
-                    let Payload::Split(fetched) = payload else { return Err(Error::internal("no split")) };
+                    let Payload::Block(fetched) = payload else { return Err(Error::internal("no block")) };
                     sleep(job.delay);
                     if job.bad_item == Some(fetched.split.item) {
                         return Err(Error::data("a bad tile"));
@@ -323,7 +324,7 @@ impl Job {
             state: (splits > 0).then_some(StateCost { opens: 0, closes: end, bytes: SHARE }).into_iter().collect(),
             fixed_bytes: 0,
             outputs: if process == 0 { vec![GraphOutput::default()] } else { vec![] },
-            store: Store::new(1),
+            cache: Cache::alone(Store::new(1)),
             remote: Some(Remote {
                 others: processes - 1,
                 gathers: MERGE,

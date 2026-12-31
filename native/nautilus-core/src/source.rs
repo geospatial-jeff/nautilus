@@ -1,6 +1,7 @@
 //! Reading a format: what a dataset holds, how it divides into blocks, and how bytes become cells.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
@@ -122,7 +123,7 @@ impl BlockGrid {
     }
 }
 
-/// Reads bytes while a dataset is opened, before the run. The store implements it.
+/// Reads bytes while a dataset is opened, before the run. The cache of the process implements it.
 ///
 /// During the run no source reads: the runtime fetches what [`Split::reads`] names, so that memory, retries and
 /// cancellation are handled in one place.
@@ -138,7 +139,12 @@ pub trait Fetch: Send + Sync {
     }
 }
 
-/// An opened dataset. Its headers have been read and checked: what the engine cannot decode was refused by name.
+/// An opened dataset. What the engine cannot decode was refused by name.
+///
+/// It is opened in two steps, because a run on several processes is divided before anybody has read all of its
+/// headers. What makes the source reads only what the schema and the grid need, and [`outline`](Source::outline)
+/// then names the parts that can be given to different processes. Each process opens the items of its own parts with
+/// [`load`](Source::load), and only those can be split and decoded.
 ///
 /// `Debug` prints what `explain` shows and what tests compare, so it is short and the same in every run.
 pub trait Source: Debug + Send + Sync {
@@ -146,28 +152,51 @@ pub trait Source: Debug + Send + Sync {
     fn schema(&self) -> &DatasetSchema;
     /// The blocks, clipped to the window.
     fn grid(&self) -> &BlockGrid;
-    /// One split per item and block, in any order; the planner orders and joins them. A split of a table that has no
-    /// blocks has block 0.
-    fn splits(&self, wanted: &Wanted) -> Result<Vec<Split>>;
-    /// A decoder for one instance of the scan.
+    /// All blocks of all items in parts, in any order. A part is a split without reads: neighbouring blocks of one
+    /// item that are best read together. Its `decoded_bytes` are an estimate of the bytes that it reads, by which the
+    /// parts are divided. A split of a table that has no blocks has block 0.
+    fn outline(&self, wanted: &Wanted) -> Result<Vec<Split>>;
+    /// Opens these items: reads their headers and refuses what does not fit the grid and the schema. An item may be
+    /// open already. The default is for a source that knows all items from the start.
+    fn load(&mut self, _fetch: &dyn Fetch, _items: &[u32]) -> Result<()> {
+        Ok(())
+    }
+    /// The remote objects whose headers [`load`](Source::load) reads for an item, and that nobody has read in order to
+    /// make the source. One process reads them for all that have a part of the item. The default is for a source whose
+    /// headers are all read to make it.
+    fn headers(&self, _item: u32) -> Vec<Arc<str>> {
+        vec![]
+    }
+    /// One split per block of `parts`, in their order; the planner joins them. The items must be open.
+    fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>>;
+    /// A decoder for one instance of the scan, for the items that are open.
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>>;
-    /// The most bytes that such a decoder keeps from one split to the next. The planner sets them aside per instance.
+    /// The most bytes that such a decoder needs beside the bytes of a block and the cells that the scan sends on. The
+    /// planner sets them aside per instance.
     fn decoder_bytes(&self, wanted: &Wanted) -> u64;
 }
 
-/// Turns the bytes of splits into cells. One per instance of the scan, so it may reuse its buffers.
+/// Turns the bytes of blocks into cells. One per instance of the scan, so it may reuse its buffers.
 pub trait Decoder: Send {
-    /// Calls `each` with the cells of every block of the split, one block or one part of a block at a time.
+    /// Calls `each` with the cells of the block at `index` of `split.blocks`, whole or one part at a time. The blocks of
+    /// a split come in the order in which their bytes arrive, and to any instance of the scan.
     ///
-    /// - `bytes[i]` is what `split.reads[i]` names.
+    /// - `bytes` has one entry per entry of [`Split::reads_of`] this block, in that order.
     /// - The columns of a chunk are those of [`Wanted`], in its order. They may borrow from the decoder, so `each` has
     ///   to copy what it keeps.
-    /// - Every cell of every block arrives exactly once, clipped to the window.
-    /// - A part has at most 65,536 cells if the blocks are not images: with larger batches of a table the allocator's
-    ///   rule for large blocks takes a fifth of the speed.
-    /// - `valid` is set only from what the file declares to be missing.
+    /// - Every cell of the block arrives exactly once, clipped to the window.
+    /// - A part has at most 65,536 cells if the blocks are not images, so that no column of it reaches 1 MiB. A larger
+    ///   block is not always kept for its next use, and when none was, larger batches of a table took a fifth of the
+    ///   speed.
+    /// - `valid` is set only from what the file or the plan declares to be missing.
     /// - An error of `each` is returned at once.
-    fn decode(&mut self, split: &Split, bytes: &[Bytes], each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>) -> Result<()>;
+    fn decode(
+        &mut self,
+        split: &Split,
+        index: usize,
+        bytes: &[Bytes],
+        each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>,
+    ) -> Result<()>;
 }
 
 #[cfg(test)]

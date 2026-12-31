@@ -45,8 +45,10 @@ def inputs(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     - ``readings.parquet``: ``station`` (int64), ``temperature`` (float64, one value null).
     - ``weather.zarr``: ``temperature`` (float32) over ``time``, ``latitude`` and ``longitude``.
-    - ``scenes.parquet``: three scenes in two months with ``month``, ``week`` and the paths of their images ``red``,
-      ``nir`` and ``scl``; and ``fields.npy``, the number of the field of each of their 1024 x 1024 pixels, 0 for none.
+    - ``scenes.parquet``: three scenes in two months with ``month``, ``week`` and the paths of their images ``red`` and
+      ``nir``; and ``fields.npy``, the number of the field of each of their 1024 x 1024 pixels, 0 for none.
+    - ``landsat/``: two scenes of 256 x 256 pixels, a quarter of the second without data.
+    - ``may.tif`` and ``june.tif``: 64 x 64 pixels with red, green and blue in one file.
     """
     monkeypatch.chdir(tmp_path)
     temperature = [10.0, 20.0, 30.0, None, 14.0, 24.0]
@@ -65,28 +67,49 @@ def inputs(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scenes = []
     for number, (month, week) in enumerate([("2023-05", 20), ("2023-05", 21), ("2023-06", 23)]):
         scene = {"month": month, "week": week}
-        for band, size, high in (("red", 1024, 9000), ("nir", 1024, 9000), ("scl", 512, 12)):
+        for band in ("red", "nir"):
             scene[band] = f"{number}-{band}.tif"
-            kind = "uint8" if band == "scl" else "uint16"
-            with rasterio.open(
-                scene[band],
-                "w",
-                driver="COG",
-                count=1,
-                height=size,
-                width=size,
-                dtype=kind,
-                nodata=0,
-                transform=rasterio.transform.from_origin(0, 0, 10240 / size, 10240 / size),
-                BLOCKSIZE=size // 4,
-                COMPRESS="DEFLATE",
-                PREDICTOR="YES",
-                OVERVIEWS="NONE",
-            ) as file:
-                file.write(random.integers(0, high, (size, size), dtype=kind), 1)
+            pixels = random.integers(0, 9000, (1, 1024, 1024), dtype="uint16")
+            write_image(scene[band], pixels, nodata=0)
         scenes.append(scene)
     pq.write_table(pa.Table.from_pylist(scenes), "scenes.parquet")
     np.save("fields.npy", np.arange(4, dtype="int32").reshape(2, 2).repeat(512, 0).repeat(512, 1))
+
+    for scene, nir in (
+        ("LC08_CU_016008_20230517_20230524_02", 10_000),
+        ("LC09_CU_016008_20230610_20230618_02", 20_000),
+    ):
+        folder = pathlib.Path("landsat", scene)
+        folder.mkdir(parents=True)
+        for band, stored in (("B4", 9_000), ("B5", nir)):
+            pixels = np.full((1, 256, 256), stored, "uint16")
+            if nir == 20_000:
+                pixels[:, :128, :128] = 0
+            write_image(folder / f"{scene}_SR_{band}.TIF", pixels)
+
+    for name, colours in (("may.tif", (90, 80, 70)), ("june.tif", (60, 120, 50))):
+        write_image(name, np.full((64, 64, 3), colours, "uint8").transpose(2, 0, 1))
+
+
+def write_image(path: str | pathlib.Path, pixels: np.ndarray, **options: Any) -> None:
+    """A cloud-optimized GeoTIFF of the samples, rows and columns of ``pixels``."""
+    count, height, width = pixels.shape
+    with rasterio.open(
+        path,
+        "w",
+        driver="COG",
+        count=count,
+        height=height,
+        width=width,
+        dtype=pixels.dtype,
+        transform=rasterio.transform.from_origin(0, 0, 10, 10),
+        BLOCKSIZE=256,
+        COMPRESS="DEFLATE",
+        PREDICTOR="YES",
+        OVERVIEWS="NONE",
+        **options,
+    ) as file:
+        file.write(pixels)
 
 
 @pytest.mark.usefixtures("inputs")

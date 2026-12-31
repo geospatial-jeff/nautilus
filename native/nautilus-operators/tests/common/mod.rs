@@ -12,7 +12,7 @@ use arrow::array::RecordBatch;
 use nautilus_core::physical::{HeldBy, MergerSpec, NEVER, PhysicalOutput, Place, Route, Share, StateCost};
 use nautilus_core::telemetry::{EventLog, InstanceRecorder, RunRecorder, Tier};
 use nautilus_core::{
-    Account, Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Encoded, Encoder, FetchedSplit, Lease, Out,
+    Account, Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Encoded, Encoder, FetchedBlock, Lease, Out,
     Payload, Rank, Result, ResultData, ResultPart, SchemaColumn, Shape, Sink, Source, Split, Stage, To, Values, Varies,
     Wanted,
 };
@@ -93,10 +93,14 @@ impl Source for Memory {
     fn grid(&self) -> &BlockGrid {
         &self.grid
     }
-    fn splits(&self, _: &Wanted) -> Result<Vec<Split>> {
+    fn outline(&self, _: &Wanted) -> Result<Vec<Split>> {
         let split = |item, block| Split { item, blocks: vec![block], reads: vec![], decoded_bytes: 0 };
         let blocks = self.grid.blocks();
         Ok((0..self.schema.items as u32).flat_map(|item| (0..blocks).map(move |block| split(item, block))).collect())
+    }
+    /// Nothing is read, so the splits are the parts.
+    fn splits(&self, _: &Wanted, parts: &[Split]) -> Result<Vec<Split>> {
+        Ok(parts.to_vec())
     }
     /// The columns are always all columns.
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>> {
@@ -109,35 +113,33 @@ impl Source for Memory {
 }
 
 impl Decoder for Memory {
-    /// Cuts a block along its first dimension into chunks of random size.
+    /// Cuts the block along its first dimension into chunks of random size.
     fn decode(
         &mut self,
         split: &Split,
+        index: usize,
         _: &[bytes::Bytes],
         each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>,
     ) -> Result<()> {
-        for &block in &split.blocks {
-            let of_block = self.grid.shape(split.item, block);
-            let mut offset = Shape::zeros(of_block.len());
-            while offset[0] < of_block[0] {
-                let mut shape = of_block;
-                shape[0] = 1 + self.random.below((of_block[0] - offset[0]) as usize) as u32;
-                let cells: Vec<_> = (0..shape.cells())
-                    .map(|at| self.index(split.item, block, &shape.place(at).plus(&offset)))
-                    .collect();
-                let column = |column: &Column<'static>| {
-                    let mut values = Values::with_capacity(column.values.value_type(), cells.len());
-                    cells.iter().for_each(|&at| values.extend(&column.values.slice(at..at + 1)));
-                    let valid =
-                        column.valid.as_ref().map(|valid| cells.iter().map(|&at| valid[at]).collect::<Vec<_>>());
-                    // As a source does that finds nothing missing in a chunk.
-                    let valid = valid.filter(|valid| valid.contains(&0)).map(Into::into);
-                    Column { values, valid, repeat: Shape::ones(shape.len()) }
-                };
-                let columns = self.columns.iter().map(column).collect();
-                each(&Chunk { item: split.item, block, offset, shape, selected: None, columns })?;
-                offset[0] += shape[0];
-            }
+        let block = split.blocks[index];
+        let of_block = self.grid.shape(split.item, block);
+        let mut offset = Shape::zeros(of_block.len());
+        while offset[0] < of_block[0] {
+            let mut shape = of_block;
+            shape[0] = 1 + self.random.below((of_block[0] - offset[0]) as usize) as u32;
+            let cells: Vec<_> =
+                (0..shape.cells()).map(|at| self.index(split.item, block, &shape.place(at).plus(&offset))).collect();
+            let column = |column: &Column<'static>| {
+                let mut values = Values::with_capacity(column.values.value_type(), cells.len());
+                cells.iter().for_each(|&at| values.extend(&column.values.slice(at..at + 1)));
+                let valid = column.valid.as_ref().map(|valid| cells.iter().map(|&at| valid[at]).collect::<Vec<_>>());
+                // As a source does that finds nothing missing in a chunk.
+                let valid = valid.filter(|valid| valid.contains(&0)).map(Into::into);
+                Column { values, valid, repeat: Shape::ones(shape.len()) }
+            };
+            let columns = self.columns.iter().map(column).collect();
+            each(&Chunk { item: split.item, block, offset, shape, selected: None, columns })?;
+            offset[0] += shape[0];
         }
         Ok(())
     }
@@ -479,10 +481,14 @@ pub fn run(processes: &mut [Process], random: &mut Random) -> Vec<RecordBatch> {
                     recorded.run.groups_open.add(costs.len() as u64);
                 }
                 let split = Arc::new(of.splits[side.next as usize].clone());
-                let work = Work::Data(0, Payload::Split(FetchedSplit { split, bytes: vec![] }));
                 let cause = Cause::Split(process, side.next);
-                frames.push(Frame { process, stage: 0, instance: None, work, cause });
-                open.insert(cause, 1);
+                let blocks = split.blocks.len();
+                for index in 0..blocks {
+                    let fetched = FetchedBlock { split: split.clone(), index, bytes: vec![] };
+                    let work = Work::Data(0, Payload::Block(fetched));
+                    frames.push(Frame { process, stage: 0, instance: None, work, cause });
+                }
+                open.insert(cause, blocks);
                 side.next += 1;
             }
             Step::Tell(process, stage, mark) => {

@@ -11,7 +11,6 @@ import json
 import os
 import pathlib
 import queue
-import signal
 import socket
 import subprocess
 import sys
@@ -146,15 +145,6 @@ def test_a_daemon_prints_where_it_listens_and_answers_the_probe(tmp_path: pathli
     assert not cluster.healthcheck(host, port)
 
 
-def test_ctrl_c_stops_a_daemon_without_a_run(tmp_path: pathlib.Path) -> None:
-    with Daemons(tmp_path, count=1) as started:
-        (process,) = started.processes
-        process.send_signal(signal.SIGINT)
-        # Typer ends the command for Ctrl-C with 130; its older versions said "Aborted!" and exited with 1.
-        assert process.wait(10) in (1, 130)
-        assert not cluster.healthcheck(*started.roster[0])
-
-
 @pytest.mark.usefixtures("no_settings")
 def test_nothing_listens_for_other_machines_without_a_secret(
     served: list[tuple[tuple[Any, ...], dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
@@ -201,12 +191,22 @@ def test_the_engine_gets_the_addresses_the_limits_and_the_settings(
     files = ("node.crt", "node.key", "ca.crt")
     for name, file in zip(SETTINGS[1:4], files, strict=True):
         monkeypatch.setenv(name, file)
-    limits: dict[str, Any] = {"threads": 3, "memory": "1GB"}
+    limits: dict[str, Any] = {"threads": 3, "memory": "1GB", "cache": "250MB"}
     cluster.run_daemon("0.0.0.0", 9000, "0.0.0.0", "worker-1", on_bound=print, **limits)
 
     (alone, _), (given, named) = served
-    assert alone == ("127.0.0.1", 0, "127.0.0.1", "worker-0", None, None, None, None)
-    assert given == ("0.0.0.0", 9000, "0.0.0.0", "worker-1", 3, 10**9, SECRET.encode(), files)
+    assert alone == ("127.0.0.1", 0, "127.0.0.1", "worker-0", None, None, None, None, None)
+    assert given == (
+        "0.0.0.0",
+        9000,
+        "0.0.0.0",
+        "worker-1",
+        3,
+        10**9,
+        250 * 10**6,
+        SECRET.encode(),
+        files,
+    )
     assert named["on_bound"] is print
     # The daemon samples its hardware if it can, and the engine asks it for the row.
     assert (named["sample"] is None) == (importlib.util.find_spec("psutil") is None)

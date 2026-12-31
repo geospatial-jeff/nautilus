@@ -66,7 +66,7 @@ pub fn used(plan: &Plan) -> Vec<String> {
                     names.clear();
                     selected.iter().for_each(|column| columns(&column.value, &mut names));
                 }
-                Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadCog { .. } => {}
+                Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => {}
             }
             at = node.input();
         }
@@ -145,7 +145,7 @@ impl<'a> Names<'a> {
 
     fn scope(&self, at: usize) -> Result<Scope> {
         match &self.plan.nodes[at] {
-            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadCog { .. } => Ok(self.of_source()),
+            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => Ok(self.of_source()),
             Node::Filter { input, condition } => {
                 let mut scope = self.scope(*input)?;
                 let condition = self.replace(&scope, condition, "filter")?;

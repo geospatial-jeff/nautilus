@@ -94,14 +94,13 @@ def write_zarr_array(
         file.write_bytes(_part(cells, shape, size, first, chunks))
 
 
-def write_tiff(path: Path, pixels: Any, *, nodata: int | None = None, tile: int = 16) -> None:
+def write_tiff(path: Path, pixels: Any, *, nodata: float | None = None, tile: int = 16) -> None:
     """An image of one band in square tiles. A side of a tile is a multiple of 16 in the standard."""
     cells, shape, data_type = buffer_of(pixels)
-    if data_type not in ("uint8", "uint16") or len(shape) != 2:
-        raise TypeError(
-            f"{path}: expected uint8 or uint16 in two dimensions, not {data_type} in {shape}"
-        )
-    (height, width), size = shape, int(data_type.removeprefix("uint")) // 8
+    if len(shape) != 2:
+        raise ValueError(f"{path}: expected an image with two dimensions, not {shape}")
+    (height, width), kind = shape, data_type.rstrip("0123456789")
+    size = int(data_type.removeprefix(kind)) // 8
     corners = itertools.product(range(0, height, tile), range(0, width, tile))
     tiles = [zlib.compress(_part(cells, shape, size, corner, (tile, tile))) for corner in corners]
 
@@ -118,7 +117,7 @@ def write_tiff(path: Path, pixels: Any, *, nodata: int | None = None, tile: int 
             323: (long, [tile]),
             324: (long, offsets),
             325: (long, [len(part) for part in tiles]),
-            339: (short, [1]),  # Unsigned integers.
+            339: (short, [("uint", "int", "float").index(kind) + 1]),
         }
         if nodata is not None:
             tags[42113] = (text, f"{nodata}\0".encode())

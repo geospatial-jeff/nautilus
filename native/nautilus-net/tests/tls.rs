@@ -11,7 +11,7 @@ use std::process::Command;
 
 use common::{PATIENCE, SECRET, pair, text, wait_until};
 use nautilus_core::ErrorKind;
-use nautilus_net::{Control, Net, Security, TlsFiles};
+use nautilus_net::{Control, Links, LinksConfig, Net, Security, TlsFiles};
 use tempfile::TempDir;
 
 /// A CA that signs for two days.
@@ -86,6 +86,37 @@ fn two_sides_with_certificates_of_one_ca_talk() {
         assert_eq!(accepted.receive(PATIENCE).expect("the connection is open"), Some(text("thanks")));
         assert_eq!(listener.rejected(), 0);
     }
+}
+
+#[test]
+fn a_connection_that_is_dropped_is_told_from_one_that_is_closed() {
+    let folder = TempDir::new().expect("a folder");
+    let Some(files) = cluster(folder.path()) else { return };
+    let (listening, dialing) = (net(Some(SECRET), &files), net(Some(SECRET), &files));
+    let listener = listening.listen("127.0.0.1", 0).expect("a listener");
+
+    // Dropped: the connection ends without the closing message of TLS, as that of a process that is killed does.
+    let (dialed, accepted) = pair(&dialing, &listener);
+    drop(dialed);
+    let error = accepted.receive(PATIENCE).expect_err("the peer is gone");
+    assert_eq!(error.kind, ErrorKind::Lost, "{error}");
+    let unsaid = "broke: it was closed without the closing message of TLS";
+    assert_eq!(error.message, format!("the connection to {} {unsaid}", accepted.peer()));
+
+    // Closed by the links of a run, which say first that nothing follows.
+    let (dialed, accepted) = pair(&dialing, &listener);
+    let config = LinksConfig {
+        process: 0,
+        names: vec!["local".to_string(), "worker-0@127.0.0.1".to_string()],
+        connections: vec![None, Some(dialed)],
+        room: 1 << 20,
+        recorder: None,
+        on_control: Box::new(|_, _| {}),
+    };
+    Links::start(&dialing, config).shutdown(PATIENCE);
+    let error = accepted.receive(PATIENCE).expect_err("the peer has closed");
+    assert_eq!(error.kind, ErrorKind::Lost, "{error}");
+    assert_eq!(error.message, format!("{} closed the connection", accepted.peer()));
 }
 
 #[test]

@@ -2,13 +2,16 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Job, graph, jobs, operator, run, server};
+use common::{Job, graph, jobs, mix, operator, run, server};
+use nautilus_cache::Cache;
 use nautilus_core::telemetry::{Tier, Value};
-use nautilus_core::{ErrorKind, Lease, Native, Out, Payload, ReadRange, Split, Stage, State, To};
+use nautilus_core::{Error, ErrorKind, FetchedBlock, Lease, Native, Out, Payload, ReadRange, Split, Stage, State, To};
 use nautilus_runtime::{Graph, Limits, RecorderRegistry};
 use nautilus_store::Store;
 use proptest::prelude::*;
@@ -54,7 +57,7 @@ fn a_burst_of_short_frames_loses_none() {
         Payload::State(State { group: 0, block: None, columns, lease: Lease::none() })
     };
     let value_of = |payload: Payload| match payload {
-        Payload::Split(split) => split.split.item as u64,
+        Payload::Block(block) => block.split.item as u64,
         Payload::State(state) => u64::slice(&state.columns[0]).unwrap()[0],
         other => panic!("nobody sent {other:?}"),
     };
@@ -94,7 +97,7 @@ fn a_burst_of_short_frames_loses_none() {
         state: vec![],
         fixed_bytes: 0,
         outputs: vec![],
-        store: Store::new(1),
+        cache: Cache::alone(Store::new(1)),
         remote: None,
     };
     let start = Instant::now();
@@ -107,6 +110,105 @@ fn a_burst_of_short_frames_loses_none() {
     let told = record.counter("state", "operator.on_advance_calls");
     assert_eq!(received, [SPLITS, SPLITS, told, told]);
     assert!(told >= 5 && told % 5 == 0, "{told}");
+}
+
+/// The blocks of a split reach the scan one by one. The split is finished when the last of them, and what each has
+/// caused, is handled: only then may a group close that ends with it, and only then are its bytes given back.
+#[test]
+fn a_split_of_several_blocks_is_finished_once_and_after_the_last() {
+    const SPLITS: usize = 12;
+    const BLOCKS: usize = 3;
+    /// The blocks that a stage has handled, by their split and their place in it.
+    type Handled = Arc<Mutex<BTreeSet<(u64, usize)>>>;
+    let all_before = |handled: &Handled, rank: u64| {
+        let blocks = handled.lock().unwrap().range(..(rank, 0)).count();
+        if blocks == rank as usize * BLOCKS {
+            return Ok(());
+        }
+        Err(Error::internal(format!("only {blocks} blocks of the splits before {rank} are handled")))
+    };
+    let content: Arc<[u8]> = (0..2000u32).map(|at| (at % 251) as u8).collect();
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("blocks.bin");
+    std::fs::write(&file, &content).unwrap();
+    let file: Arc<str> = file.to_str().unwrap().into();
+
+    // The bytes come from a file and from a server, and there is room for one split and for all.
+    for (is_remote, is_tight) in [(false, false), (false, true), (true, false), (true, true)] {
+        let split = |rank: usize| {
+            let read = |part: usize| {
+                let object = if is_remote { server::address(2000, rank, part as u64) } else { file.clone() };
+                let start = 100 * (rank + part) as u64;
+                ReadRange::part(object, start..start + 50)
+            };
+            let reads = (0..2 * BLOCKS).map(read).collect();
+            Split { item: rank as u32, blocks: (0..BLOCKS as u32).collect(), reads, decoded_bytes: 100 }
+        };
+        let (scanned, folded) = (Handled::default(), Handled::default());
+        let scan = || {
+            let (handled, passed, content) = (scanned.clone(), scanned.clone(), content.clone());
+            let on_data = move |payload, out: &dyn Out| {
+                let Payload::Block(FetchedBlock { split, index, bytes }) = payload else { panic!("{payload:?}") };
+                let (rank, reads) = (split.item as u64, &split.reads[split.reads_of(index)]);
+                if is_remote {
+                    server::check(reads, &bytes)?;
+                } else {
+                    let ranges = reads.iter().map(|read| read.range.clone().unwrap());
+                    let expected = ranges.map(|range| &content[range.start as usize..range.end as usize]);
+                    assert!(bytes.iter().map(|bytes| &bytes[..]).eq(expected), "other bytes than those of the file");
+                }
+                if is_tight {
+                    all_before(&handled, rank)?;
+                }
+                std::thread::sleep(Duration::from_micros(mix(&[rank, index as u64]) % 3000));
+                assert!(handled.lock().unwrap().insert((rank, index)), "block {index} of split {rank} came twice");
+                let columns = vec![u64::values(vec![index as u64])];
+                let state = State { group: split.item, block: None, columns, lease: Lease::none() };
+                out.send(To::Instance { stage: 1, instance: 0 }, 0, Payload::State(state))
+            };
+            operator(on_data, move |mark, _| all_before(&passed, mark))
+        };
+        let last = Arc::new(AtomicU64::new(0));
+        let owner = {
+            let (handled, passed, last) = (folded.clone(), folded.clone(), last.clone());
+            let on_data = move |payload, _: &dyn Out| {
+                let Payload::State(state) = payload else { panic!("{payload:?}") };
+                let index = u64::slice(&state.columns[0]).unwrap()[0];
+                std::thread::sleep(Duration::from_micros(mix(&[index, state.group as u64]) % 1000));
+                handled.lock().unwrap().insert((state.group as u64, index as usize));
+                Ok(())
+            };
+            operator(on_data, move |mark, _| {
+                last.store(mark, SeqCst);
+                all_before(&passed, mark)
+            })
+        };
+        let stage = |name, keyed, instances| Stage { name, op_class: "Calls", keyed, instances };
+        let graph = Graph {
+            splits: (0..SPLITS).map(split).collect(),
+            stages: vec![stage("scan", false, (0..3).map(|_| scan()).collect()), stage("owner", true, vec![owner])],
+            closes: (1..=SPLITS as u64).collect(),
+            state: vec![],
+            fixed_bytes: 0,
+            outputs: vec![],
+            cache: Cache::alone(Store::new(4)),
+            remote: None,
+        };
+        let start = Instant::now();
+        let limits = Limits { threads: 4, memory: if is_tight { split(0).cost() } else { 1 << 20 } };
+        let (result, record) = run(graph, limits, &mut || start.elapsed() > Duration::from_secs(10));
+        result.unwrap_or_else(|error| panic!("remote {is_remote}, tight {is_tight}: {error}"));
+        assert_eq!(last.load(SeqCst), SPLITS as u64);
+        let blocks = (SPLITS * BLOCKS) as u64;
+        assert_eq!(["scan", "owner"].map(|stage| record.counter(stage, "operator.batches_in")), [blocks; 2]);
+        assert_eq!(record.counter("run", "run.splits_done"), SPLITS as u64);
+        let finished = record.events.iter().filter(|event| event.name == "split.finished");
+        let mut finished: Vec<_> = finished.map(|event| event.fields[0].clone()).collect();
+        finished.sort_by_key(|(_, rank)| match rank {
+            Value::Number(rank) => *rank,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(finished, (0..SPLITS as u64).map(|rank| ("split", Value::Number(rank))).collect::<Vec<_>>());
+    }
 }
 
 /// Longer than the reader waits before it asks whether any bytes can still come back.
@@ -132,7 +234,7 @@ fn a_request_that_fails_and_is_sent_again_is_counted() {
     let reads = vec![ReadRange::part(server::busy_once(), 0..10)];
     let graph = graph(1, reads, operator(|_, _| Ok(()), |_, _| Ok(())), vec![]);
     let registry = RecorderRegistry::new(Tier::CountersPlusEvents, 10);
-    let graph = Graph { store: Store::with_recorder(4, registry.store()), ..graph };
+    let graph = Graph { cache: Cache::alone(Store::with_recorder(4, registry.store())), ..graph };
     nautilus_runtime::run(graph, Limits { threads: 1, memory: 1000 }, &registry, &mut || false).unwrap();
     let record = registry.snapshot();
     let names = ["io.requests", "io.requests_repeated", "io.requests_failed", "io.bytes_read"];

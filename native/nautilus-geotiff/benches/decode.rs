@@ -1,9 +1,9 @@
 //! Thread time of the decoder against the loop of the probe that the engine was designed from, on real tiles.
 //!
-//!     TARGETS_DATA=... cargo bench -p nautilus-cog
+//!     TARGETS_DATA=... cargo bench -p nautilus-geotiff
 //!
-//! Both turn the same bytes, already in memory, into the pixels of red, nir and scl of a scene of the season, in turns
-//! on one thread. The decoder does what the probe does not: it checks the bytes and looks for missing pixels.
+//! Both turn the same bytes, already in memory, into the pixels of red and nir of a scene of the season, in turns on
+//! one thread. The decoder does what the probe does not: it checks the bytes and looks for missing pixels.
 
 use std::fs::File;
 use std::hint::black_box;
@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use bytes::Bytes;
-use nautilus_cog::Stack;
-use nautilus_core::plan::Window;
+use nautilus_core::plan::{ImageBand, Window};
 use nautilus_core::{Error, Fetch, ReadRange, Result, Source, Wanted};
+use nautilus_geotiff::Stack;
 
 const ROUNDS: usize = 15;
 
@@ -30,17 +30,6 @@ impl Probe {
         assert_eq!(n, bytes.len());
         for row in out.chunks_exact_mut(width) {
             let mut left = 0u16;
-            for v in row {
-                left = left.wrapping_add(*v);
-                *v = left;
-            }
-        }
-    }
-    fn u8(&mut self, input: &[u8], out: &mut [u8], width: usize) {
-        let n = self.0.zlib_decompress(input, out).expect("inflate");
-        assert_eq!(n, out.len());
-        for row in out.chunks_exact_mut(width) {
-            let mut left = 0u8;
             for v in row {
                 left = left.wrapping_add(*v);
                 *v = left;
@@ -94,7 +83,9 @@ fn main() {
     let folder = Path::new(&folder).join("s2");
     let manifest = std::fs::read(folder.join("manifest-S.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
-    let names = ["red", "nir", "scl"].map(String::from);
+    let names = ["red", "nir"].map(String::from);
+    let band = |name: &String| ImageBand { name: name.clone(), image: name.clone(), sample: 1, missing: None };
+    let bands = names.each_ref().map(band);
     // The mirror holds these tiles of every scene.
     let window = Window { row: 4096, column: 4096, height: 2048, width: 4096 };
     let mut total = (0., 0.);
@@ -104,9 +95,10 @@ fn main() {
             (band.clone(), Arc::new(StringArray::from(vec![path.to_str().unwrap().to_string()])) as ArrayRef)
         };
         let items = RecordBatch::try_from_iter(names.iter().map(column)).unwrap();
-        let stack = Stack::open(&Files, &items, &names, window, "red").unwrap();
+        let mut stack = Stack::open(&Files, &items, &bands, window).unwrap();
+        stack.load(&Files, &[0]).unwrap();
         let wanted = Wanted { columns: names.to_vec() };
-        let splits = stack.splits(&wanted).unwrap();
+        let splits = stack.splits(&wanted, &stack.outline(&wanted).unwrap()).unwrap();
         let bytes: Vec<_> = splits.iter().map(|split| Files.read(&split.reads).unwrap()).collect();
 
         let mut decoder = stack.decoder(&wanted).unwrap();
@@ -116,17 +108,17 @@ fn main() {
                     black_box(chunk);
                     Ok(())
                 };
-                decoder.decode(split, bytes, each).unwrap();
+                decoder.decode(split, 0, bytes, each).unwrap();
             }
         };
         let mut probe = Probe(libdeflater::Decompressor::new());
-        let (mut red, mut nir, mut scl) = (vec![0; 1 << 20], vec![0; 1 << 20], vec![0; 1 << 18]);
+        let (mut red, mut nir) = (vec![0; 1 << 20], vec![0; 1 << 20]);
         let mut theirs = || {
             for bytes in &bytes {
-                probe.u16(&bytes[0], &mut red, 1024);
-                probe.u16(&bytes[1], &mut nir, 1024);
-                probe.u8(&bytes[2], &mut scl, 512);
-                black_box((&red, &nir, &scl));
+                // The reads are in the order of the names.
+                probe.u16(&bytes[0], &mut nir, 1024);
+                probe.u16(&bytes[1], &mut red, 1024);
+                black_box((&red, &nir));
             }
         };
         let (mut a, mut b) = (vec![], vec![]);

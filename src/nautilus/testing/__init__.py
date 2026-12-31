@@ -13,6 +13,7 @@ None of this needs numpy, zarr or rasterio.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -22,8 +23,9 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from nautilus._dataset import Dataset, Window, read_cog, read_parquet, read_zarr
+from nautilus._dataset import Dataset, Window, read_geotiff, read_parquet, read_zarr
 from nautilus._result import RunResult
+from nautilus._sources import Band
 from nautilus.telemetry.report import RunReport
 from nautilus.testing._files import (
     sizes_of,
@@ -98,32 +100,46 @@ def from_arrays(
     return read_zarr(folder)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Images:
+    """The ``ImageSource`` of what :func:`from_images` has written, with an image per item and band."""
+
+    table: pa.Table
+    names: Sequence[str]
+
+    def items(self) -> pa.Table:
+        return self.table
+
+    def bands(self) -> dict[str, Band]:
+        return {name: Band(name) for name in self.names}
+
+
 def from_images(
     folder: str | os.PathLike[str],
-    scenes: Mapping[str, Sequence[Any]],
+    items: Mapping[str, Sequence[Any]],
     *,
     bands: Sequence[str],
-    missing: int | None = None,
+    missing: float | None = None,
 ) -> Dataset:
-    """Write the images of a table of scenes to ``folder`` and return their pixels as ``nautilus.read_cog`` does.
+    """Write the images of a table of items to ``folder`` and return their pixels as ``nautilus.read_geotiff`` does.
 
-    ``scenes`` has the columns of the table. Those named in ``bands`` hold an image per scene in place of its address: an
-    array of uint8 or uint16 with two dimensions, all of one shape. The window is the whole image. A pixel that holds
-    ``missing`` is a missing one.
+    ``items`` has the columns of ``ImageSource.items()``. Those named in ``bands`` hold an image per item in place of its
+    address: an array of integers or floats with two dimensions, all of one shape. The window is the whole image. A pixel
+    that holds ``missing`` is a missing one.
     """
-    images = {f"{band}-{at}": a for band in bands for at, a in enumerate(scenes[band])}
+    images = {f"{band}-{at}": a for band in bands for at, a in enumerate(items[band])}
     height, width = sizes_of(images)
     for name, pixels in images.items():
         write_tiff(Path(folder) / f"{name}.tif", pixels, nodata=missing)
-    table = {
+    table: dict[str, Sequence[Any]] = {
         name: (
             [os.fspath(Path(folder) / f"{name}-{at}.tif") for at in range(len(values))]
             if name in bands
             else values
         )
-        for name, values in scenes.items()
+        for name, values in items.items()
     }
-    return read_cog(table, bands=bands, window=Window(0, 0, height, width), align_to=bands[0])
+    return read_geotiff(_Images(pa.table(table), bands), window=Window(0, 0, height, width))
 
 
 def op_counter(report: RunReport, operator_id: str, name: str) -> int:

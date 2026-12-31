@@ -1,6 +1,6 @@
 [package]
-name = "nautilus-cog"
-description = "Reads cloud-optimized GeoTIFFs"
+name = "nautilus-geotiff"
+description = "Reads tiled GeoTIFFs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,10 @@ workspace = true
 [dependencies]
 nautilus-core.workspace = true
 arrow.workspace = true
+async-tiff.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
 libdeflater.workspace = true
 
 [dev-dependencies]

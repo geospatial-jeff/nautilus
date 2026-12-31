@@ -35,7 +35,8 @@ in several processes closes once in each of them and once more in the process th
 counts it that often. Two cards more show the traffic between the processes:
 
 - **sent to other processes** is what they have written to their connections: the state of the groups that another
-  process merges, and the compressed results on their way to `local`, which writes the outputs.
+  process merges, and the compressed results on their way to `local`, which writes the outputs. What a cache gives to
+  another process is not in it; the metric `cache.peer_bytes` has that.
 - **sent and not yet taken in** is the part of it that the receivers have not taken in. It stays reserved under
   the memory limit of the sender. If it stays high while splits are held back for memory, a receiver sets the pace.
 
@@ -72,8 +73,10 @@ whose splits lie in several processes; a process that merges no group has no row
 Each operator's share of the run's wall, split into where that time went: **compute**, **off core** (inside a call,
 but without a core, because other threads had them or the operating system was at work), a source's **I/O** on local
 files, and **other**, when the instance had nothing to do. The last bar takes all stages together against the time
-that the threads had. If most of that is *other*, the threads waited for input or for memory, and the progress panel
-says which.
+that the threads had, and also shows how much of it they **waited for the store** and **waited for other processes**.
+Its *other* is the plan, and waits that another thread or the end of the run ended. A split that is held back for
+memory is asked for later, so a wait for the store can begin with the memory limit: the progress panel says how long
+splits were held back.
 
 ## Flow
 

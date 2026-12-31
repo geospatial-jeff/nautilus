@@ -318,7 +318,14 @@ def test_explain_prints_the_plan_and_runs_nothing(pipelines: pathlib.Path) -> No
 
     result = runner.invoke(app, ["explain", "jobs:write", "--threads", "2", "--memory", "2GB"])
     assert result.exit_code == 0, result.output
-    assert result.stdout.strip() == nautilus.explain(jobs.write(), threads=2, memory="2GB").strip()
+
+    def decided(text: str) -> list[str]:
+        """Without the memory that the process holds, which is measured each time, and the total that has it."""
+        measured = ("memory at least", "  process ")
+        return [line for line in text.strip().splitlines() if not line.startswith(measured)]
+
+    expected = nautilus.explain(jobs.write(), threads=2, memory="2GB")
+    assert decided(result.stdout) == decided(expected)
     assert not (pipelines / "totals.parquet").exists()
     assert runner.invoke(app, ["explain", "jobs:totals"]).exit_code == 0
 
@@ -603,6 +610,7 @@ def test_worker_refuses_what_is_unsafe_before_it_listens(
         (["--listen", "9000"], "expected HOST:PORT, got '9000'"),
         (["--listen", "127.0.0.1:http"], "invalid port in '127.0.0.1:http'"),
         (["--memory", "2 bogus"], "memory must be bytes or text such as '2GB' or '512MiB'"),
+        (["--cache", "2 bogus"], "cache must be bytes or text such as '2GB' or '512MiB'"),
         (["--threads", "0"], "Invalid value for '--threads'"),
         (["--healthcheck", "worker-0"], "expected HOST:PORT, got 'worker-0'"),
     ],
@@ -630,14 +638,14 @@ def test_worker_serves_with_its_options_and_prints_where_it_listens(
     monkeypatch.setattr(_native, "serve", serve)
     monkeypatch.setenv("NAUTILUS_ADVERTISE_HOST", "worker-7")
     local = ["worker", "--listen", "127.0.0.1:0", "--bind", "127.0.0.1"]
-    result = runner.invoke(app, [*local, "--threads", "3", "--memory", "1GB"])
+    result = runner.invoke(app, [*local, "--threads", "3", "--memory", "1GB", "--cache", "250MB"])
     assert result.exit_code == 0, result.output
     assert result.stdout == "listening on 127.0.0.1:4711\n"
     # The option comes before the environment.
     assert runner.invoke(app, [*local, "--advertise", "worker-8"]).exit_code == 0
     assert calls == [
-        ("127.0.0.1", 0, "127.0.0.1", "worker-7", 3, 10**9, None, None),
-        ("127.0.0.1", 0, "127.0.0.1", "worker-8", None, None, None, None),
+        ("127.0.0.1", 0, "127.0.0.1", "worker-7", 3, 10**9, 250 * 10**6, None, None),
+        ("127.0.0.1", 0, "127.0.0.1", "worker-8", None, None, None, None, None),
     ]
 
     def taken(*given: Any, **named: Any) -> None:
@@ -701,6 +709,10 @@ def test_importing_nautilus_does_not_import_the_command() -> None:
     assert done.stdout.strip() == "set()"
 
 
+#: The defaults that the reference page says in words.
+_BY_MACHINE = ("one per core", "half of the machine's memory", "an eighth of the memory limit")
+
+
 def test_the_reference_page_lists_the_commands_and_options_of_the_program() -> None:
     page = (ROOT / "docs/cli-reference.md").read_text()
     program = typer.main.get_command(app)
@@ -728,9 +740,9 @@ def test_the_reference_page_lists_the_commands_and_options_of_the_program() -> N
     assert (listed["bench"].pop("--label"), found["bench"].pop("--label")) == ("the pipeline", "")
     # A default that depends on the machine is said in words.
     for options in listed.values():
-        for option in {"--threads", "--memory"} & set(options):
-            assert options.pop(option) in ("one per core", "half of the machine's memory")
+        for option in {"--threads", "--memory", "--cache"} & set(options):
+            assert options.pop(option) in _BY_MACHINE
     for options in found.values():
-        for option in {"--threads", "--memory"} & set(options):
+        for option in {"--threads", "--memory", "--cache"} & set(options):
             assert options.pop(option) == "none"
     assert listed == found

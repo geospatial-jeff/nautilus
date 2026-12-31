@@ -28,13 +28,13 @@ fn both_outputs_of_the_season_share_one_scan() {
         at
     };
     assert_eq!(plan.outputs.iter().map(|o| source(o.input)).collect::<Vec<_>>(), [0, 0]);
-    assert!(matches!(plan.nodes[0], Node::ReadCog { .. }));
+    assert!(matches!(plan.nodes[0], Node::ReadGeotiff { .. }));
 }
 
 #[test]
 fn a_plan_that_this_engine_does_not_know_is_refused() {
     let refused = |from: &str, to: &str| Plan::from_json(&read("parquet").replace(from, to)).unwrap_err().message;
-    assert!(refused("\"version\": 1", "\"version\": 2").contains("version 2"));
+    assert!(refused("\"version\": 2", "\"version\": 1").contains("version 1"));
     assert!(refused("\"input\": 0", "\"input\": 1").contains("before its input"));
     assert!(refused("\"keys\"", "\"sort\": true, \"keys\"").contains("sort"));
     assert!(refused("\"input\": 1", "\"input\": 7").contains("no node 7"));

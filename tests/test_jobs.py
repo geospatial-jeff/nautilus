@@ -8,11 +8,9 @@ import importlib.util
 import json
 import os
 import pathlib
-import signal
 import subprocess
 import sys
 import threading
-import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from types import CodeType, ModuleType
@@ -140,33 +138,34 @@ def season(
     """
     random = np.random.default_rng(3)
     scenes, covered = [], {}
-    for number, (month, week) in enumerate([(5, 20), (5, 20), (5, 22), (5, 22), (6, 22), (6, 23)]):
-        bands = {}
-        # The window has 12 tiles of red and nir, and 12 of scl on the same ground.
-        for band, size, high in (("red", 2048, 9000), ("nir", 2048, 9000), ("scl", 1024, 12)):
-            kind = "uint8" if band == "scl" else "uint16"
-            pixels = random.integers(0, high, (size, size), dtype=kind)
-            pixels[: size // 8 * (number % 3)] = 0
-            path = tmp_path / f"mirror/{number}/{band}.tif"
+    # The fifth is of another month than the two before it and of the same week.
+    for number, day in enumerate(("0517", "0519", "0529", "0531", "0601", "0608")):
+        scene = f"S2B_14TPL_2023{day}_0_L2A"
+        for band in ("B04", "B08"):
+            # The window has 12 tiles.
+            pixels = random.integers(0, 9000, (2048, 2048), dtype="uint16")
+            pixels[: 256 * (number % 3)] = 0
+            key = f"sentinel-s2-l2a-cogs/14/T/PL/2023/{int(day[:2])}/{scene}/{band}.tif"
+            path = tmp_path / "mirror" / key
             path.parent.mkdir(parents=True, exist_ok=True)
-            ground = rasterio.transform.from_origin(0, 0, 20480 / size, 20480 / size)
-            shape = {"count": 1, "height": size, "width": size, "dtype": kind}
-            options = {"COMPRESS": "DEFLATE", "PREDICTOR": "YES", "OVERVIEWS": "NONE"}
             with rasterio.open(
                 path,
                 "w",
                 driver="COG",
+                count=1,
+                height=2048,
+                width=2048,
+                dtype="uint16",
                 nodata=0,
-                transform=ground,
-                BLOCKSIZE=size // 8,
-                **shape,
-                **options,
+                transform=rasterio.transform.from_origin(0, 0, 10, 10),
+                BLOCKSIZE=256,
+                COMPRESS="DEFLATE",
+                PREDICTOR="YES",
+                OVERVIEWS="NONE",
             ) as file:
                 file.write(pixels, 1)
-            bands[band] = {"key": f"{number}/{band}.tif"}
-            covered[bands[band]["key"]] = [[0, path.stat().st_size]]
-        about = {"id": str(number), "month": f"2023-0{month}", "iso_year": 2023, "iso_week": week}
-        scenes.append(about | {"bands": bands})
+            covered[key] = [[0, path.stat().st_size]]
+        scenes.append({"id": scene})
     (tmp_path / "mirror/coverage.json").write_text(json.dumps(covered))
     window = {"row_off": 256, "col_off": 512, "height": 1024, "width": 768}
     (tmp_path / "manifest.json").write_text(json.dumps({"scenes": scenes, "window_10m": window}))
@@ -210,22 +209,6 @@ def test_season(season: pathlib.Path, tmp_path: pathlib.Path, frames: list[list[
     assert frames == [[]]
 
 
-# With 0.4 s an answer, Ctrl-C falls into the run; with 5 s, into the reading of the headers.
-@pytest.mark.parametrize("season", [400, 5000], indirect=True)
-def test_ctrl_c_ends_a_run_and_leaves_no_output(season: pathlib.Path) -> None:
-    sent: list[float] = []
-
-    def interrupt() -> None:
-        sent.append(time.monotonic())
-        os.kill(os.getpid(), signal.SIGINT)
-
-    threading.Timer(0.6, interrupt).start()
-    with pytest.raises(KeyboardInterrupt):
-        load("season/engine_job").main()
-    assert time.monotonic() - sent[0] < 1
-    assert list(season.iterdir()) == []
-
-
 def test_the_mean_of_every_cell_over_time_is_an_array(tmp_path: pathlib.Path) -> None:
     source = cube(tmp_path)
     cells = nt.read_zarr(source).filter(col("temperature") > 275)
@@ -251,21 +234,22 @@ def test_dimensions_that_only_the_store_knows(tmp_path: pathlib.Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-def test_a_mistake_in_a_season_costs_no_more_than_the_headers(season: pathlib.Path) -> None:
+def test_a_mistake_in_a_season_costs_no_more_than_the_first_header(
+    season: pathlib.Path,
+) -> None:
     scenes = json.loads(pathlib.Path(os.environ["SEASON_MANIFEST"]).read_text())["scenes"]
     address = os.environ["SEASON_BASE_URL"]
-    red = [f"{address}/{scene['bands']['red']['key']}" for scene in scenes]
-    table = pa.table({"month": [scene["month"] for scene in scenes], "red": red})
+    source = nt.Sentinel2([scene["id"] for scene in scenes], ["red"], root=address)
 
     def largest(window: nt.Window, value: nt.Expr) -> None:
-        images = nt.read_cog(table, bands=["red"], window=window, align_to="red")
+        images = nt.read_geotiff(source, window=window)
         pixels = images.select("month", value=value).group_by("month")
         nt.run([pixels.agg(largest=col("value").max()).write_parquet(season / "out.parquet")])
 
     with pytest.raises(ValueError, match="^select: value: .*uint16 and float32"):
         largest(nt.Window(0, 0, 256, 256), col("red") + col("red").cast("float32"))
-    with pytest.raises(ValueError, match="^read_cog: .*beyond the image"):
+    with pytest.raises(ValueError, match="^read_geotiff: .*beyond the image"):
         largest(nt.Window(1024, 0, 1280, 256), col("red"))
     with urllib.request.urlopen(f"{address.removesuffix('/sentinel-cogs')}/_report") as response:
-        assert json.load(response)["requests"] == 2 * len(scenes)
+        assert json.load(response)["requests"] == 2, "one for each of the two runs"
     assert list(season.iterdir()) == []

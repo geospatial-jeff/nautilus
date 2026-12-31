@@ -18,7 +18,8 @@
 //! - **A split that was admitted reaches the scan or fails the run,** whatever becomes of its request: until the scan
 //!   has it there is no ticket, so nothing else would notice that it is missing.
 //! - **When [`run`] returns, its threads have ended** and every payload, request and byte is given back, also after an
-//!   error. Debug builds check this at the end of every run.
+//!   error. Debug builds check this at the end of every run. The io threads are not the run's: they belong to the
+//!   process (`nautilus_store`), and closing the cache waits until they hold nothing of the run.
 //! - **What a run records changes nothing in it.** The threads write to recorders that they find once
 //!   (`nautilus_core::telemetry`), and no thread ever reads one to decide something.
 //!
@@ -55,9 +56,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
 use nautilus_core::{Error, Lease, Payload, Rank, Result, Split, Stage, To};
-use nautilus_store::Store;
 
 pub use registry::{EVENT_LOG_CAPACITY, RecorderRegistry, Snapshot, Status};
 pub use threads::Inbound;
@@ -76,8 +77,8 @@ pub struct Graph {
     pub fixed_bytes: u64,
     /// The outputs, in the order in which their tables are returned.
     pub outputs: Vec<GraphOutput>,
-    /// Where the bytes come from. It is closed at the end of the run.
-    pub store: Store,
+    /// Where the bytes come from. It is closed at the end of the run, which ends the reads that are still open.
+    pub cache: Cache,
     /// The other processes of the run, or `None` if this is the only one.
     pub remote: Option<Remote>,
 }
@@ -201,6 +202,8 @@ fn run_graph(
         return Err(error);
     }
     allocator::reset_peak();
+    // `accept` has made sure that the limit is the larger one. Dropped after the threads and all that they hold.
+    let _keeping = allocator::keep_within(limits.memory - graph.fixed_bytes);
     let threads = threads::Threads::start(graph, limits, registry);
     let mut is_cancelled = false;
     while !threads.wait(LOOK) {

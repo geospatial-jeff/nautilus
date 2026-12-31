@@ -60,13 +60,14 @@ fn main() {
     write(folder.path());
     let wanted = Wanted { columns: vec!["t".into()] };
     let group = Group::open(&Disk, &folder.path().display().to_string(), &wanted.columns).unwrap();
-    let (splits, mut decoder) = (group.splits(&wanted).unwrap(), group.decoder(&wanted).unwrap());
+    let (splits, mut decoder) =
+        (group.splits(&wanted, &group.outline(&wanted).unwrap()).unwrap(), group.decoder(&wanted).unwrap());
     let ours = |piece: usize| {
         let mut each = |chunk: &nautilus_core::Chunk<'_>| {
             black_box(&chunk.columns[0].values);
             Ok(())
         };
-        decoder.decode(&splits[piece], &fetch(&splits[piece]), &mut each).unwrap();
+        decoder.decode(&splits[piece], 0, &fetch(&splits[piece]), &mut each).unwrap();
     };
     let (mut zstd, mut cells) = (zstd::bulk::Decompressor::new().unwrap(), vec![0u8; CELLS * 4]);
     let the_loop = |piece: usize| {

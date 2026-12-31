@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "nodes": [
     {"read_parquet": {"path": "input"}},
     {"group_by": {"input": 0, "keys": ["key"], "aggregates": [

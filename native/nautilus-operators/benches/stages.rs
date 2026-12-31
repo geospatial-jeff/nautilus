@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use bytes::Bytes;
+use nautilus_cache::Cache;
 use nautilus_core::physical::{HeldBy, Labels, PhysicalPlan, Place};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{
-    Account, Error, FetchedSplit, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
+    Account, Error, FetchedBlock, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
 };
 use nautilus_engine::planner;
 use nautilus_store::Store;
@@ -28,7 +29,8 @@ static ALLOCATOR: nautilus_runtime::allocator::Allocator = nautilus_runtime::all
 const TURNS: usize = 30;
 const LIMIT: f64 = 1.05;
 
-type Fetched = Vec<(Arc<Split>, Vec<Bytes>)>;
+/// The splits, each with the bytes of its blocks.
+type Fetched = Vec<(Arc<Split>, Vec<Vec<Bytes>>)>;
 type Tables = Vec<Option<RecordBatch>>;
 
 fn main() {
@@ -46,7 +48,10 @@ fn compare(name: &str, plan: impl Fn(&Path) -> PhysicalPlan) -> f64 {
     let folder = tempfile::tempdir().unwrap();
     let first = plan(folder.path());
     let store = Store::new(1);
-    let read = |split: &Split| (Arc::new(split.clone()), store.read_local(&split.reads).unwrap());
+    let read = |split: &Split| {
+        let block = |index| store.read_local(&split.reads[split.reads_of(index)]).unwrap();
+        (Arc::new(split.clone()), (0..split.blocks.len()).map(block).collect())
+    };
     let fetched: Fetched = first.splits.iter().map(read).collect();
     let mut times = [vec![], vec![]];
     for turn in 0..=TURNS {
@@ -115,15 +120,16 @@ fn by_loop(plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
         sinks.push((output.sink.encoder().unwrap(), output.sink));
     }
     let (seconds, tables) = timed(|| -> Result<Tables> {
-        for (rank, (split, bytes)) in fetched.into_iter().enumerate() {
-            decoder.decode(&split, &bytes, &mut |chunk| {
-                program.run(chunk, &mut |output, strip| {
-                    let places = &mut reductions[output];
-                    let place = if places.len() == 1 { 0 } else { chunk.block as usize };
-                    places[place].update(strip)
-                })
-            })?;
-            drop(bytes);
+        for (rank, (split, blocks)) in fetched.into_iter().enumerate() {
+            for (index, bytes) in blocks.into_iter().enumerate() {
+                decoder.decode(&split, index, &bytes, &mut |chunk| {
+                    program.run(chunk, &mut |output, strip| {
+                        let places = &mut reductions[output];
+                        let place = if places.len() == 1 { 0 } else { chunk.block as usize };
+                        places[place].update(strip)
+                    })
+                })?;
+            }
             let mark = rank as Rank + 1;
             if closes.contains(&mark) {
                 for (places, (encoder, sink)) in reductions.iter_mut().zip(&mut sinks) {
@@ -147,9 +153,12 @@ fn by_stages(mut plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let mut stages = nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None).unwrap();
     let out = Recorder { sent: RefCell::default(), tables: RefCell::new(vec![None; outputs]), account: Arc::new(Free) };
     let (seconds, done) = timed(|| -> Result<()> {
-        for (rank, (split, bytes)) in fetched.into_iter().enumerate() {
-            stages[0].instances[0].on_data(0, Payload::Split(FetchedSplit { split, bytes }), &out)?;
-            out.deliver(&mut stages)?;
+        for (rank, (split, blocks)) in fetched.into_iter().enumerate() {
+            for (index, bytes) in blocks.into_iter().enumerate() {
+                let fetched = FetchedBlock { split: split.clone(), index, bytes };
+                stages[0].instances[0].on_data(0, Payload::Block(fetched), &out)?;
+                out.deliver(&mut stages)?;
+            }
             let mark = rank as Rank + 1;
             if closes.contains(&mark) || mark == end as Rank {
                 for stage in 0..stages.len() {
@@ -229,7 +238,7 @@ fn planned(document: &str, change: impl FnOnce(&mut Value), constants: &[Constan
     let mut document = serde_json::from_str(document).unwrap();
     change(&mut document);
     let plan = Plan::from_json(&document.to_string()).unwrap();
-    planner::plan(&plan, constants, &Store::new(1), 1, planner::Part::Alone).unwrap().physical
+    planner::plan(&plan, constants, &Cache::alone(Store::new(1)), 1).unwrap().physical
 }
 
 /// 4M rows of 1,000 keys.
@@ -249,9 +258,7 @@ fn zarr(data: &Path, _: &Path) -> PhysicalPlan {
     plan
 }
 
-/// One row of tiles of every scene, with fields of about 50 x 50 pixels. All scenes, because clouds differ so much
-/// between them: they hide 23% of these pieces and 26% in the whole job, but 5% in the first six scenes. Those six
-/// alone are the harder case, with a ratio of 1.05.
+/// One row of tiles of every scene, with fields of about 50 x 50 pixels.
 fn season(data: &Path, out: &Path) -> PhysicalPlan {
     let manifest: Value = serde_json::from_slice(&std::fs::read(data.join("s2/manifest-S.json")).unwrap()).unwrap();
     let scenes = manifest["scenes"].as_array().unwrap();
@@ -264,7 +271,7 @@ fn season(data: &Path, out: &Path) -> PhysicalPlan {
         ("iso_year", number("iso_year")),
         ("iso_week", number("iso_week")),
     ];
-    for band in ["red", "nir", "scl"] {
+    for band in ["red", "nir"] {
         let file = |scene: &Value| data.join("s2/mirror").join(scene["bands"][band]["key"].as_str().unwrap());
         let files = scenes.iter().map(|scene| file(scene).to_str().unwrap().to_owned());
         table.push((band, Arc::new(StringArray::from_iter_values(files))));
@@ -281,7 +288,7 @@ fn season(data: &Path, out: &Path) -> PhysicalPlan {
     ];
     let document = include_str!("../../nautilus-core/tests/plans/season.json");
     let change = |plan: &mut Value| {
-        let window = &mut plan["nodes"][0]["read_cog"]["window"];
+        let window = &mut plan["nodes"][0]["read_geotiff"]["window"];
         window["height"] = json!(height);
         window["width"] = json!(width);
         plan["outputs"][0]["sink"]["write_zarr"]["path"] = json!(out.join("monthly.zarr"));

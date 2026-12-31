@@ -1,168 +1,247 @@
 //! Turns the user's plan into a physical one, or says why it cannot be run.
 //!
-//! Everything is decided from headers: nothing here reads a cell. The steps are those of [`plan`]: open the source,
-//! trace the names back to it ([`names`]), choose a layout for every key, build the sinks, and order the splits
-//! ([`order`]).
+//! Everything is decided from headers: nothing here reads a cell. The steps are: open the source,
+//! trace the names back to it ([`names`]), choose a layout for every key, build the sinks, divide the run
+//! ([`deal`]), and order the splits ([`order`]).
 //!
 //! The planner refuses what no stage can do. What a single crate cannot do, that crate says itself, while it is asked
 //! for a type or a size here, and the message gets the verb in front. So there is one place that knows each rule, and
 //! the refusal still comes before anything is read or created.
 //!
-//! In a run on several processes each of them plans by itself from the same document, and all must arrive at the
-//! same splits, groups and layouts; [`deal::digest`](crate::deal::digest) is compared to make sure. So nothing here
-//! may depend on the process that plans: not its threads, not a clock, not the order of a hash map. The one decision
-//! that does depend on the threads is the order of the splits, which is why only the calling process takes it and the
-//! others are given its leader ([`Part::Worker`]).
+//! The headers of a large input are many, so they are not read by one process. Planning has three steps for that:
+//!
+//! 1. [`Outline::open`] reads what the schema and the grid need, and takes every decision that does not depend on
+//!    single items.
+//! 2. [`Outline::deal`] divides the run into parts, by estimates. Only the calling process does this, and the others
+//!    get its [`Deal`].
+//! 3. [`Outline::plan`] opens the items of the parts of one process and makes its splits.
+//!
+//! A run on one process takes the same steps, with one range of parts.
 
-use std::convert::Infallible;
-use std::marker::PhantomData;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
 use arrow::compute::take;
-use nautilus_cog::Stack;
 use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
 use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
 use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
+use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
-use nautilus_parquet::{FileWriter, Files};
+use nautilus_parquet::{FileWriter, Files, Summary};
 use nautilus_zarr::{Group, GroupWriter};
 
+use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names};
 use crate::order::{self, Leader};
 
 /// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
 const WIDEST_RANGE: i64 = 1 << 22;
 
-/// How a process takes part in a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part<'a> {
-    /// The only process.
-    Alone,
-    /// Process 0 of several. It plans the whole run as if it were alone, and [`deal::cut`](crate::deal::cut) then
-    /// makes the plan that of its own part.
-    Caller,
-    /// Another process of several. It has no sinks, and it must order the splits as the calling process did.
-    Worker {
-        /// The leader that the calling process chose.
-        leader: Leader,
-    },
-    /// Never made. No part borrows anything yet, and this keeps the lifetime that callers write.
-    #[doc(hidden)]
-    Borrowed(Infallible, PhantomData<&'a ()>),
-}
-
-/// A plan that can run, and what `explain` and [`deal::cut`](crate::deal::cut) have to know beside it.
+/// A plan that can run, and what `explain` has to know beside it.
 #[derive(Debug)]
 pub struct Planned {
     /// The plan.
     pub physical: PhysicalPlan,
     /// Who decided the order of its splits.
     pub leader: Leader,
-    /// Blocks of the source's grid, which [`deal::cut`](crate::deal::cut) needs to set the closing ranks anew.
-    pub blocks: u32,
 }
 
-/// Plans for this many instances of the scan. Reads headers through `fetch` and creates nothing.
-///
-/// The plan is that of the whole run, whatever `part` is. With [`Part::Worker`] the targets of the outputs are not
-/// checked, because only process 0 writes them and the paths are those of its machine, and the splits are put into
-/// the order of the given leader instead of the one that [`order::arrange`] would choose for these instances.
-pub fn plan(
-    plan: &Plan,
-    constants: &[Constant],
-    fetch: &dyn Fetch,
-    instances: usize,
-    part: Part<'_>,
-) -> Result<Planned> {
-    let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
-    let node = &plan.nodes[names::source_of(plan, first.input)];
-    if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
-        return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
-    }
-    if !matches!(part, Part::Worker { .. }) {
+/// Plans a run on one process with this many instances of the scan. Reads headers through `fetch` and creates nothing.
+pub fn plan(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, instances: usize) -> Result<Planned> {
+    let mut outline = Outline::open(plan, constants, fetch)?;
+    let deal = outline.deal(&[instances])?;
+    outline.plan(fetch, &deal, 0, instances)
+}
+
+/// All that is decided about a run before it is divided.
+pub struct Outline {
+    source: Box<dyn Source>,
+    /// The verb that reads the source, for messages.
+    verb: &'static str,
+    wanted: Wanted,
+    outputs: Vec<PhysicalOutput>,
+    grid: Arc<BlockGrid>,
+    /// Bytes per cell that the scan sends on, for all outputs.
+    sent_bytes: u64,
+    files: Option<Summary>,
+}
+
+impl Outline {
+    /// The outline that the calling process makes.
+    pub fn open(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch) -> Result<Outline> {
         check_targets(plan)?;
+        Outline::new(plan, constants, fetch, None)
     }
-    let Opened { source, window, unused } = open(node, &names::used(plan), constants, fetch)?;
-    let names = Names::new(plan, constants, &*source, unused);
-    let planner = Planner { names, constants, source: &*source, window };
-    let grid = Arc::new(source.grid().clone());
 
-    let mut drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
-    let mut read = vec![];
-    for draft in &drafts {
-        draft.columns.filter.iter().chain(&draft.columns.columns).for_each(|expr| names::columns(expr, &mut read));
-    }
-    // In the order of the source, which is that of the bytes in a file.
-    let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
-    let used = stored.filter(|column| read.contains(&column.name.as_str()));
-    let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
-
-    let mut splits = source.splits(&wanted)?;
-    drop_items_without_group(&mut splits, &mut drafts)?;
-    let sent: u64 = drafts.iter().map(|draft| draft.sent_bytes).sum();
-    for split in &mut splits {
-        let cells: usize = split.blocks.iter().map(|&block| grid.shape(split.item, block).cells()).sum();
-        split.decoded_bytes = cells as u64 * sent;
-    }
-    splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
-    let mut splits = order::join(splits, &grid);
-
-    let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
-    let mut outputs = outputs.collect::<Result<Vec<_>>>()?;
-    let blocks = grid.blocks();
-    let leader = if let Part::Worker { leader } = part {
-        // The number comes from another process, and `order::sort` would panic on one that is no output.
-        if let Leader::Output(at) = leader
-            && at >= outputs.len()
-        {
-            return Err(Error::internal(format!(
-                "the calling process orders the splits by output {at}, and the plan has {}",
-                outputs.len()
-            )));
+    /// The outline that another process makes of the same plan, to run a part of `deal`. It does not check the targets
+    /// of the outputs: only the calling process writes them, and the paths are those of its machine.
+    ///
+    /// An error of kind `Data` if the input is not the one that was dealt. That is found by the blocks and the number of
+    /// groups, so two local inputs of one layout that differ in their cells are not told apart.
+    pub fn open_with(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, deal: &Deal) -> Result<Outline> {
+        let outline = Outline::new(plan, constants, fetch, deal.files.clone())?;
+        if outline.starts() != deal.starts || outline.groups() != deal.groups {
+            return Err(Error::data("it reads other inputs than the calling process: their blocks or groups differ"));
         }
-        order::sort(&mut splits, &outputs, leader);
-        order::close(&splits, &mut outputs, blocks);
-        leader
-    } else {
-        order::arrange(&mut splits, &mut outputs, blocks, instances)?
-    };
-    let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
-    let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
-    let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
-    drop(planner);
-    let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share: None };
-    Ok(Planned { physical, leader, blocks })
+        Ok(outline)
+    }
+
+    fn new(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, files: Option<Summary>) -> Result<Outline> {
+        let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
+        let node = &plan.nodes[names::source_of(plan, first.input)];
+        if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
+            return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
+        }
+        let Opened { source, verb, window, unused, files } = open(node, &names::used(plan), constants, fetch, files)?;
+        let names = Names::new(plan, constants, &*source, unused);
+        let planner = Planner { names, constants, source: &*source, window };
+        let grid = Arc::new(source.grid().clone());
+
+        let drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
+        let mut read = vec![];
+        for draft in &drafts {
+            draft.columns.filter.iter().chain(&draft.columns.columns).for_each(|expr| names::columns(expr, &mut read));
+        }
+        // In the order of the source, which is that of the bytes in a file.
+        let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
+        let used = stored.filter(|column| read.contains(&column.name.as_str()));
+        let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
+        let sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
+        let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
+        let outputs = outputs.collect::<Result<Vec<_>>>()?;
+        drop(planner);
+        Ok(Outline { source, verb, wanted, outputs, grid, sent_bytes, files })
+    }
+
+    fn starts(&self) -> Vec<Vec<u64>> {
+        self.grid.axes.iter().map(|axis| axis.starts.clone()).collect()
+    }
+
+    fn groups(&self) -> Vec<u32> {
+        self.outputs.iter().map(|output| output.reduction.groups).collect()
+    }
+
+    /// Divides the run among processes with these compute threads, the calling one first.
+    ///
+    /// The parts are dealt in the order that keeps little state open ([`order::arrange`]). It brings the parts of a group
+    /// together, so few groups are divided between processes and have to be merged.
+    pub fn deal(&mut self, threads: &[usize]) -> Result<Deal> {
+        let mut parts = self.source.outline(&self.wanted)?;
+        drop_items_without_group(&mut parts, &self.outputs)?;
+        for part in &mut parts {
+            part.decoded_bytes = part.decoded_bytes.saturating_add(self.sent(part));
+        }
+        if let [caller, _, ..] = *threads {
+            order::arrange(&mut parts, &mut self.outputs, self.grid.blocks(), caller)?;
+        }
+        Ok(Deal {
+            ranges: deal::deal(&parts, threads),
+            parts: parts.iter().map(Part::of).collect(),
+            starts: self.starts(),
+            groups: self.groups(),
+            files: self.files.clone(),
+        })
+    }
+
+    /// The process that reads the headers of an object for all, for [`Cache::own`](nautilus_cache::Cache::own): the
+    /// first in the deal that has a part of an item in it. Every process works out the same from the same deal.
+    pub fn owners(&self, deal: &Deal) -> Result<HashMap<Arc<str>, usize>> {
+        deal.check(0, self.source.schema().items, self.grid.blocks())?;
+        let (mut owners, mut seen) = (HashMap::new(), HashSet::new());
+        for (process, range) in deal.ranges.iter().enumerate() {
+            for part in &deal.parts[range.start as usize..range.end as usize] {
+                if seen.insert(part.item) {
+                    for object in self.source.headers(part.item) {
+                        owners.entry(object).or_insert(process);
+                    }
+                }
+            }
+        }
+        Ok(owners)
+    }
+
+    /// Plans what process `process` has of a deal, for this many instances of the scan. Opens the items of its parts.
+    pub fn plan(mut self, fetch: &dyn Fetch, deal: &Deal, process: usize, instances: usize) -> Result<Planned> {
+        let blocks = self.grid.blocks();
+        deal.check(process, self.source.schema().items, blocks)?;
+        let parts = deal.of_process(process);
+        let mut items: Vec<_> = parts.iter().map(|part| part.item).collect();
+        items.sort_unstable();
+        items.dedup();
+        self.source.load(fetch, &items).map_err(|e| e.at(self.verb))?;
+        let mut splits = self.source.splits(&self.wanted, &parts)?;
+        for split in &mut splits {
+            split.decoded_bytes = self.sent(split);
+        }
+        splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
+        let mut splits = order::join(splits, &self.grid);
+        let Outline { source, wanted, mut outputs, .. } = self;
+        let leader = order::arrange(&mut splits, &mut outputs, blocks, instances)?;
+        let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
+        let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
+        let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
+        let share = (deal.ranges.len() > 1).then(|| deal.share(&outputs, blocks, process));
+        let source = Arc::from(source);
+        let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share };
+        Ok(Planned { physical, leader })
+    }
+
+    /// The bytes of the cells of a split that the scan sends on.
+    fn sent(&self, split: &Split) -> u64 {
+        let cells = split.blocks.iter().map(|&block| self.grid.shape(split.item, block).cells() as u64);
+        cells.sum::<u64>().saturating_mul(self.sent_bytes)
+    }
 }
 
 /// A source, and what only the planner asks of one kind.
 struct Opened {
-    source: Arc<dyn Source>,
+    source: Box<dyn Source>,
+    verb: &'static str,
     /// The first cell of the window in the images, and the cells of a block that nothing cuts.
     window: Option<([u64; 2], [u64; 2])>,
     /// The names that the source has and its schema leaves out, because the plan does not use them.
     unused: Vec<String>,
+    /// What the footers of Parquet files say.
+    files: Option<Summary>,
 }
 
-fn open(node: &Node, used: &[String], constants: &[Constant], fetch: &dyn Fetch) -> Result<Opened> {
-    let whole = |source: Arc<dyn Source>| Opened { source, window: None, unused: vec![] };
+/// `files` are given if the calling process has read the footers.
+fn open(
+    node: &Node,
+    used: &[String],
+    constants: &[Constant],
+    fetch: &dyn Fetch,
+    files: Option<Summary>,
+) -> Result<Opened> {
     Ok(match node {
-        Node::ReadParquet { path } => whole(Arc::new(Files::open(fetch, path).map_err(|e| e.at("read_parquet"))?)),
-        Node::ReadZarr { path, missing } => {
-            let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at("read_zarr"))?;
-            let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
-            Opened { source: Arc::new(group), window: None, unused }
-        }
-        Node::ReadCog { items, bands, window, align_to } => {
-            let Some(Constant::Table(items)) = constants.get(*items) else {
-                return Err(Error::invalid(format!("read_cog: the constant {items} is no table")));
+        Node::ReadParquet { path } => {
+            let verb = "read_parquet";
+            let opened = match files {
+                Some(files) => Files::open_with(fetch, path, files),
+                None => Files::open(fetch, path),
             };
-            let stack = Stack::open(fetch, items, bands, *window, align_to).map_err(|e| e.at("read_cog"))?;
-            let window = Some(([window.row, window.column], stack.tile()));
-            Opened { source: Arc::new(stack), window, unused: vec![] }
+            let opened = opened.map_err(|e| e.at(verb))?;
+            let files = Some(opened.summary().clone());
+            Opened { source: Box::new(opened), verb, window: None, unused: vec![], files }
+        }
+        Node::ReadZarr { path, missing } => {
+            let verb = "read_zarr";
+            let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at(verb))?;
+            let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
+            Opened { source: Box::new(group), verb, window: None, unused, files: None }
+        }
+        Node::ReadGeotiff { items, bands, window } => {
+            let verb = "read_geotiff";
+            let Some(Constant::Table(items)) = constants.get(*items) else {
+                return Err(Error::invalid(format!("read_geotiff: the constant {items} is no table")));
+            };
+            let stack = Stack::open(fetch, items, bands, *window).map_err(|e| e.at(verb))?;
+            let window = Some(([window.row, window.column], stack.block()));
+            Opened { source: Box::new(stack), verb, window, unused: vec![], files: None }
         }
         Node::Filter { .. } | Node::Select { .. } | Node::GroupBy { .. } => {
             return Err(Error::internal("a verb with an input is no source"));
@@ -183,13 +262,14 @@ fn check_targets(plan: &Plan) -> Result<()> {
     }
 }
 
-/// Takes out the splits of items that no output has a group for, because a key is missing there.
-fn drop_items_without_group(splits: &mut Vec<Split>, drafts: &mut [Draft]) -> Result<()> {
-    let has_group = |draft: &Draft, item: u32| draft.group_of_item[item as usize] != KeyLayout::MISSING;
-    splits.retain(|split| drafts.iter().any(|draft| has_group(draft, split.item)));
-    let lacks = |draft: &&Draft| splits.iter().any(|split| !has_group(draft, split.item));
-    if let Some(draft) = drafts.iter().find(lacks) {
-        let keys: Vec<_> = draft.group_keys.iter().map(|(name, _)| name.as_str()).collect();
+/// Takes out the parts of items that no output has a group for, because a key is missing there.
+fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) -> Result<()> {
+    let has_group =
+        |output: &PhysicalOutput, item: u32| output.reduction.group_of_item[item as usize] != KeyLayout::MISSING;
+    parts.retain(|part| outputs.iter().any(|output| has_group(output, part.item)));
+    let lacks = |output: &&PhysicalOutput| parts.iter().any(|part| !has_group(output, part.item));
+    if let Some(output) = outputs.iter().find(lacks) {
+        let keys: Vec<_> = output.reduction.group_keys.iter().map(|(name, _)| name.as_str()).collect();
         return Err(Error::unsupported(format!(
             "group_by: a missing value in {}, for an item that another output of the run needs",
             keys.join(", ")

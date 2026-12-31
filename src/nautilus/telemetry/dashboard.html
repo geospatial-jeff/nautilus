@@ -327,24 +327,27 @@ function renderHardware(doc){
 // disjoint slices the report already carries: compute is runtime.cpu_micros, off core is the rest of
 // runtime.step_micros, and io.wait_micros, which step time leaves out, is the reading of local files. A bar
 // spans (instances × wall), so each segment reads as a share of that operator's available time; 'other' is the
-// wall those slices do not cover. The last bar is all operators together and spans (threads × wall). Facts
+// wall those slices do not cover. The last bar is all operators together and spans (threads × wall); it also has
+// the waits of the threads that the store or another process ended, from runtime.idle_micros. Facts
 // only — the segments are measured microseconds, with no verdict attached.
 const ACT = [
   {key:"compute",   lbl:"compute",    color:"#3fb950"},
   {key:"off_core",  lbl:"off core",   color:"#d29922"},
   {key:"src_io",    lbl:"source I/O", color:"#a371f7"},
+  {key:"store",     lbl:"waited for the store",       color:"#58a6ff"},
+  {key:"process",   lbl:"waited for other processes", color:"#db61a2"},
   {key:"other",     lbl:"other",      color:"#3d444d"},
 ];
 function renderActivity(doc){
   const el=document.getElementById("act"), leg=document.getElementById("actlegend");
   const wall=doc.meta.wall_micros||0, ops=doc.operators.filter(isStage);
   if(!ops.length || !wall){ el.innerHTML='<div class="meta">no activity yet</div>'; leg.innerHTML=""; return; }
-  const row=(id,cls,of,span)=>{
-    const step=sumCounter(of,"runtime.step_micros"), a={src_io:sumCounter(of,"io.wait_micros")};
+  const row=(id,cls,of,span,idle={})=>{
+    const step=sumCounter(of,"runtime.step_micros"), a={src_io:sumCounter(of,"io.wait_micros"),...idle};
     a.compute=Math.min(step, sumCounter(of,"runtime.cpu_micros"));
     a.off_core=step-a.compute;
-    a.other=Math.max(0, span-step-a.src_io);
-    const segs=ACT.map(c=>{ const v=a[c.key]; if(v<=0) return "";
+    a.other=Math.max(0, span-step-a.src_io-(a.store||0)-(a.process||0));
+    const segs=ACT.map(c=>{ const v=a[c.key]||0; if(v<=0) return "";
       const p=v/span*100;
       return `<div class="actseg" style="flex-basis:${p.toFixed(2)}%;background:${c.color}"
         title="${c.lbl} · ${fmt(v)} µs · ${p.toFixed(0)}%"></div>`; }).join("");
@@ -352,10 +355,13 @@ function renderActivity(doc){
       + `<div class="actbar">${segs}</div>`
       + `<div class="busy">${(a.compute/span*100).toFixed(0)}%</div></div>`;
   };
-  const threads=doc.meta.threads||1;
+  const threads=doc.meta.threads||1, idle={store:0,process:0};
+  // A wait belongs to a thread and to no stage.
+  for(const c of doc.operators.filter(o=>o.kind==="run").flatMap(o=>o.counters||[]))
+    if(c.name==="runtime.idle_micros" && c.labels.ended_by in idle) idle[c.labels.ended_by]+=c.value;
   el.innerHTML=[...new Set(ops.map(o=>o.operator_id))].map(id=>{
     const of=ops.filter(o=>o.operator_id===id); return row(id, of[0].op_class||"", of, of.length*wall);
-  }).join("") + row("all", `${threads} threads`, ops, threads*wall);
+  }).join("") + row("all", `${threads} threads`, ops, threads*wall, idle);
   leg.innerHTML = ACT.map(c=>`<span><i style="background:${c.color}"></i>${c.lbl}</span>`).join("")
     + `<span>· bar = instances × run wall, for all = threads × run wall · right column = compute share</span>`;
 }

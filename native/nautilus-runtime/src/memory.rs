@@ -39,6 +39,41 @@ pub fn peak_resident_bytes() -> u64 {
     usage.ru_maxrss as u64 * if cfg!(target_os = "macos") { 1 } else { 1024 }
 }
 
+/// What this process has used of the CPU so far, in microseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cpu {
+    /// CPU time of all its threads in its own code.
+    pub user: u64,
+    /// CPU time of all its threads in the kernel, which worked for them: reading sockets and files, mapping memory.
+    pub kernel: u64,
+    /// How long the threads of its container were kept from running because the container had used up its CPU
+    /// limit. `None` where nothing counts this: outside Linux, without a container, and in a container whose
+    /// control group is of version 1.
+    pub throttled: Option<u64>,
+}
+
+/// See [`Cpu`]. A run takes the difference of two readings.
+pub fn cpu() -> Cpu {
+    // SAFETY: `getrusage` fills in the struct.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let micros = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
+    Cpu { user: micros(usage.ru_utime), kernel: micros(usage.ru_stime), throttled: throttled_micros() }
+}
+
+fn throttled_micros() -> Option<u64> {
+    // A container sees its own control group at this path. On a machine without one the file is that of the whole
+    // machine, which has no such line.
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat") {
+        return text.lines().find_map(|line| line.strip_prefix("throttled_usec ")?.trim().parse().ok());
+    }
+    None
+}
+
 /// Memory of the machine, for the limit of a run that sets none.
 pub fn machine_bytes() -> u64 {
     // SAFETY: `sysconf` only reads.

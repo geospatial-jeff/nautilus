@@ -182,8 +182,8 @@ def col(name: str) -> Expr:
     """The column of this name.
 
     An expression computes with columns that have a value per cell: those of a Parquet file, the arrays of a Zarr group
-    and the bands of images. A dimension, a coordinate such as ``latitude``, a raster, and a column of the table that
-    ``read_cog`` was given can only be keys of ``group_by``. In ``select``, ``new=col("old")`` renames them too; any other
+    and the bands of images. A dimension, a coordinate such as ``latitude``, a raster, and a column of
+    ``ImageSource.items()`` can only be keys of ``group_by``. In ``select``, ``new=col("old")`` renames them too; any other
     use raises ``ValueError`` for a raster, and for the others ``NotImplementedError`` when the plan is run.
     """
     if not isinstance(name, str):

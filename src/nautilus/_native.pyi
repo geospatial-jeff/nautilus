@@ -149,13 +149,15 @@ def serve(
     advertise: str,
     threads: int | None,
     memory: int | None,
+    cache: int | None,
     secret: bytes | None,
     tls: tuple[str, str, str] | None,
     sample: Callable[[], str | None] | None = None,
     on_bound: Callable[[int], object] | None = None,
 ) -> None:
     """Makes this process a daemon: it takes part in the runs of the processes that name it in ``daemons``, one run at
-    a time, with these ``threads`` and this ``memory``.
+    a time, with these ``threads`` and this ``memory``, of which ``cache`` bytes keep what it has read from distant
+    stores, an eighth if it is ``None``.
 
     Those processes reach it at ``listen_host`` and ``listen_port``; port 0 is any free one. The other daemons of a
     run reach it on a second port, which it opens on the interface ``bind`` and tells them together with the host

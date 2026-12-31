@@ -33,7 +33,8 @@ pub use model::{
     Labels, ROWS_BUCKETS, Value,
 };
 pub use recorder::{
-    InstanceRecorder, OutputRecorder, PeerRecorder, RunRecorder, StageRecorder, StoreRecorder, Timer, TransportRecorder,
+    InstanceRecorder, Origin, OutputRecorder, PeerRecorder, RunRecorder, StageRecorder, StoreRecorder, Timer,
+    TransportRecorder,
 };
 
 /// How much a run records. Names and numbers are those of `nautilus.telemetry.Tier`.
@@ -42,7 +43,7 @@ pub enum Tier {
     /// Nothing.
     Off = 0,
     /// All counters, gauges and histograms, and the events that a run has once: planned, each output committed,
-    /// cancelled, failed.
+    /// cancelled, failed, and in a run on several processes connected, ready and closed.
     #[default]
     Counters = 1,
     /// Also an event per closed group, per repeated request and per wait for memory.

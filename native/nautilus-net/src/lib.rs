@@ -19,11 +19,16 @@
 //! - **Nothing is sent twice and no connection is made again.** What the end of a connection means for a run is
 //!   said in `links`.
 //!
-//! What this crate cannot see: a process that is alive and does nothing. TCP keepalive, which every connection has,
-//! finds a machine that is gone or cannot be reached within 25 seconds while nothing is sent to it. While bytes
-//! that were sent to it are not acknowledged, the system gives up only after its own time for resending, which is
-//! minutes. That time is not shortened: a receiver whose room is full stops reading on purpose, and the system
-//! cannot tell a sender that waits for such a receiver from one whose receiver is gone.
+//! A process that is gone, and could close nothing, is noticed by every process that waits for bytes from it: `link`
+//! has how and after what time, and `DESIGN.md`, "A run on several processes", has why and at what price.
+//!
+//! That time counts only while a side waits for bytes. A receiver whose room is full stops reading on purpose and
+//! waits for room, and its sender may then be unable to write; a process that is lost meanwhile is noticed when the
+//! receiver reads again. For the same reason the system's time for resending is not shortened: the system cannot
+//! tell a sender that waits for such a receiver from one whose receiver is gone.
+//!
+//! What this crate cannot see: a process whose threads of the net run while the rest of it does nothing. It goes
+//! on writing frames.
 
 pub mod auth;
 mod link;
@@ -32,8 +37,9 @@ mod tls;
 mod wire;
 
 use std::cell::Cell;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -44,24 +50,36 @@ use nautilus_core::{Error, Result};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 pub use link::Connection;
-pub use links::{Links, LinksConfig};
+pub use links::{Links, LinksConfig, Written};
 pub use wire::{Control, decode_constants, encode_constants};
 
-use link::{Link, Stream};
+use link::{Link, Stream, Times};
 use tls::Tls;
 use wire::Header;
 
-/// Threads that serve the connections of a process. They hardly compute: they copy bytes between the system and
-/// the run, and turn a table into a stream and back.
+/// Threads that serve the connections of a process. They copy bytes between the system and the run, turn a table
+/// into a stream and back, and with TLS encrypt and decrypt every byte.
 const THREADS: usize = 2;
-/// The longest that one attempt to connect may take.
+/// The longest that the connects of one attempt may take together. Each address of the name has an equal share,
+/// so that one that does not answer leaves the others their time.
 const ATTEMPT: Duration = Duration::from_secs(5);
-/// The pause between two attempts.
-const PAUSE: Duration = Duration::from_millis(200);
+/// The shortest pause between two attempts.
+const PAUSE: Duration = Duration::from_millis(100);
+/// Where the pause stops growing. A name that has no address yet is answered at once, so without a longer pause every
+/// process that dials would ask the name server several times a second until its patience is over.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+/// How much longer a pause may be. Every pause has another length, so that processes which dial one daemon at the
+/// same moment, as the daemons of a run do, do not come back to it at the same moment.
+const SPREAD: Duration = Duration::from_millis(200);
+/// How long a lookup of a name may be without an answer before a second lookup of the same name is started beside
+/// it. A lookup whose question or answer was lost on the way waits 5 seconds in the system's resolver before it
+/// asks again, which was measured; a second lookup asks at once.
+const SECOND_LOOKUP: Duration = Duration::from_secs(1);
 /// TCP keepalive: a connection on which nothing arrived for `IDLE` is probed every `INTERVAL`, and counts as lost
 /// after `PROBES` probes without an answer.
 const IDLE: Duration = Duration::from_secs(10);
@@ -160,11 +178,17 @@ pub struct Net {
     runtime: Option<Runtime>,
     tls: Option<Arc<Tls>>,
     secret: Option<Arc<Vec<u8>>>,
+    /// The idle time and the silence of the connections that are made from this `Net`: those of `link`, unless a
+    /// test gave it others.
+    times: Times,
 }
 
 impl Net {
-    /// Starts the threads and reads the TLS files, if there are any. An error of kind `Invalid` for a secret of
-    /// fewer than 16 bytes and for TLS files that cannot be read or do not fit together.
+    /// Starts the threads and reads the TLS files, if there are any. The files are read here and never again: every
+    /// connection of this `Net` presents and trusts what they held at this moment, so a process that keeps its
+    /// `Net`, as a daemon does, takes up a renewed certificate or CA only when it is started again. An error of
+    /// kind `Invalid` for a secret of fewer than 16 bytes and for TLS files that cannot be read or do not fit
+    /// together.
     pub fn new(security: Security) -> Result<Net> {
         if let Some(secret) = security.secret.as_ref().filter(|secret| secret.len() < auth::SHORTEST_SECRET) {
             return Err(Error::invalid(format!(
@@ -186,12 +210,24 @@ impl Net {
             runtime: Some(runtime),
             tls: tls.map(Arc::new),
             secret: security.secret.map(Arc::new),
+            times: Times { idle: link::IDLE_TIME, silence: link::SILENCE },
         })
     }
 
-    /// Listens on `host`, where `""` stands for all interfaces, and on `port`, where 0 stands for any that is free.
-    /// Connections are accepted from now on, also while nobody calls [`Listener::accept`]. An error of kind `Io` if
-    /// the address cannot be listened on.
+    /// For the tests of this crate, which cannot wait as long as a run can: the same `Net`, whose connections
+    /// write a frame after `idle` without one and end after `silence` without a byte, in place of the two times of
+    /// `link`. To be called before anything is made from the `Net`.
+    #[doc(hidden)]
+    pub fn with_times(mut self, idle: Duration, silence: Duration) -> Net {
+        self.times = Times { idle, silence };
+        self
+    }
+
+    /// Listens on `host` and on `port`, where 0 stands for any port that is free. An empty `host` stands for
+    /// `0.0.0.0`: every IPv4 address of this machine, and no IPv6 address. How many connections may wait to be
+    /// accepted, and whether the address can be bound again at once, is what the standard library chooses for a
+    /// listening socket: this crate sets neither. Connections are accepted from now on, also while nobody calls
+    /// [`Listener::accept`]. An error of kind `Io` if the address cannot be listened on.
     pub fn listen(&self, host: &str, port: u16) -> Result<Listener> {
         let wrong = |error: io::Error| Error::io(format!("cannot listen on {host}:{port}: {error}"));
         let all = if host.is_empty() { "0.0.0.0" } else { host };
@@ -206,22 +242,26 @@ impl Net {
         let (accepted, arrivals) = unbounded();
         let rejected = Arc::new(AtomicU64::new(0));
         let (tls, secret) = (self.tls.clone(), self.secret.clone());
-        let welcome = Welcome { tls, secret, accepted, rejected: rejected.clone() };
+        let welcome = Welcome { tls, secret, times: self.times, accepted, rejected: rejected.clone() };
         let task = self.handle.spawn(accept_all(listener, welcome)).abort_handle();
         Ok(Listener { port, arrivals, rejected, task })
     }
 
-    /// Connects to a listener, and tries again until `patience` is over: one attempt takes at most 5 seconds, and
-    /// 0.2 seconds pass between two. Then come TLS, if this `Net` has it, and the handshake, if it has a secret;
-    /// neither is tried again.
+    /// Connects to a listener, and tries again until `patience` is over. An attempt looks `host` up, unless it is
+    /// an address, and connects to the addresses it has one after the other, within 5 seconds for all of them.
+    /// The pause between two attempts grows from a tenth of a second to about one, and the next attempt looks the
+    /// name up again, so that a daemon which came back under another address is found. Then come TLS, if this `Net` has it, and the handshake, if it has
+    /// a secret, each within 10 seconds; neither is tried again. So the call returns within `patience` and 20
+    /// seconds.
     ///
-    /// Errors: kind `Io` with `daemon at {host}:{port} never accepted within {patience}s` and the last cause if no
-    /// attempt connected, and for a failure of TLS; kind `Invalid` for a failed handshake, with `{host}:{port}: ` and
-    /// then the texts of the Python engine on the branch `main`.
+    /// Errors: kind `Io` with `daemon at {host}:{port} never accepted within {patience}s` and the cause of the last
+    /// attempt, which names the lookup or the connect that failed, if no attempt connected, and for a failure of
+    /// TLS; kind `Invalid` for a failed handshake, with `{host}:{port}: ` and then the texts of the Python engine
+    /// on the branch `main`.
     pub fn dial(&self, host: &str, port: u16, patience: Duration) -> Result<Connection> {
         not_on_net_thread("Net::dial")?;
         let (done, wait) = bounded(1);
-        let dialing = dial(host.to_string(), port, patience, self.tls.clone(), self.secret.clone());
+        let dialing = dial(host.to_string(), port, patience, self.tls.clone(), self.secret.clone(), self.times);
         self.handle.spawn(async move {
             let _ = done.send(dialing.await);
         });
@@ -237,38 +277,116 @@ impl Drop for Net {
         match on_net_thread() {
             // A thread cannot wait for its own end.
             true => runtime.shutdown_background(),
-            // A lookup of a name that is under way on a thread of its own is not waited for longer than this.
+            // The two threads end when they have dropped their tasks. One that is in a step which does not wait,
+            // such as a call into the run, is not waited for longer than this. No lookup of a name is waited for:
+            // it has a thread of its own.
             false => runtime.shutdown_timeout(Duration::from_secs(1)),
         }
     }
 }
 
-/// Keepalive, so that a machine that is gone is noticed on a connection on which nothing is sent, and no delay of
-/// small writes: a frame is written whole and then waited for.
+/// Keepalive, the system's own check for a machine that is gone, and no delay of small writes: the task that
+/// writes gathers the small parts of a frame itself (`link`), and what it hands to the system is to leave at once.
 fn tune(tcp: &TcpStream) -> io::Result<()> {
     tcp.set_nodelay(true)?;
     let keepalive = TcpKeepalive::new().with_time(IDLE).with_interval(INTERVAL).with_retries(PROBES);
     SockRef::from(tcp).set_tcp_keepalive(&keepalive)
 }
 
+/// What a lookup answers: the addresses of the name, or why there are none.
+type Found = std::result::Result<Vec<SocketAddr>, String>;
+
+/// Starts a lookup of `host` on a thread of its own, which sends `answer` what the system's resolver says.
+///
+/// The resolver cannot be interrupted. On a thread of its own it holds up nothing that waits for the threads of
+/// the net, which is an attempt to connect and the drop of the `Net`: a thread whose answer nobody takes any more
+/// ends when the resolver returns.
+fn resolve(host: &str, port: u16, answer: UnboundedSender<Found>) -> std::result::Result<(), String> {
+    let name = host.to_string();
+    let ask = move || {
+        let found = match (name.as_str(), port).to_socket_addrs().map(|addresses| addresses.collect::<Vec<_>>()) {
+            Ok(addresses) if addresses.is_empty() => Err(format!("the name {name} has no address")),
+            Ok(addresses) => Ok(addresses),
+            Err(error) => Err(format!("the lookup of the name {name} failed: {error}")),
+        };
+        // Nobody listens once the other lookup has answered or the dial is over.
+        let _ = answer.send(found);
+    };
+    let started = std::thread::Builder::new().name("nautilus-lookup".into()).spawn(ask);
+    started.map(drop).map_err(|error| format!("the lookup of the name {host} could not start: {error}"))
+}
+
+/// The addresses of `host`, each with `port`: `host` itself if it is an address, and otherwise what a lookup of
+/// the name answers within `patience`. When the first lookup has not answered after [`SECOND_LOOKUP`], a second
+/// is started, and the first answer of the two counts. The error says why there is no address.
+async fn look_up(host: &str, port: u16, patience: Duration) -> Found {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    let start = Instant::now();
+    let unanswered = || format!("the lookup of the name {host} got no answer within {patience:.1?}");
+    let (answer, mut answers) = unbounded_channel();
+    resolve(host, port, answer.clone())?;
+    let found = match timeout(patience.min(SECOND_LOOKUP), answers.recv()).await {
+        Ok(found) => found,
+        Err(_) => {
+            let left = patience.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(unanswered());
+            }
+            // If the second cannot start, the first may still answer.
+            let _ = resolve(host, port, answer);
+            timeout(left, answers.recv()).await.map_err(|_| unanswered())?
+        }
+    };
+    // No answer and nobody left to give one: a lookup thread has panicked.
+    found.unwrap_or_else(|| Err(format!("the lookup of the name {host} ended without an answer")))
+}
+
+/// The pause after so many failed attempts: [`PAUSE`], doubled for each up to [`LONGEST_PAUSE`], and a part of
+/// [`SPREAD`] that is another one each time.
+fn pause(failed: u32) -> Duration {
+    // Every `RandomState` has other keys, so what it makes of the same value differs from call to call.
+    let part = RandomState::new().hash_one(0u8) % (SPREAD.as_millis() as u64 + 1);
+    // Four doublings pass the longest pause, so the shift stays far from its limit.
+    (PAUSE * (1 << (failed - 1).min(4))).min(LONGEST_PAUSE) + Duration::from_millis(part)
+}
+
+/// Connects to `host` and `port` in one attempt after the other, until one connects or `patience` is over.
 async fn connect(host: &str, port: u16, patience: Duration) -> Result<TcpStream> {
     let start = Instant::now();
+    let left = || patience.saturating_sub(start.elapsed());
+    // Why the last attempt failed: in its lookup, or in its last connect.
     let mut cause: Option<String> = None;
+    let mut failed = 0;
     loop {
-        let left = patience.saturating_sub(start.elapsed());
-        if left.is_zero() {
+        if left().is_zero() {
             let never = format!("daemon at {host}:{port} never accepted within {:.0}s", patience.as_secs_f64());
             return Err(Error::io(match cause {
                 Some(cause) => format!("{never}: {cause}"),
                 None => never,
             }));
         }
-        match timeout(left.min(ATTEMPT), TcpStream::connect((host, port))).await {
-            Ok(Ok(tcp)) => return Ok(tcp),
-            Ok(Err(error)) => cause = Some(error.to_string()),
-            Err(_) => cause = Some("the attempt to connect got no answer".to_string()),
+        // Again in every attempt: a daemon that was started again may have another address. The lookup has all
+        // that is left of the patience: one that is given up goes on on its thread, and a new one would only ask
+        // the same again.
+        match look_up(host, port, left()).await {
+            Ok(addresses) => {
+                let (attempt, most) = (Instant::now(), left().min(ATTEMPT));
+                for (tried, address) in addresses.iter().enumerate() {
+                    // What is left of the attempt, in equal parts for the addresses that are left.
+                    let share = most.saturating_sub(attempt.elapsed()) / (addresses.len() - tried) as u32;
+                    match timeout(share, TcpStream::connect(*address)).await {
+                        Ok(Ok(tcp)) => return Ok(tcp),
+                        Ok(Err(error)) => cause = Some(format!("the connect to {address} failed: {error}")),
+                        Err(_) => cause = Some(format!("the connect to {address} got no answer within {share:.1?}")),
+                    }
+                }
+            }
+            Err(why) => cause = Some(why),
         }
-        sleep(PAUSE.min(patience.saturating_sub(start.elapsed()))).await;
+        failed += 1;
+        sleep(pause(failed).min(left())).await;
     }
 }
 
@@ -278,6 +396,7 @@ async fn dial(
     patience: Duration,
     tls: Option<Arc<Tls>>,
     secret: Option<Arc<Vec<u8>>>,
+    times: Times,
 ) -> Result<Connection> {
     let tcp = connect(&host, port, patience).await?;
     let peer = format!("{host}:{port}");
@@ -293,8 +412,8 @@ async fn dial(
     if let Some(secret) = &secret {
         auth::client(&mut stream, secret).await.map_err(|error| error.at(&peer))?;
     }
-    let (reader, writer) = link::split(stream);
-    Ok(Connection::new(Link::start(reader, writer, peer, None)))
+    let (reader, writer) = link::split(stream, times.silence);
+    Ok(Connection::new(Link::start(reader, writer, peer, None, times.idle)))
 }
 
 /// What a listener needs for each connection.
@@ -302,6 +421,7 @@ async fn dial(
 struct Welcome {
     tls: Option<Arc<Tls>>,
     secret: Option<Arc<Vec<u8>>>,
+    times: Times,
     accepted: Sender<Connection>,
     rejected: Arc<AtomicU64>,
 }
@@ -322,7 +442,7 @@ async fn accept_all(listener: TcpListener, welcome: Welcome) {
 /// Brings one accepted connection to its first frame, each on a task of its own, so that a peer that takes its
 /// time holds up nobody else.
 async fn greet(tcp: TcpStream, peer: String, welcome: Welcome) {
-    let Welcome { tls, secret, accepted, rejected } = welcome;
+    let Welcome { tls, secret, times, accepted, rejected } = welcome;
     let first_frame = async move {
         tune(&tcp)?;
         let mut stream: Stream = match &tls {
@@ -332,7 +452,7 @@ async fn greet(tcp: TcpStream, peer: String, welcome: Welcome) {
         if let Some(secret) = &secret {
             auth::server(&mut stream, secret).await?;
         }
-        let (mut reader, writer) = link::split(stream);
+        let (mut reader, writer) = link::split(stream, times.silence);
         // Without TLS and a secret nothing else tells a process of a run from whoever only looks whether the port
         // is open. With them it is still the first moment at which the connection is of use.
         let first =
@@ -342,7 +462,7 @@ async fn greet(tcp: TcpStream, peer: String, welcome: Welcome) {
     match timeout(auth::LISTENER_LIMIT, first_frame).await {
         Ok(Ok((reader, writer, first))) => {
             // If the listener is gone, the connection is dropped here, which closes it.
-            let _ = accepted.send(Connection::new(Link::start(reader, writer, peer, Some(first))));
+            let _ = accepted.send(Connection::new(Link::start(reader, writer, peer, Some(first), times.idle)));
         }
         _ => {
             rejected.fetch_add(1, SeqCst);
@@ -369,7 +489,9 @@ impl Listener {
     /// through TLS and the handshake, as far as this `Net` has them, and the header of its first frame has arrived:
     /// the side that dials has to speak first. A peer that does not get there within 12 seconds, because it
     /// connects and closes, sends something else, fails the handshake or says nothing, is dropped and counted
-    /// ([`rejected`](Listener::rejected)) and never returned: a health probe is such a peer.
+    /// ([`rejected`](Listener::rejected)) and never returned: a health probe is such a peer. A process that dialed
+    /// with [`Net::dial`] and sends nothing for 5 seconds writes a frame of the kind `Idle`, which is a first frame
+    /// too, so a connection that is returned may have no control to receive yet.
     pub fn accept(&self, patience: Duration) -> Result<Option<Connection>> {
         not_on_net_thread("Listener::accept")?;
         match self.arrivals.recv_timeout(patience) {

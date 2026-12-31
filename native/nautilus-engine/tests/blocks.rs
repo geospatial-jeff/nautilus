@@ -74,9 +74,9 @@ fn of_images_with_bands_of_several_resolutions() {
             .enumerate()
             .map(|(at, name)| json!({"name": format!("n{at}"), "function": "count", "value": {"column": name}}));
         let document = json!({
-            "version": 1,
+            "version": 2,
             "nodes": [
-                {"read_cog": {"items": 0, "bands": names, "align_to": "band0",
+                {"read_geotiff": {"items": 0, "bands": common::bands(&names),
                     "window": {"row": row, "column": column, "height": height, "width": width}}},
                 {"group_by": {"input": 0, "keys": ["group"], "aggregates": every.collect::<Vec<_>>()}}
             ],
@@ -135,7 +135,7 @@ fn of_zarr_arrays() {
         files.files.insert("input.zarr/zarr.json".into(), group.to_string().into_bytes());
         let value = |name: &str| json!({"name": name, "function": "sum", "value": {"column": name}});
         let document = json!({
-            "version": 1,
+            "version": 2,
             "nodes": [
                 {"read_zarr": {"path": "input.zarr"}},
                 {"group_by": {"input": 0, "keys": ["y", "x"], "aggregates": [value("a"), value("b")]}}

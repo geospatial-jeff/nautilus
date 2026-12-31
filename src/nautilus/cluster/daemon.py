@@ -29,6 +29,7 @@ def run_daemon(
     *,
     threads: int | None = None,
     memory: int | str | None = None,
+    cache: int | str | None = None,
     on_bound: Callable[[int], object] | None = None,
 ) -> None:
     """Make this process a worker daemon, which takes part in the runs that name it in ``daemons``, one run at a time.
@@ -38,7 +39,8 @@ def run_daemon(
     The process that starts a run dials ``listen_host`` and ``listen_port``; port 0 is any free one. The other daemons
     of a run dial a second port, which is opened on the interface ``bind_host`` and announced to them under
     ``advertise_host``, so that must be a name by which the other machines reach this one. ``threads`` and ``memory``
-    are those of :func:`nautilus.run`, and they hold for every run that this daemon takes part in. ``on_bound`` is
+    are those of :func:`nautilus.run`, and they hold for every run that this daemon takes part in. ``cache`` is how much
+    of ``memory`` keeps what was read from distant stores, an eighth if it is not given; 0 keeps nothing. ``on_bound`` is
     called once with the port that the daemon listens on, before the first run; what it raises ends the daemon.
 
     The settings of :mod:`nautilus.security` are read once, here: the cluster secret, which every process that
@@ -51,8 +53,8 @@ def run_daemon(
         nautilus.security.secret.SecretError: An address is not on this machine alone and there is no secret, or the
             secret cannot be read or is too short.
         ValueError: Only some of the certificate files are set, or one of them cannot be read or used;
-            ``advertise_host`` names no machine, as ``0.0.0.0`` does; or ``threads`` or ``memory`` is not what
-            :func:`nautilus.run` takes.
+            ``advertise_host`` names no machine, as ``0.0.0.0`` does; ``threads`` or ``memory`` is not what
+            :func:`nautilus.run` takes; or ``cache`` is no size.
         OSError: An address cannot be listened on.
     """
     secret = cluster_secret()
@@ -64,7 +66,7 @@ def run_daemon(
             f"worker advertised non-routable host {advertise_host!r}; "
             "set a routable advertise host (its service/DNS name)"
         )
-    limit = _bytes(memory)
+    limit, kept = _bytes(memory), _bytes(cache, "cache")
     # Without psutil there is no row, and then the engine need not call Python during a run. One sampler for all
     # runs, because the engine does not say when a run begins.
     sampler = SystemSampler() if importlib.util.find_spec("psutil") is not None else None
@@ -78,6 +80,7 @@ def run_daemon(
             advertise_host,
             threads,
             limit,
+            kept,
             secret,
             tls,
             sample=None if sampler is None else sampler.row_json,

@@ -1,7 +1,7 @@
 # Examples
 
 Runnable snippets for common tasks. Nearly all write a small file and read it with `read_parquet`,
-`read_zarr` or `read_cog`; swap in the path of your own files for real data.
+`read_zarr` or `read_geotiff`; swap in the path of your own files for real data.
 
 ## Transform, filter, reshape
 
@@ -68,14 +68,75 @@ nt.read_zarr("temperature.zarr").group_by("latitude").agg(mean=col("temperature"
 ## Average NDVI over satellite scenes
 
 [`examples/sentinel2_ndvi.py`](https://github.com/geospatial-jeff/nautilus/blob/main/examples/sentinel2_ndvi.py) is a
-complete program: Sentinel-2 item ids in, the mean vegetation index (NDVI) of each scene out, read from the public
-archive with `read_cog`. It looks up the addresses of the images in a STAC catalog before the run. In a checkout:
+complete program: the names of Sentinel-2 scenes in, the mean vegetation index (NDVI) of each scene out, read from the
+public archive. `Sentinel2` finds the images by the names of the scenes. In a checkout:
 
 ```bash
 python examples/sentinel2_ndvi.py S2B_2VMJ_20260629_0_L2A            # all 121 million pixels
-python examples/sentinel2_ndvi.py --window 4096 4096 2048 2048       # a part of the default scene
+python examples/sentinel2_ndvi.py --window 0 4096 1024 1024          # a part of the default scene
 python examples/sentinel2_ndvi.py --write means.parquet --threads 4
 ```
+
+## Read images of another archive
+
+`read_geotiff` takes the images from an `ImageSource`: any object with the methods `items`, a table with a row per
+scene and the addresses of its images, and `bands`, the columns of pixels that the images become. This one is for a
+folder of Landsat scenes. The archive stores reflectance as integers, with a scale and an offset, and 0 where there is
+none:
+
+```python
+class Landsat:
+    """Surface reflectance of one tile of Landsat Analysis Ready Data, with a folder per scene."""
+
+    def __init__(self, folder, scenes):
+        self.folder, self.scenes = folder, scenes
+
+    def items(self):
+        months = [scene[15:21] for scene in self.scenes]   # LC08_CU_016008_202305...
+        files = {b: [f"{self.folder}/{s}/{s}_SR_{b}.TIF" for s in self.scenes] for b in ("B4", "B5")}
+        return pa.table({"scene": self.scenes, "month": months} | files)
+
+    def bands(self):
+        stored = {"missing": 0, "scale": 0.0000275, "offset": -0.2}
+        return {"red": nt.Band("B4", **stored), "nir": nt.Band("B5", **stored)}
+
+scenes = ["LC08_CU_016008_20230517_20230524_02", "LC09_CU_016008_20230610_20230618_02"]
+images = nt.read_geotiff(Landsat("landsat", scenes), window=nt.Window(0, 0, 256, 256))
+by_month = images.group_by("month").agg(nir=col("nir").mean(), pixels=col("nir").count())
+for row in by_month.collect().sort_by("month").to_pylist():
+    print(f"{row['month']}: {row['nir']:.3f} over {row['pixels']} pixels")
+```
+
+```text
+202305: 0.075 over 65536 pixels
+202306: 0.350 over 49152 pixels
+```
+
+A file can hold several bands. Then they name the same column of addresses, and `sample` says which is which. Here
+each flight of a drone has left one image with red, green and blue in it:
+
+```python
+class Flights:
+    """Images of one field, a file per flight."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def items(self):
+        return pa.table({"flight": self.files, "image": self.files})
+
+    def bands(self):
+        return {"red": nt.Band("image", sample=1), "green": nt.Band("image", sample=2)}
+
+flights = nt.read_geotiff(Flights(["may.tif", "june.tif"]), window=nt.Window(0, 0, 64, 64))
+flights.group_by("flight").agg(red=col("red").mean(), green=col("green").mean()).collect()
+# [{'flight': 'may.tif', 'red': 90.0, 'green': 80.0}, {'flight': 'june.tif', 'red': 60.0, 'green': 120.0}]
+```
+
+!!! note
+    All images of one `read_geotiff` must begin at the same corner and cover the same ground. The tiles of Sentinel-2 and
+    of Landsat Analysis Ready Data do. Images of flights usually do not: cut them to one extent first, for example with
+    `gdalwarp -te`.
 
 ## Join two streams
 
@@ -99,20 +160,21 @@ spent.join(customers, "cust")   # also keep unmatched customers of `spent`
 
 What the engine can attach to pixels while it runs is a raster of labels, such as the number of the field
 that each pixel lies in. Here `scenes.parquet` has a row per satellite scene with its month, its week and
-the paths of its three images, and `fields.npy` holds the field of each of their 1,024 x 1,024 pixels, 0
+the paths of its two images, and `fields.npy` holds the field of each of their 1,024 x 1,024 pixels, 0
 for none. One pass over the images gives the largest vegetation index (NDVI) per pixel and month, and the
 mean per field and week. The output below is from scenes of random pixels, so the means are close to 0:
 
 ```python
-images = nt.read_cog(
-    pq.read_table("scenes.parquet"),
-    bands=["red", "nir", "scl"],
-    window=nt.Window(0, 0, 1024, 1024),
-    align_to="red",   # scl has half the resolution of red and is repeated onto its grid
-)
+class Season:
+    def items(self):
+        return pq.read_table("scenes.parquet")
+
+    def bands(self):
+        return {"red": nt.Band("red"), "nir": nt.Band("nir")}
+
+images = nt.read_geotiff(Season(), window=nt.Window(0, 0, 1024, 1024))
 red, nir = col("red").cast("float32"), col("nir").cast("float32")
-clear = images.filter(col("scl").is_in([4, 5, 6, 7, 11]))   # the classes that count as clear
-ndvi = clear.select(
+ndvi = images.select(
     "month", "week", "y", "x",
     ndvi=(nir - red) / (nir + red),
     field=nt.raster(np.load("fields.npy"), missing=0),
@@ -131,8 +193,8 @@ for row in by_week.slice(0, 2).to_pylist():
 
 ```text
 months, rows, columns: (2, 1024, 1024)
-{'week': 20, 'field': 1, 'mean': -0.0018496333190225294, 'pixels': 109606}
-{'week': 20, 'field': 2, 'mean': 0.0008280735424289926, 'pixels': 108980}
+{'week': 20, 'field': 1, 'mean': -0.000834942464803666, 'pixels': 262078}
+{'week': 20, 'field': 2, 'mean': 0.0006446644147842528, 'pixels': 262081}
 ```
 
 !!! note
@@ -162,9 +224,8 @@ computation uses is refused. The Python engine, on the branch `main`, has it.
 ## Enrich with async I/O
 
 The native engine has no `map_async`, because no Python code runs between the start of a run and its
-result. Look up what you need before the run: for images, a value per scene can be a column of the table
-that `read_cog` is given, and then a key. The [program above](#average-ndvi-over-satellite-scenes) looks up the
-addresses of its images like this. The Python engine, on the branch `main`, has `map_async`.
+result. Look up what you need before the run: for images, a value per scene can be a column of the table that
+`items` of [an image source](#read-images-of-another-archive) returns, and then a key. The Python engine, on the branch `main`, has `map_async`.
 
 ## Count the whole stream, sort, take top N
 

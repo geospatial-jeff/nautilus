@@ -9,7 +9,7 @@ read one report on its own — without the rest of the catalog — while the pay
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from typing import TYPE_CHECKING
 
 from nautilus.telemetry.catalog import (
@@ -19,14 +19,16 @@ from nautilus.telemetry.catalog import (
     MetricSpec,
 )
 from nautilus.telemetry.model import Labels
+from nautilus.telemetry.report.report import ProcessTimes
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
     from nautilus.telemetry.report.report import RunReport
 
-# v3: the metrics transport.*, and the entries that say what holds in a run on several processes
-CATALOG_VERSION = 3
+# v4: run.wall_micros, run.plan_micros and runtime.idle_micros, which say what the time of a process went to
+# (v3: the metrics transport.*, and the entries that say what holds in a run on several processes)
+CATALOG_VERSION = 4
 
 
 def _plain(record: DataclassInstance) -> object:
@@ -206,6 +208,24 @@ def _processes(report: RunReport) -> list[str]:
     return lines
 
 
+def _times(report: RunReport) -> list[str]:
+    """The table of what the time of each process went to. The digest of a run on one process does not name it."""
+    several = len(report.nodes) > 1
+    columns = [f.name for f in fields(ProcessTimes)][0 if several else 1 :]
+    names = [column.removesuffix("_micros") for column in columns]
+    lines = [
+        "",
+        "## time in us — wall and plan by the clock, the rest added up over the compute threads",
+        f"| {' | '.join(names)} |",
+        "|" + "--:|" * len(columns),
+    ]
+    lines += [
+        f"| {' | '.join(str(getattr(of, column)) for column in columns)} |"
+        for of in report.summary.per_process
+    ]
+    return lines
+
+
 def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
     """A compact, token-bounded digest for an agent to read. It surfaces raw facts (every number here
     also appears in ``to_json()``) under axis-explicit rankings; it draws no conclusions. RunSummary,
@@ -242,8 +262,7 @@ def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
     head.append(
         # Derivation hints (no numbers — the digest stays a pure projection of raw facts): the reader
         # computes these ratios from the facts above and the tables below.
-        "derive: throughput = rows_in / wall · busy% = busy_us / wall · "
-        "threads without work = threads * wall - busy_us of all stages - io_wait_us"
+        "derive: throughput = rows_in / wall · busy% = busy_us / wall"
     )
     if s.deepest_queue:
         edge, depth = s.deepest_queue
@@ -252,6 +271,8 @@ def report_to_markdown(report: RunReport, *, token_budget: int = 4000) -> str:
         head.append(f"events_dropped={report.events_dropped} (event log truncated)")
     if several:
         head += _processes(report)
+    if report.operators:
+        head += _times(report)
     if s.per_stage:
         head += [
             "",

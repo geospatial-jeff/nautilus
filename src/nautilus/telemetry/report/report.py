@@ -13,6 +13,7 @@ the processes as well, because a stage does the same work in each of them.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import cast
 
@@ -114,7 +115,7 @@ class OperatorStats:
 
 @dataclass(frozen=True, slots=True)
 class EdgeStats:
-    """What went into a stage, over all its instances. Splits reach the first stage from ``reader``.
+    """What went into a stage, over all its instances. Blocks reach the first stage from ``reader``.
 
     Each process has a queue of its own in front of a stage. One entry stands for those of all processes.
     """
@@ -191,6 +192,28 @@ class StageSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessTimes:
+    """What the time of one process went to. How the figures add up is in the catalog, at ``runtime.idle_micros``."""
+
+    node: str
+    #: ``run.wall_micros``.
+    wall_micros: int
+    #: ``run.plan_micros`` by its parts.
+    plan_store_micros: int
+    plan_process_micros: int
+    plan_compute_micros: int
+    #: ``runtime.step_micros`` and ``io.wait_micros`` of all stages.
+    busy_micros: int
+    file_read_micros: int
+    #: ``runtime.idle_micros`` by what ended the wait.
+    idle_store_micros: int
+    idle_process_micros: int
+    idle_reader_micros: int
+    idle_thread_micros: int
+    idle_end_micros: int
+
+
+@dataclass(frozen=True, slots=True)
 class RunSummary:
     wall_micros: int
     splits_total: int
@@ -206,6 +229,8 @@ class RunSummary:
     #: In the order in which data passes them.
     per_stage: tuple[StageSummary, ...]
     per_operator: tuple[OperatorSummary, ...]
+    #: In the order of :attr:`RunReport.nodes`.
+    per_process: tuple[ProcessTimes, ...]
     deepest_queue: tuple[str, int] | None
 
 
@@ -503,6 +528,32 @@ def _opt_int(v: object) -> int | None:
     return None if v is None else cast(int, v)
 
 
+def _process_times(node: str, operators: Iterable[OperatorStats]) -> ProcessTimes:
+    counters = [c for o in operators if o.node == node for c in o.counters]
+
+    def of(name: str, label: str | None = None) -> int:
+        return sum(
+            c.value
+            for c in counters
+            if c.name == name and label in (None, *(v for _, v in c.labels))
+        )
+
+    return ProcessTimes(
+        node=node,
+        wall_micros=of("run.wall_micros"),
+        plan_store_micros=of("run.plan_micros", "store"),
+        plan_process_micros=of("run.plan_micros", "process"),
+        plan_compute_micros=of("run.plan_micros", "compute"),
+        busy_micros=of("runtime.step_micros"),
+        file_read_micros=of("io.wait_micros"),
+        idle_store_micros=of("runtime.idle_micros", "store"),
+        idle_process_micros=of("runtime.idle_micros", "process"),
+        idle_reader_micros=of("runtime.idle_micros", "reader"),
+        idle_thread_micros=of("runtime.idle_micros", "thread"),
+        idle_end_micros=of("runtime.idle_micros", "end"),
+    )
+
+
 def build_report(snapshot: Snapshot, *, meta: RunMeta) -> RunReport:
     """Aggregate what the engine has recorded into one immutable :class:`RunReport`."""
     operators = tuple(_operator_stats(s) for s in snapshot.instances)
@@ -527,6 +578,9 @@ def build_report(snapshot: Snapshot, *, meta: RunMeta) -> RunReport:
         # The run, store, transport and process rows are not dataflow stages; report.operator("process") and the like
         # have them.
         per_operator=tuple(_operator_summary(o) for o in operators if o.kind in STAGE_KINDS),
+        per_process=tuple(
+            _process_times(node, operators) for node in dict.fromkeys(o.node for o in operators)
+        ),
         deepest_queue=max(
             ((f"{e.src_operator_id}->{e.dst_operator_id}", e.max_queue_depth) for e in edges),
             key=lambda kv: kv[1],

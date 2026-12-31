@@ -30,12 +30,52 @@ two worker daemons and the one that calls them. It leaves its report in `.compos
   container has. A pipeline that cannot stay inside it is refused before any data is read, with a list of what it
   needs; `nautilus explain jobs:write --memory 3GB` shows that list without a run.
 
-Both hold for a worker daemon as well, which takes the same two options.
+Both hold for a worker daemon as well, which takes the same two options. It has a third, `--cache`: how much of its
+`--memory` keeps what was read from distant stores, an eighth if you do not set it. Each daemon
+keeps what it has read itself, so together they hold as many times that as there are daemons. The more it is, the less
+is left to compute with.
 
 ## Inputs and outputs
 
-Images and Zarr arrays can stay in a distant store, as long as it serves them over HTTP without signed addresses;
-Parquet files must be local. Outputs are local files, so in a container write them to a mounted volume.
+Images and Zarr arrays can stay in a distant store, as long as it serves them over HTTP without signed addresses.
+Images and Parquet files can also be in an S3 bucket, under addresses such as `s3://bucket/folder`. Outputs are local
+files, so in a container write them to a mounted volume.
+
+How a bucket is reached is not in its address. Each process takes it from its own environment, in the variables that
+the AWS tools use:
+
+| Variable | What it says |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The credentials. Temporary ones also need `AWS_SESSION_TOKEN`. |
+| `AWS_ENDPOINT_URL` | The address of a store that is not Amazon S3, such as `http://minio:9000` for MinIO. |
+| `AWS_REGION` | The region of the bucket. Without it, `us-east-1`. |
+| `AWS_SKIP_SIGNATURE=true` | That the bucket is public: requests are sent without credentials. |
+
+Without `AWS_SKIP_SIGNATURE`, a process takes the first credentials it finds, in this order:
+
+1. The keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+2. The role in `AWS_ROLE_ARN`, with the token in the file that `AWS_WEB_IDENTITY_TOKEN_FILE` names. A pod on EKS has
+   both if its service account is given a role through the cluster's OIDC provider.
+3. The role of a task on ECS, at the address in `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`.
+4. The role of a pod with EKS Pod Identity, at the address in `AWS_CONTAINER_CREDENTIALS_FULL_URI`, with the token
+   in the file that `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` names.
+5. The role of the machine, which only a machine at AWS has. Elsewhere that request fails, and the run with it after
+   about fifteen seconds.
+
+A pod at AWS therefore needs no key: give it a role, which sets the variables of 2 or 4 for you. If keys are set as
+well, the keys are used. A process asks for the credentials of a role when it first reads from a bucket, keeps them
+for its later runs, and asks again when they have less than five minutes left.
+
+Every request also follows the variables that most HTTP programs read:
+
+| Variable | What it says |
+|---|---|
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | A proxy for the addresses that start with `https://`, with `http://`, or for both. |
+| `NO_PROXY` | The hosts that are reached without the proxy. The credentials of 3, 4 and 5 are asked for at `http://` addresses, so with a proxy for those name them here: `169.254.170.2`, `169.254.170.23` and `169.254.169.254`. Otherwise the proxy is sent the request, and with 4 the token of the pod in it. |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | The certificates that a server's certificate is checked against, in place of those of the system. |
+
+A process reads all of these when it first reaches a server or a bucket. A run that starts after one of them has
+changed is given a new connection that follows the new value.
 
 An output appears under its name only when it is complete, and nautilus never replaces one that exists. A scheduler can
 therefore take the exit code at its word, but has to give each run a new path or remove the old output first.
@@ -55,8 +95,8 @@ A run on several machines has two roles. Both are the same image and the same co
 - **`nautilus worker`** — a daemon, one per machine or container. It listens, and when a run calls it, it reads and
   computes a share of the input on its own threads, inside its own memory limit. Then it waits for the next run; it
   serves one at a time.
-- **`nautilus run --daemons <roster>`** — the process that calls them. It plans the run, deals the splits, the pieces in
-  which the input is read, among itself and the daemons in proportion to their threads, computes its own share, and
+- **`nautilus run --daemons <roster>`** — the process that calls them. It divides the input into parts,
+  deals them among itself and the daemons in proportion to their threads, computes its own share, and
   writes every output. Its report has the rows of all processes: its own as `local`, and those of the first daemon of
   the roster as `worker-0@` and the host that the daemon advertises. In Python the roster is an argument:
   `nt.run(outputs, daemons=[("worker-0", 9000), ("worker-1", 9000)])`.
@@ -75,17 +115,19 @@ process, without a run. `nautilus dashboard` with it shows all processes in one 
 
 What has to be in place:
 
-- **Every process opens the inputs itself, under the same address.** A path must lead to the same files on every
-  machine, on a file system that they share or as copies, and an HTTP address must answer all of them. A relative path
-  is a file in the working directory of each process. A daemon that finds files of another layout than the calling
-  process, such as other names, sizes or row groups, refuses the run before any data is read. Values are not compared:
-  a copy with the same layout and other values is not noticed, and its values end in the result. So keep copies the
-  same.
+- **Every process opens its inputs itself, under the same address.** A path must lead to the same files on every
+  machine, on a file system that they share or as copies, and an HTTP address or a bucket must answer all of them. A
+  daemon needs the variables of a bucket in its own environment, because the plan it is sent holds only the address.
+  A relative path is a file in the working directory of each process. A daemon that finds files of another layout
+  than the calling process, such as other names, sizes or row groups, refuses the run before any data is read. Values
+  are not compared: a copy with the same layout and other values is not noticed, and its values end in the result. So
+  keep copies the same.
 - **Only the calling process writes.** The outputs are files on its machine. The daemons send it what they have
   computed, so a result as large as its input passes through that one machine.
-- **The calling process dials each daemon** at the address of `--listen`, **and the daemons dial each other** at the
+- **The calling process dials each daemon** at the address of `--listen`, once for the run and once for the cache, **and the daemons dial each other** at the
   host of `--advertise`, on a port that the system picks when a daemon starts. So a firewall between the daemons
-  cannot open one port for them. Nothing dials the calling process.
+  cannot open one port for them. A name in the roster or in `--advertise` is looked up every time a process tries to
+  connect, in every run. An address is not looked up. Nothing dials the calling process.
 - **Threads and memory belong to a process.** `--threads` and `--memory` of `run` are those of the calling process, and
   each daemon has the ones that `nautilus worker` was given. A daemon whose limit is too small for its share refuses
   the run, with the list of what it needs.
@@ -117,7 +159,7 @@ tell what the other one lacks, so the message names the daemon and not the cause
 | `HOST:PORT: peer closed during the handshake` | the two secrets are not the same |
 | `HOST:PORT: handshake did not complete: timed out`, after ten seconds | the caller has a secret and the daemon has none; or the daemon has certificates and the caller has none |
 | `TLS with HOST:PORT:` and what TLS found | the caller has certificates and the daemon has none; or the certificates are not signed by the same CA |
-| `worker 0 closed before accepting Launch` | the daemon has certificates, and the caller has neither certificates nor a secret |
+| `worker 0 at HOST:PORT:` and how the connection ended, as [below](#when-something-fails) | the daemon has certificates, and the caller has neither certificates nor a secret |
 
 ### When something fails
 
@@ -127,10 +169,40 @@ run with the same message as on one process, with the daemon named in front. Onl
 has an error of its own, `nautilus.cluster.WorkerCrashed` in Python: one that is lost during the run, that does not
 answer in time, or that is busy with another run. Nothing is resumed.
 
+What the calling process is told about a daemon depends on when the daemon failed, and so does how long that takes.
+`worker N` is the place of the daemon in the roster, counted from 0:
+
+| What happened | The calling process is told | After |
+|---|---|---|
+| Nothing accepts at the address of a daemon | `daemon at HOST:PORT never accepted within 30s:` and why the last attempt failed, as an `OSError` | 30 seconds, in which the daemon is dialed again and again |
+| A daemon accepts and does not answer | `worker N at HOST:PORT did not answer within 30s` | 30 seconds |
+| A daemon is busy with another run | `worker N at HOST:PORT: this daemon takes part in another run, and in one at a time` | at once: nothing waits for the daemon or tries again |
+| The connection to a daemon ends before the daemon is ready | `worker-N@HOST:` and how it ended: `HOST:PORT closed the connection`, or `the connection to HOST:PORT broke:` and why | at once if the daemon was stopped or its process died; about 30 seconds if its machine vanished |
+| A daemon is not ready for its part | `worker-N@HOST did not answer within 120s` | 120 seconds after the calling process has planned, or after another daemon was ready |
+| A file in a store is replaced during the run | the address, and `the object was replaced while it was read` | at once |
+| A daemon is stopped during the run | `worker-N@HOST: the daemon was stopped` | at once |
+| A daemon is lost during the run | `worker-N@HOST is gone: worker N control connection closed before reporting Done`, and in brackets why the connection broke, if it did. Another daemon that noticed first says so with its own name in front | at once if its process died; about 30 seconds if its machine vanished, or if the process is stopped as a whole, as by `docker pause` |
+| A daemon is lost after the outputs are complete | nothing: the run has its result, and its report lacks the last figures of that daemon | the call returns when that connection has ended, at most 15 seconds after the outputs were complete |
+
+After a failure the calling process waits up to two seconds for the other daemons to end their parts and up to five
+for its connections to close, and then returns.
+
 The daemons outlive a failed run and serve the next one. A daemon that cannot end its part of a failed run within ten
 seconds ends its own process with exit code 1. So start daemons under something that starts them again, as
 `restart: unless-stopped` of `docker-compose.yml` and a StatefulSet do. `nautilus worker --healthcheck HOST:PORT` tells
-whether a daemon accepts connections, for a container's health check.
+whether a daemon accepts connections, for a container's health check. A daemon that comes back under another address
+is found by the next run, which looks a name up again every time it tries to connect.
+
+When a calling process dies, the system closes its connections, and its daemons end their parts at once. Nothing
+closes them when its machine vanishes, or when the process is stopped as a whole for more than 30 seconds: each daemon
+then ends its part when it has heard nothing for 30 seconds, and refuses other callers as busy until then.
+
+A daemon cannot finish its run before it stops ([`nautilus worker`](cli-reference.md#worker)), so replace daemons, as
+for a new image, while no run is under way.
+
+A daemon reads the secret and the certificate files once, when it starts, and the calling process reads them for every
+run. So start the daemons again after the certificates are renewed: a daemon that still shows an expired one fails
+every run with `TLS with HOST:PORT:`. After a change of the secret, start every daemon again.
 
 ## On Kubernetes
 
@@ -152,5 +224,4 @@ kubectl apply -k deploy/kubernetes/overlays/cross-node
 The step-by-step — building the image, creating the secret, running your own pipeline, watching it, tuning, and
 security — is in
 [`deploy/kubernetes/README.md`](https://github.com/geospatial-jeff/nautilus/blob/main/deploy/kubernetes/README.md).
-What a second machine gains has not been measured; [Performance](performance.md#distributed-performance) says how to
-measure it.
+[Performance](performance.md#distributed-performance) says where the times of such runs are and how to measure them.

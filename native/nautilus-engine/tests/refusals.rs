@@ -33,14 +33,14 @@ impl Inputs {
         let at = |name: &str| folder.path().join(name).to_str().unwrap().to_string();
         let tiles = [1000; (IMAGE / TILE) * (IMAGE / TILE)];
         fs::write(at("red.tif"), tiff_header([IMAGE; 2], TILE, 2, &tiles)).unwrap();
-        fs::write(at("scl.tif"), tiff_header([IMAGE / 2; 2], TILE / 2, 1, &tiles)).unwrap();
+        fs::write(at("coarse.tif"), tiff_header([IMAGE / 2; 2], TILE / 2, 1, &tiles)).unwrap();
         fs::write(at("odd.tif"), tiff_header([100; 2], TILE, 1, &[1000; 4])).unwrap();
 
         let table: Vec<(&str, ArrayRef)> = vec![
             ("month", Arc::new(StringArray::from(vec![Some("2023-05"), None]))),
             ("year", Arc::new(Int64Array::from(vec![2023, 2023]))),
             ("red", Arc::new(StringArray::from(vec![at("red.tif"); 2]))),
-            ("scl", Arc::new(StringArray::from(vec![at("scl.tif"); 2]))),
+            ("coarse", Arc::new(StringArray::from(vec![at("coarse.tif"); 2]))),
             ("odd", Arc::new(StringArray::from(vec![at("odd.tif"); 2]))),
         ];
         let table = Constant::Table(RecordBatch::try_from_iter(table).unwrap());
@@ -80,7 +80,7 @@ impl Inputs {
 
     fn images(&self, bands: &[&str], [row, column, height, width]: [usize; 4]) -> Value {
         let window = json!({"row": row, "column": column, "height": height, "width": width});
-        json!({"read_cog": {"items": 0, "bands": bands, "window": window, "align_to": "red"}})
+        json!({"read_geotiff": {"items": 0, "bands": common::bands(bands), "window": window}})
     }
 
     fn rows(&self) -> Value {
@@ -101,8 +101,8 @@ impl Inputs {
 
     /// The error of a run, after which nothing may be there that was not there before.
     fn refused(&self, nodes: Vec<Value>, outputs: Vec<Value>, memory: Option<u64>) -> Error {
-        let document = json!({"version": 1, "nodes": nodes, "outputs": outputs}).to_string();
-        let options = Options { threads: Some(2), memory };
+        let document = json!({"version": 2, "nodes": nodes, "outputs": outputs}).to_string();
+        let options = Options { threads: Some(2), memory, cache: None };
         let error =
             run(&document, &self.constants, options, &registry(), &mut || false).expect_err("the planner refuses this");
         println!("{:?}: {}", error.kind, error.message);
@@ -253,7 +253,7 @@ fn every_refusal_names_what_is_wrong() {
             vec![images(&["red", "odd"], ONE), count(0, &["year"])],
             vec![collect(1)],
             Unsupported,
-            &["read_cog: ", "odd.tif", "100 pixels", "red with 256"],
+            &["read_geotiff: ", "odd.tif: 100 x 100 pixels", "256 x 256 in ", "red.tif"],
         ),
         (
             "arrays whose chunks do not fit",
@@ -272,7 +272,7 @@ fn every_refusal_names_what_is_wrong() {
             vec![images(&["red"], [0, 0, 300, 10]), count(0, &["year"])],
             vec![collect(1)],
             Invalid,
-            &["read_cog: ", "300", "256 x 256"],
+            &["read_geotiff: ", "300", "256 x 256"],
         ),
         (
             "an array from a window that begins inside a block",
@@ -355,8 +355,8 @@ fn a_limit_that_is_too_small_is_refused_with_the_sizes() {
     }
 
     // `explain` answers the same question and refuses nothing.
-    let document = json!({"version": 1, "nodes": nodes(), "outputs": [inputs.zarr(1)]}).to_string();
-    let options = Options { threads: Some(2), memory: Some(1_000_000) };
+    let document = json!({"version": 2, "nodes": nodes(), "outputs": [inputs.zarr(1)]}).to_string();
+    let options = Options { threads: Some(2), memory: Some(1_000_000), cache: None };
     let text = explain(&document, &inputs.constants, options).unwrap();
     assert!(text.contains("of the limit of 1.0 MB"), "{text}");
     assert_eq!(fs::read_dir(inputs.at("out")).unwrap().count(), 0);
@@ -369,8 +369,8 @@ fn a_window_inside_a_block_is_refused_only_for_arrays() {
     inputs.constants.truncate(1);
     let explained = |window, keys: &[&str], output: Value| {
         let nodes = vec![inputs.images(&["red"], window), mean(0, keys, json!({"column": "red"}))];
-        let document = json!({"version": 1, "nodes": nodes, "outputs": [output]}).to_string();
-        explain(&document, &inputs.constants, Options { threads: Some(2), memory: None })
+        let document = json!({"version": 2, "nodes": nodes, "outputs": [output]}).to_string();
+        explain(&document, &inputs.constants, Options { threads: Some(2), ..Options::default() })
     };
     assert!(explained([30, 70, TILE, TILE], &["year"], collect(1)).is_ok());
     for ([row, column, height, width], [near_row, near_column]) in [
@@ -401,15 +401,15 @@ fn planning_can_be_cancelled_while_a_server_is_silent() {
     let constants = [Constant::Table(RecordBatch::try_from_iter(table).unwrap())];
     let window = json!({"row": 0, "column": 0, "height": 1, "width": 1});
     let nodes = json!([
-        {"read_cog": {"items": 0, "bands": ["red"], "window": window, "align_to": "red"}}, count(0, &[])
+        {"read_geotiff": {"items": 0, "bands": common::bands(&["red"]), "window": window}}, count(0, &[])
     ]);
-    let document = json!({"version": 1, "nodes": nodes, "outputs": [collect(1)]}).to_string();
+    let document = json!({"version": 2, "nodes": nodes, "outputs": [collect(1)]}).to_string();
     let (start, mut asked) = (Instant::now(), 0);
     let mut cancel = || {
         asked += 1;
         asked == 3
     };
-    let options = Options { threads: Some(1), memory: None };
+    let options = Options { threads: Some(1), ..Options::default() };
     let error = explain_with_cancel(&document, &constants, options, &mut cancel).unwrap_err();
     assert_eq!((error.kind, asked), (ErrorKind::Cancelled, 3), "{}", error.message);
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());

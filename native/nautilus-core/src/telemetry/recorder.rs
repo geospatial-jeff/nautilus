@@ -3,10 +3,41 @@
 //! `src/nautilus/telemetry/catalog.py` has the unit and the meaning of every name here, and a test compares the two.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Tier;
 use super::model::{Counter, DURATION_US_BUCKETS, EventLog, Gauge, Histogram, InstanceSnapshot, ROWS_BUCKETS, Value};
+
+/// Where the work came from that ended the wait of a compute thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The store had the bytes of a block.
+    Store,
+    /// The reader admitted a split of local files, or the run began with nothing to read.
+    Reader,
+    /// Another process of the run sent a payload or a word.
+    Process,
+    /// Another compute thread of this process handed it over.
+    Thread,
+    /// None came any more: the run was over.
+    End,
+}
+
+impl Origin {
+    /// All, in the order of their numbers.
+    const ALL: [Origin; 5] = [Origin::Store, Origin::Reader, Origin::Process, Origin::Thread, Origin::End];
+
+    /// The value of the label `ended_by`.
+    fn name(self) -> &'static str {
+        match self {
+            Origin::Store => "store",
+            Origin::Reader => "reader",
+            Origin::Process => "process",
+            Origin::Thread => "thread",
+            Origin::End => "end",
+        }
+    }
+}
 
 /// The figures of a run that belong to no single instance, and the recorders of all instances.
 #[derive(Debug)]
@@ -23,6 +54,8 @@ pub struct RunRecorder {
     pub memory_waits: Counter,
     /// See [`RunRecorder::memory_waits`].
     pub memory_wait_nanos: Counter,
+    /// By [`Origin`].
+    idle_nanos: [Counter; Origin::ALL.len()],
     /// Bytes that are paid for, the fixed ones included. Written behind the lock of the budget.
     pub paid_bytes: Gauge,
     /// What is still paid for after the last thread has ended.
@@ -162,6 +195,7 @@ impl RunRecorder {
             advances: Counter::default(),
             memory_waits: Counter::default(),
             memory_wait_nanos: Counter::default(),
+            idle_nanos: Default::default(),
             paid_bytes: Gauge::default(),
             unreturned_bytes: Gauge::default(),
             groups_open,
@@ -176,6 +210,11 @@ impl RunRecorder {
         self.log.record(tier, "run", name, fields);
     }
 
+    /// Counts the time a compute thread had nothing to do. Written by that thread when the wait is over.
+    pub fn was_idle(&self, time: Duration, ended_by: Origin) {
+        self.idle_nanos[ended_by as usize].add(time.as_nanos() as u64);
+    }
+
     /// All instances in the order of the stages, then the run itself.
     pub fn read(&self) -> Vec<InstanceSnapshot> {
         let mut all: Vec<_> = self.stages.iter().flat_map(|stage| &stage.instances).map(|i| i.read()).collect();
@@ -186,6 +225,9 @@ impl RunRecorder {
         run.count("run.advances", self.advances.value());
         run.count("memory.waits", self.memory_waits.value());
         run.count("memory.wait_micros", self.memory_wait_nanos.value() / 1000);
+        for (origin, nanos) in Origin::ALL.iter().zip(&self.idle_nanos) {
+            run.count_if_any("runtime.idle_micros", &[("ended_by", origin.name())], nanos.value() / 1000);
+        }
         run.level("run.splits_total", &[], level(self.splits));
         for (output, groups) in self.groups.iter().enumerate() {
             run.level("output.groups_total", &[("output", &output.to_string())], level(*groups));
@@ -330,8 +372,30 @@ pub struct StoreRecorder {
     pub in_flight: Gauge,
     /// The most requests that may be open.
     pub capacity: Gauge,
+    /// Time that the thread which plans the run waited for headers and listings, from servers and from local files.
+    pub plan_wait_nanos: Counter,
     /// Time from sending a request to the last byte of its answer or to its failure.
     pub request_micros: Histogram,
+    /// Connections that a request of this store began to open to a server that is addressed by a name. A request
+    /// that finds a free connection opens none.
+    pub connections: Counter,
+    /// Lookups of a server's name that a request of this store started. A request that finds the name known, or
+    /// its lookup under way, starts none.
+    pub lookups: Counter,
+    /// Time from the start of such a lookup until the system answered it.
+    pub lookup_micros: Histogram,
+    /// Byte ranges that the cache was asked for, by this process and by the others.
+    pub cache_gets: Counter,
+    /// Those of them that it had.
+    pub cache_hits: Counter,
+    /// Byte ranges that this process asked another for.
+    pub cache_peer_loads: Counter,
+    /// Those of them that the other did not give, and that this process then read itself.
+    pub cache_peer_errors: Counter,
+    /// Bytes that other processes gave.
+    pub cache_peer_bytes: Counter,
+    /// What the cache keeps.
+    pub cache_bytes: Gauge,
     log: Arc<EventLog>,
 }
 
@@ -345,7 +409,17 @@ impl StoreRecorder {
             bytes_read: Counter::default(),
             in_flight: Gauge::default(),
             capacity: Gauge::default(),
+            plan_wait_nanos: Counter::default(),
             request_micros: Histogram::new(DURATION_US_BUCKETS),
+            connections: Counter::default(),
+            lookups: Counter::default(),
+            lookup_micros: Histogram::new(DURATION_US_BUCKETS),
+            cache_gets: Counter::default(),
+            cache_hits: Counter::default(),
+            cache_peer_loads: Counter::default(),
+            cache_peer_errors: Counter::default(),
+            cache_peer_bytes: Counter::default(),
+            cache_bytes: Gauge::default(),
             log,
         }
     }
@@ -365,6 +439,15 @@ impl StoreRecorder {
         all.level("io.in_flight", &[], self.in_flight.data());
         all.level("io.capacity", &[], self.capacity.data());
         all.distribution("io.request_micros", &self.request_micros);
+        all.count("io.connections", self.connections.value());
+        all.count("io.lookups", self.lookups.value());
+        all.distribution("io.lookup_micros", &self.lookup_micros);
+        all.count("cache.gets", self.cache_gets.value());
+        all.count("cache.hits", self.cache_hits.value());
+        all.count("cache.peer_loads", self.cache_peer_loads.value());
+        all.count("cache.peer_errors", self.cache_peer_errors.value());
+        all.count("cache.peer_bytes", self.cache_peer_bytes.value());
+        all.level("cache.bytes", &[], self.cache_bytes.data());
         all
     }
 }

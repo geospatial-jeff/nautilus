@@ -4,9 +4,8 @@
 //! order that brings the splits of a group together keeps little open. [`arrange`] tries the orders that can help and
 //! compares what they need, instead of guessing from the shape of the plan.
 //!
-//! In a run on several processes only the calling process chooses. The others are told its [`Leader`] and order with
-//! it ([`sort`]), and all of them must end with the same order, because each takes its splits by their ranks. So the
-//! keys that `sort` orders by must stay unique per split, and must be made of nothing but the splits and the plan.
+//! In a run on several processes the calling one orders the parts of the run before it deals them, and each process
+//! then orders its own splits by itself. No two processes need the same order.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -80,7 +79,7 @@ pub fn join(splits: Vec<Split>, grid: &BlockGrid) -> Vec<Split> {
     let mut joined: Vec<Split> = vec![];
     for split in splits {
         match joined.last_mut() {
-            Some(last) if follows(last, &split, grid) && last.cost() + split.cost() <= JOINED_BYTES => {
+            Some(last) if follows(last, &split, grid) && last.cost().saturating_add(split.cost()) <= JOINED_BYTES => {
                 last.blocks.extend(split.blocks);
                 last.reads.extend(split.reads);
                 last.decoded_bytes += split.decoded_bytes;
@@ -105,7 +104,9 @@ fn follows(last: &Split, next: &Split, grid: &BlockGrid) -> bool {
         };
         one.object == two.object && one.range.as_ref().zip(two.range.as_ref()).is_some_and(|(a, b)| near(a, b))
     };
-    last.item == next.item && to == from + 1 && row(from) == row(to) && next.reads_of(0).all(touch)
+    // A block at the edge of a window may need fewer tiles than the others, and `Split::reads` has as many for each.
+    let is_alike = next.reads.len() * last.blocks.len() == last.reads.len();
+    last.item == next.item && to == from + 1 && row(from) == row(to) && is_alike && next.reads_of(0).all(touch)
 }
 
 /// Whose groups the order of the splits brings together.
@@ -117,26 +118,12 @@ pub enum Leader {
     Output(usize),
 }
 
-impl Leader {
-    /// The leader as it is sent to another process: the number of the output, or `None` for the source.
-    pub fn number(self) -> Option<usize> {
-        match self {
-            Leader::Source => None,
-            Leader::Output(at) => Some(at),
-        }
-    }
-
-    /// The leader that [`Leader::number`] has turned into a number.
-    pub fn from_number(number: Option<usize>) -> Leader {
-        number.map_or(Leader::Source, Leader::Output)
-    }
-}
-
 /// Orders the splits, and sets the closing ranks of all outputs to match.
 ///
 /// The orders tried are that of the source, item after item, and for each output the one that brings each of its
 /// groups together and, within a group, each row of blocks. The one that needs the fewest bytes at once wins; among
-/// equals the first, because the source's order reads every file from front to back.
+/// equals the first, because the source's order reads every file from front to back. `instances` are those of the scan
+/// whose state counts.
 pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32, instances: usize) -> Result<Leader> {
     let mut best = (Leader::Source, u64::MAX);
     for leader in std::iter::once(Leader::Source).chain((0..outputs.len()).map(Leader::Output)) {
@@ -152,9 +139,8 @@ pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32
     Ok(best.0)
 }
 
-/// Puts the splits into the order of a leader, which must be the source or one of `outputs`. The same splits and
-/// the same leader give the same order in every process.
-pub fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
+/// Puts the splits into the order of a leader, which must be the source or one of `outputs`.
+fn sort(splits: &mut [Split], outputs: &[PhysicalOutput], leader: Leader) {
     let Leader::Output(at) = leader else {
         return splits.sort_unstable_by_key(|split| (split.item, split.blocks[0]));
     };
@@ -201,9 +187,9 @@ pub struct Largest {
 }
 
 impl Largest {
-    /// Both together.
+    /// Both together. Like [`Split::cost`], it can be the largest number.
     pub fn needed(&self) -> u64 {
-        self.state + self.split
+        self.state.saturating_add(self.split)
     }
 }
 

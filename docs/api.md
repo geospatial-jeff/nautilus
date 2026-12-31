@@ -13,12 +13,29 @@ The public Python API, generated from source docstrings. In the examples `nt` is
       heading_level: 2
       show_root_heading: true
 
-::: nautilus.read_cog
+::: nautilus.read_geotiff
     options:
       heading_level: 2
       show_root_heading: true
 
 ::: nautilus.Window
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+## `ImageSource`
+
+::: nautilus.ImageSource
+    options:
+      members_order: source
+      show_root_heading: false
+
+::: nautilus.Band
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.Sentinel2
     options:
       heading_level: 2
       show_root_heading: true

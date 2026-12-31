@@ -28,7 +28,8 @@ A run can also go across several processes, each of which may be on another mach
 each of the three jobs gave the same result on two and on three processes of one machine as on one, in one run each
 with `benchmarks/targets/scale_out.py`; a run with a cluster secret and certificates did too. Not run since: the test
 of the image on three containers (`tests/integration/test_compose.py`), because that machine had no Docker, and the
-Kubernetes manifests, which were only rendered. What a second machine gains is not measured.
+Kubernetes manifests, which were only rendered. What more machines gain is in
+`benchmarks/cluster/README.md`, "Times on EKS".
 
 ## Step 1: the skeleton · done
 
@@ -49,7 +50,7 @@ What is known about the limits of this step:
   above show.
 - **It has only run on macOS on ARM.** `ci.yml` uses Linux and has never run, because the branch was never pushed.
 - **Passing pixels to owners is close to its bound.** The four stages may take 1.05 times the thread time of the same
-  kernels in a loop. They take 1.03 to 1.04 on the season's mix of clouds, and 1.05 on scenes without clouds.
+  kernels in a loop. They took 1.03 to 1.05.
 - One season run of many stood still for 17.7 s and then gave the right result. It was not seen in 850 runs since, and
   the cause is not known.
 
@@ -89,27 +90,30 @@ the engine forces a change. Its page returns with it.
    because a job now needs a compiler, and `bench-rebaseline.yml` has to record a baseline before the gate can pass.
 6. **The Python API:** `drop`, `rename`, `with_column` and `count_by`; `plan`, the plan as
    data; `run_async`; `nautilus.testing`, the helpers for testing a pipeline. Left: a `pyarrow` table as input.
-**Left in this step:** an error when a file changes between planning and reading. Today values of two versions can be
-mixed.
+**Left in this step:** an error when a file on a local path, or in a store that sends no `ETag`, changes between planning
+and reading. Today values of two versions can be mixed.
 
 ## Step 4: what has to be built anew on this engine
 
 `main` was decentralized and entirely streaming, and this engine is not yet. Items 3, 4 and 6 bring that back.
 In this order; `DESIGN.md`, "What attaches later", says where each attaches. The owner decided on 2026-12-28 to leave
-this step for a later session, and took up item 6 on 2026-12-30. Nobody builds the others now.
+this step for a later session, and on 2026-12-30 took up item 6 and, for the tests of `benchmarks/cluster/`, the
+reading half of item 2. Nobody builds the others now.
 
 1. **State that survives a failure.** `save` and `load` for every operator, reduction and sink, which return "cannot
    save" today. The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from
    it. Accepted when the season, killed at 100 random moments, always ends EQUAL and never reads a finished month
    again.
-2. **Private and cloud storage:** `s3://` and `gs://` with credentials, for reading and writing; Parquet from lists of
-   paths, globs and nested folders, also with columns that differ.
+2. **Private and cloud storage.** Built: `read_parquet` of an object or a folder in an S3 bucket, with the
+   credentials of the process's environment. Left: writing to a bucket; `gs://`; Parquet from lists of paths, globs and
+   nested folders, also with columns that differ.
 3. **Streams that do not end.** First a source whose list grows, accepted when the season, fed scene by scene, ends
    EQUAL. Then months and weeks that close by the scenes' time and an allowed delay, accepted when scenes in shuffled
    order give the same result and one that is too late is reported.
 4. **Results that arrive during the run.** The monthly output has the current maximum while the month is open.
-5. **Your own source and your own sink.** The engine cannot call a Python class per batch as `main` did, so this starts
-   with the question of what crosses the boundary, and how often.
+5. **Your own source and your own sink.** Built: an archive of GeoTIFFs of your own, as an `ImageSource`. Left: formats
+   of your own. The engine cannot call a Python class per batch as `main` did, so this starts with the question of what
+   crosses the boundary, and how often.
 6. **Several machines, none of them special.** A run on several processes is built; `DESIGN.md`, "A run on several
    processes", says how, and why a process that waits for memory cannot block the others.
 
@@ -123,18 +127,29 @@ this step for a later session, and took up item 6 on 2026-12-30. Nobody builds t
    in one process; the metrics of placement, of partitions and of waits for credit.
 
    Left:
-   - **"None of them special."** The calling process plans, writes every output and ends the run. `DESIGN.md`, "What
+   - **"None of them special."** The calling process brings the plan, writes every output and ends the run. `DESIGN.md`, "What
      attaches later", has a row for what removes each of the three.
    - **A run that outlives a lost process, and state that can be divided anew among more instances.** Both need saved
      state, which is item 1.
-   - **The benchmarks of scaling out on several machines.** `benchmarks/cluster/` measures what pods with one CPU
-     each gain, on a kind cluster whose nodes share one machine. What a second machine gains needs one, because the
-     processes of one machine share its caches and its disk.
-   - **Found in review and left as it is,** because each fails with a message or costs memory, and none gives a
-     wrong output:
+   - **Left of the requests to a store,** which a run on many pods at one store meets first:
+     - The limit of 96 open requests is each process's, so a run keeps up to 96 open for each of its pods, and
+       nothing lowers that when the store answers that it is sent too much.
+     - A request that is told to slow down waits by itself. The other requests of its process and of the other pods
+       go on as before.
+     - An answer that brings a few bytes every 20 seconds is never given up.
+     - The request for the credentials of a role has no limit of its own. One that gets no answer fails the run only
+       after about 170 seconds.
+     - Opening a Zarr group waits for the answer for one coordinate after the other.
+   - **Left of the cache that the processes share.**
+     - Its memory is taken from the readers, which wait for memory in `satellite-images`.
+     - An image that many items name is read by every process that has one of the items.
+     - The calling process keeps the footers of Parquet files in its cache. Where they are more than fits, it reads them
+       again for the processes that ask.
+     - If the connection between two caches is lost while they plan, and an image is replaced at that moment, the two can
+       read different versions of it, and the run does not notice.
+   - **Found in review and left as it is,** because each fails with a message or costs memory or time, and none
+     gives a wrong output:
      - A daemon that no process sends anything still sets aside 64 MiB for what the others send.
-     - A daemon whose caller is suspended, as by Ctrl-Z or `docker pause`, puts a heartbeat in line every half
-       second, and nothing limits the line.
      - Compressing an array in a daemon holds the cells and their compressed copy together for a moment, and the
        copy is not counted. The constants of a plan are copied once for every daemon when the jobs are sent.
      - A sum of 64-bit integers whose parts do not fit while the whole does is refused, and how the splits are
@@ -146,6 +161,19 @@ this step for a later session, and took up item 6 on 2026-12-30. Nobody builds t
        has been waiting for room there for more than five seconds.
      - A job larger than the buffers of a connection that carries less than 1 MiB in 30 seconds is given up as if
        the connection stood still.
+     - The connections between the processes of a run are made anew for every run, two for every two processes,
+       so their number grows with the square of the processes. `DESIGN.md`, "A run on several processes", says why.
+     - A daemon takes any number of peers that have not proved the secret, each for up to 12 seconds, so whoever
+       reaches its port can use up its file descriptors. A limit on them would fail the dial of a real caller after
+       10 seconds while such peers hold the places, unless a peer gets less time for its proof or a dial tries TLS
+       and the handshake again.
+     - The port at which the daemons dial each other is always picked by the system, so a firewall or a
+       NetworkPolicy cannot name it.
+     - A daemon counts the peers that it turns away, as one with another secret, and nothing reads the count: a
+       daemon prints nothing about a connection.
+     - A calling process whose threads of the net run while the rest of it does nothing holds its daemons without
+       a limit of time: only one that writes nothing for 30 seconds loses them. A caller that is refused meanwhile
+       is not told which run has the daemon.
 7. **The same digits in every run,** which needs splits folded in a fixed order.
 8. **Metrics of your own,** as counts of what an expression selects, since no code of yours runs in the engine.
 9. **Figures that show what holds a run up.** `main` showed how long each operator waited, and when Python held up its
@@ -177,8 +205,8 @@ the operators, and whether it is worth that.
 on the branch `moonshot` is a start for the latter; a probe with such a table took 2.5 thread-ns a row.
 
 The first prototype, on `moonshot`, had more that is undecided: skipping what a filter rules out; Zarr format 2,
-Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window, with
-other compressions and types and with masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
+Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window and with
+masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
 
 Five patterns of `main` are gone for good, because no Python runs on the data and a row is one cell: a Python function
 per batch and per row, operators and state of your own, calls to outside services, and images or embeddings as cells.
@@ -189,8 +217,6 @@ Only what a report shows to be the largest cost is worth a change, one at a time
 
 - The reader pays for all decoded blocks of a split, though few of them are in memory at once. At a small limit this
   leaves threads idle.
-- The buffers that go to owners: keeping 64 MiB of freed ones instead of 16 took the season's bench from 1.058 to 1.044
-  times the loop, in one run.
 - Expressions that are a plain column still go through the strips.
 
 ## Working in several checkouts

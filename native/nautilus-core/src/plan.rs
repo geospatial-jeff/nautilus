@@ -9,7 +9,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 2,
 //!   "nodes": [
 //!     {"read_parquet": {"path": "/data/input"}},
 //!     {"group_by": {"input": 0, "keys": ["key"], "aggregates": [
@@ -26,10 +26,10 @@ use arrow::array::RecordBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::physical::{Function, Labels};
-use crate::{Error, Result, ValueType};
+use crate::{Error, Result, Scalar, ValueType};
 
 /// The version that this engine reads. It rises with every change that an older reader would misunderstand.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// A whole computation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,16 +61,15 @@ pub enum Node {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         missing: Option<Literal>,
     },
-    /// One image per row of a table and per band. The other columns of the table are constant within an image.
-    ReadCog {
-        /// The [`Constant::Table`] with a row per scene.
+    /// GeoTIFFs that show the same ground, one or more per row of a table. The columns of the table that hold no
+    /// addresses are constant within an item.
+    ReadGeotiff {
+        /// The [`Constant::Table`] with a row per item.
         items: usize,
-        /// Columns of that table that hold addresses, and the names of the bands.
-        bands: Vec<String>,
-        /// The part of the image to read, in pixels of `align_to`.
+        /// The columns of pixels.
+        bands: Vec<ImageBand>,
+        /// The part of the ground to read, in pixels of the finest band. Coarser ones are repeated onto its grid.
         window: Window,
-        /// The band whose grid is the grid of the cells. Bands of lower resolution are repeated onto it.
-        align_to: String,
     },
     /// Keeps the rows for which `condition` is true.
     Filter {
@@ -133,6 +132,21 @@ pub struct AggregateCall {
     /// The type of the result, if the user set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<ValueType>,
+}
+
+/// A band of a [`Node::ReadGeotiff`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBand {
+    /// The column that it becomes.
+    pub name: String,
+    /// The column of the items with the addresses of its images. Several bands may name the same one.
+    pub image: String,
+    /// Which sample of a pixel it is, counted from 1.
+    pub sample: u16,
+    /// A stored value that means missing, beside the nodata value of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Literal>,
 }
 
 /// A rectangle of an image in pixels.
@@ -256,6 +270,16 @@ impl PartialEq for Literal {
     }
 }
 
+impl From<Literal> for Scalar {
+    fn from(literal: Literal) -> Scalar {
+        match literal {
+            Literal::Bool(value) => Scalar::Bool(value),
+            Literal::Int(value) => Scalar::Int(value.into()),
+            Literal::Float(value) => Scalar::Float(value),
+        }
+    }
+}
+
 mod float {
     use std::fmt;
 
@@ -297,7 +321,7 @@ mod float {
 /// count twice.
 #[derive(Clone, Debug)]
 pub enum Constant {
-    /// For [`Node::ReadCog`].
+    /// For [`Node::ReadGeotiff`].
     Table(RecordBatch),
     /// For [`NamedRaster`].
     Raster(Arc<Labels>),
@@ -326,7 +350,7 @@ impl Node {
     /// The node that this one works on; `None` for a source.
     pub fn input(&self) -> Option<usize> {
         match self {
-            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadCog { .. } => None,
+            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => None,
             Node::Filter { input, .. } | Node::Select { input, .. } | Node::GroupBy { input, .. } => Some(*input),
         }
     }

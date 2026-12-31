@@ -15,8 +15,11 @@
 //! and looks at no mark, so a keeper whose group closes with nothing in it still sends a part that says so
 //! ([`Payload::NoState`]). A part too few or one too many fails the run.
 //!
+//! **Every owner hears of every block of its group, also of one of which the filter keeps no cell.** Its owner still
+//! gets a cell of it, a dropped one: the block has to be in the result, with counts of 0.
+//!
 //! The operators also record what the runtime cannot see from the payloads (`Out::recorder`). The scan counts per strip
-//! what a filter keeps, while the strip's mask is in the first cache, and adds it up once per split. Nobody counts it
+//! what a filter keeps, while the strip's mask is in the first cache, and adds it up once per block. Nobody counts it
 //! again: a piece that goes to an owner carries the number.
 
 mod collect;
@@ -299,24 +302,24 @@ enum Use {
     PassOn(Pixels, usize),
 }
 
-/// Decodes a split, evaluates the expressions of all outputs, and folds or passes on their cells.
+/// Decodes a block, evaluates the expressions of all outputs, and folds or passes on their cells.
 struct Scan {
     decoder: Box<dyn Decoder>,
     program: Box<dyn Program>,
     uses: Vec<Use>,
-    /// Per output, what its filter has kept of the split in work.
+    /// Per output, what its filter has kept of the block in work.
     kept: Vec<u64>,
 }
 
 impl Operator for Scan {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
-        let Payload::Split(fetched) = payload else { return Err(unexpected("scan")) };
+        let Payload::Block(fetched) = payload else { return Err(unexpected("scan")) };
         let Scan { decoder, program, uses, kept } = self;
         let recorder = out.recorder();
         kept.clear();
         kept.resize(uses.len(), 0);
         let mut cells = 0;
-        let decoded = decoder.decode(&fetched.split, &fetched.bytes, &mut |chunk| {
+        let decoded = decoder.decode(&fetched.split, fetched.index, &fetched.bytes, &mut |chunk| {
             cells += chunk.shape.cells() as u64;
             program.run(chunk, &mut |output, strip| {
                 let rows = if recorder.is_some() { strip.kept() } else { 0 };
@@ -361,8 +364,8 @@ impl Scan {
     }
 }
 
-/// The most cells of a piece that goes to an owner. No column of a piece reaches 1 MiB, from which on the allocator
-/// gives freed memory back and maps it anew each time: with whole tiles the season took 4% more thread time.
+/// The most cells of a piece that goes to an owner. No column of a piece reaches 1 MiB, from which on a freed block
+/// is not always kept for its next use: when none was, the season took 4% more thread time with whole tiles.
 const PIECE_CELLS: usize = 64 * STRIP_CELLS;
 
 /// Strips put together to a piece of a chunk. The filter and the mask of every column stay apart, because only the
@@ -411,9 +414,8 @@ impl Pixels {
         let Pixels { mut selected, mut columns, rows } = std::mem::take(self);
         let mut shape = of.shape;
         shape[along] = (cells / step) as u32;
-        // Clouds cover whole pieces: the filter drops every cell of a quarter of the season's. One cell of such a piece
-        // still goes to the owner. If none did, a block that is dropped whole would be absent from the result, where
-        // it has to be there with counts of 0.
+        // One cell of a piece of which the filter drops every cell still goes to the owner, who has to hear of every block
+        // (see the top of this file).
         if let Some(kept) = selected.as_mut().filter(|kept| !kept.contains(&1)) {
             shape = Shape::ones(shape.len());
             kept.truncate(1);
