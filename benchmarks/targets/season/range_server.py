@@ -1,9 +1,8 @@
-"""Serve the season's files the way an object store does: ranged GETs, each with a fixed delay.
+"""Serve the season's files on 127.0.0.1 the way an object store does: ranged GETs, each with a fixed delay.
 
-    range_server.py MIRROR DELAY_MS [HOST:PORT]
+    range_server.py MIRROR DELAY_MS
 
-listens on a free port of 127.0.0.1, or at ``HOST:PORT`` for programs on other machines, and prints its address
-as JSON. A file is at /sentinel-cogs/<key>, the path-style address an S3 client with a
+prints its address as JSON. A file is at /sentinel-cogs/<key>, the path-style address an S3 client with a
 custom endpoint uses. As in S3, a request for several ranges at once is answered with the whole file, and a
 missing file with 404. Listing is not supported. /_report returns the counters.
 
@@ -206,8 +205,7 @@ async def serve(server: RangeServer, listener: socket.socket) -> None:
 
 def main() -> None:
     root, delay = pathlib.Path(sys.argv[1]), float(sys.argv[2]) / 1000
-    host, _, port = (sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1:0").rpartition(":")
-    listener = socket.create_server((host, int(port)))
+    listener = socket.create_server(("127.0.0.1", 0))
     listener.setblocking(False)
     counters = Counters()
 
@@ -219,7 +217,7 @@ def main() -> None:
     for other in others:
         other.start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
-    print(json.dumps({"base_url": f"http://{host}:{listener.getsockname()[1]}"}), flush=True)
+    print(json.dumps({"base_url": f"http://127.0.0.1:{listener.getsockname()[1]}"}), flush=True)
     process(0)
 
 

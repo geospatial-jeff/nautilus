@@ -1,0 +1,90 @@
+# Settings of the chart kube-prometheus-stack that differ from its defaults. The chart installs Prometheus and the
+# operator that configures it, node-exporter on every node (what the machine does) and kube-state-metrics (what
+# the cluster has).
+
+# Nobody is on call for a test cluster and nobody looks at dashboards of it: what it recorded is asked for with
+# `make query`. So nothing sends alerts, no rule is evaluated, and Grafana is not installed.
+alertmanager:
+  enabled: false
+defaultRules:
+  create: false
+grafana:
+  enabled: false
+
+# EKS runs the first three itself and lets nobody scrape them, and kube-proxy answers only on the loopback
+# address of its node. Left on, each is a target that is down for ever and an alert that fires for ever.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+kubelet:
+  serviceMonitor:
+    # The chart's list without its first entry, which drops three figures of a container: the seconds it was held
+    # back at its CPU limit, and its CPU time inside the kernel and outside of it. A pod of the tests has a limit
+    # of one CPU, and these say whether it was at the limit and on what it spent the CPU.
+    cAdvisorMetricRelabelings:
+      - sourceLabels: [__name__]
+        action: drop
+        regex: container_cpu_load_average_10s
+      - sourceLabels: [__name__]
+        action: drop
+        regex: container_fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)
+      - sourceLabels: [__name__]
+        action: drop
+        regex: container_memory_mapped_file
+      - sourceLabels: [__name__]
+        action: drop
+        regex: container_(file_descriptors|tasks_state|threads_max)
+      - sourceLabels: [__name__, scope]
+        action: drop
+        regex: container_memory_failures_total;hierarchy
+      - sourceLabels: [__name__, interface]
+        action: drop
+        regex: container_network_.*;(cali|cilium|cni|lxc|nodelocaldns|tunl).*
+      - sourceLabels: [__name__]
+        action: drop
+        regex: container_spec.*
+      - sourceLabels: [id, pod]
+        action: drop
+        regex: .+;
+
+# The node of Prometheus, which only the pods that name it and its taint may use: see
+# `aws_eks_node_group.monitoring`. node-exporter is the one part that runs on every node.
+prometheusOperator:
+  nodeSelector: &node
+    role: monitoring
+  tolerations: &tolerations
+    - key: role
+      value: monitoring
+      effect: NoSchedule
+  admissionWebhooks:
+    patch:
+      nodeSelector: *node
+      tolerations: *tolerations
+
+kube-state-metrics:
+  nodeSelector: *node
+  tolerations: *tolerations
+
+prometheus-node-exporter:
+  extraArgs:
+    # What the network card of a node counts, which node-exporter leaves out by default. Only the counts of
+    # packets that AWS dropped because the node was over an allowance of its instance type: bytes in or out,
+    # packets, tracked connections, and packets to the services at link-local addresses, of which the name server
+    # of the network is one. A run that waited for the network while none of these rose was not held back by the
+    # instance type.
+    - --collector.ethtool
+    - --collector.ethtool.metrics-include=.*allowance_exceeded
+
+prometheus:
+  prometheusSpec:
+    nodeSelector: *node
+    tolerations: *tolerations
+    # Prometheus has no volume, so it records on the disk of its node, and what it recorded goes with the node. 10
+    # days are the chart's default; the size keeps the disk of 30 GB from filling.
+    retentionSize: 10GB

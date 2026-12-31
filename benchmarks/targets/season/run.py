@@ -21,6 +21,7 @@ from typing import Any
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 import compare
+import job as jobs
 import measure
 
 FOLDER = pathlib.Path(__file__).resolve().parent
@@ -42,11 +43,11 @@ class Season:
         self.delay_ms = delay_ms
         self.memory_limit = memory_limit
         described = json.loads(self.manifest.read_text())
-        self.keys = [band["key"] for s in described["scenes"] for band in s["bands"].values()]
-        self.months = sorted({scene["month"] for scene in described["scenes"]})
+        scenes = [jobs.scene_of(scene["id"]) for scene in described["scenes"]]
+        self.keys = [key for scene in scenes for key in scene.keys.values()]
+        self.months = sorted({scene.month for scene in scenes})
         height, width = (described["window_10m"][name] for name in ("height", "width"))
-        # Pixels of red and nir, and a quarter as many of scl.
-        self.cells = len(described["scenes"]) * height * width * 9 // 4
+        self.cells = len(self.keys) * height * width
 
     def _covered(self) -> Iterator[tuple[pathlib.Path, int, int]]:
         coverage = json.loads((self.data / "mirror" / "coverage.json").read_text())

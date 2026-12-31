@@ -1,11 +1,12 @@
 """Run one cluster test once in this pod and print one JSON line about it: ``job.py FOLDER TEST [HOST:PORT ...]``.
 
-This pod divides the run among itself and the daemons that are named, which must find the input that this pod
-finds. Without a daemon it does the run alone.
+This pod divides the run among itself and the daemons that are named, which must reach the input under the address
+at which this pod reaches it. Without a daemon it does the run alone.
 
-``seconds`` is the run alone: importing nautilus and comparing the result are not in it, and :func:`sums` and
-:func:`satellite` say where it starts and ends. ``difference`` is ``null`` if the result is the expected one, and
-names the first difference otherwise. ``telemetry`` is what nautilus recorded of each process (:func:`facts`).
+``seconds`` is the run alone: importing nautilus and comparing the result are not in it, and :func:`trip_records` and
+:func:`satellite` say where it starts and ends. ``timeline`` is when the run reached each of its points in those
+seconds (:func:`timeline`). ``difference`` is ``null`` if the result is the expected one, and names the first
+difference otherwise. ``telemetry`` is what nautilus recorded of each process (:func:`facts`).
 """
 
 from __future__ import annotations
@@ -14,85 +15,97 @@ import contextlib
 import io
 import json
 import os
-import pathlib
 import shutil
 import sys
 import time
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
-
 import nautilus as nt
-from nautilus import col
 
 #: Of the process that calls. The daemons get theirs from their ``args`` in ``pods.yaml``, and a pod with more
 #: threads is dealt more of a run: keep the two the same.
 THREADS, MEMORY = 1, "1500MB"
-#: The test whose job is the program of ``benchmarks/targets/season``, and where the pod ``images`` serves its
-#: files.
-SATELLITE, IMAGES = "satellite-images", "http://images:8000/sentinel-cogs"
+#: The test whose job is the program of ``benchmarks/targets/season``.
+SATELLITE = "satellite-images"
 
 #: The counters of a report that a record keeps for each process, the name it has there, and what divides it.
 _COUNTERS = {
+    "run.wall_micros": ("wall_seconds", 1e6),
     "memory.wait_micros": ("memory_wait_seconds", 1e6),
     "transport.bytes_sent": ("bytes_sent", 1),
     "transport.bytes_received": ("bytes_received", 1),
+    "process.cpu_user_micros": ("cpu_user_seconds", 1e6),
+    "process.cpu_kernel_micros": ("cpu_kernel_seconds", 1e6),
+    "process.cpu_throttled_micros": ("cpu_throttled_seconds", 1e6),
+    "io.bytes_read": ("bytes_read", 1),
+    "io.requests": ("requests", 1),
+    "io.requests_repeated": ("requests_repeated", 1),
+    "io.connections": ("connections", 1),
+    "io.lookups": ("lookups", 1),
+    "cache.gets": ("cache_gets", 1),
+    "cache.hits": ("cache_hits", 1),
+    "cache.peer_loads": ("cache_peer_loads", 1),
+    "cache.peer_errors": ("cache_peer_errors", 1),
+    "cache.peer_bytes": ("cache_peer_bytes", 1),
+}
+#: The counters that a record keeps by the value of their label, and the name they have there.
+_BY_LABEL = {"run.plan_micros": "plan_seconds", "runtime.idle_micros": "idle_seconds"}
+#: The same for the largest value of a gauge and of a histogram.
+_LARGEST = {
+    "io.in_flight": ("requests_open", 1),
+    "io.request_micros": ("longest_request_seconds", 1e6),
+    "io.lookup_micros": ("longest_lookup_seconds", 1e6),
 }
 
 
 def main() -> None:
     folder, test, daemons = sys.argv[1], sys.argv[2], sys.argv[3:]
-    run = satellite if test == SATELLITE else sums
-    seconds, differs, report = run(folder, test, daemons)
+    run = satellite if test == SATELLITE else trip_records
+    began, seconds, differs, report = run(folder, test, daemons)
     record = {
         "test": test,
         "pods": 1 + len(daemons),
         "seconds": round(seconds, 4),
+        "timeline": timeline(report, began, seconds),
         "difference": differs,
         "telemetry": facts(report),
     }
     print(json.dumps(record), flush=True)
 
 
-def sums(folder: str, test: str, daemons: list[str]) -> tuple[float, str | None, dict[str, Any]]:
-    """The sum and the count of ``value`` by ``key`` over the input that ``generate.py`` wrote for a test, which
-    the daemons must have under the same ``folder``. Returns the seconds from the call to the finished table, the
-    difference of the table from the expected one, and the report of the run."""
-    value = col("value")
-    totals = (
-        nt.read_parquet(f"{folder}/{test}/input")
-        .group_by("key")
-        .agg(total=value.sum(), n=value.count())
-    )
+def trip_records(
+    folder: str, test: str, daemons: list[str]
+) -> tuple[float, float, str | None, dict[str, Any]]:
+    """One of the jobs of ``trips.py``, which lies beside this file, on the trip records in the bucket. Returns
+    when the measure started, by the clock that the times of a report are of; the seconds from the address of the
+    bucket to the finished table, so listing the bucket and reading the footers of its files are in them; the
+    difference of the table from the one that ``trips.py prepare`` wrote; and the report of the run.
+    """
+    from trips import ADDRESS, JOBS, difference, read_expected
+
     registry = nt.RecorderRegistry()
     options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
     if daemons:
         named = (daemon.rpartition(":") for daemon in daemons)
         options["daemons"] = [(host, int(port)) for host, _, port in named]
-    start = time.perf_counter()
-    result = totals.collect(**options)
+    began, start = time.time(), time.perf_counter()
+    result = JOBS[test].program(nt.read_parquet(ADDRESS)).collect(**options)
     seconds = time.perf_counter() - start
-    expected = pq.read_table(f"{folder}/{test}/expected.parquet")
-    return seconds, difference(result, expected), registry.report().to_dict()
+    return began, seconds, difference(result, read_expected(test)), registry.report().to_dict()
 
 
 def satellite(
     folder: str, test: str, daemons: list[str]
-) -> tuple[float, str | None, dict[str, Any]]:
-    """The job of ``benchmarks/targets/season`` on the images that the pod ``images`` serves, with the program,
-    the manifest and the reference that ``run.py`` put in ``folder/satellite``. Returns the seconds of the
-    program's ``main``, which makes the raster of the fields, plans, runs and writes both outputs; the difference
-    of the outputs from the reference; and the report of the run."""
-    home = pathlib.Path(folder) / "satellite"
-    out = home / "out"
+) -> tuple[float, float, str | None, dict[str, Any]]:
+    """The job of ``benchmarks/targets/season`` on the images in the bucket, as ``satellite.py`` prepared it. Returns
+    what :func:`trip_records` does, where the seconds are those of the program's ``main``, which makes the raster of
+    the fields, plans, runs and writes both outputs."""
+    from satellite import ADDRESS, PROGRAMS, folders, months, variables
+
+    expected, out = folders(folder)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
-    os.environ |= {
-        "SEASON_MANIFEST": str(home / "manifest.json"),
-        "SEASON_BASE_URL": IMAGES,
-        "SEASON_OUT": str(out),
+    os.environ |= variables(ADDRESS, out) | {
         "SEASON_THREADS": str(THREADS),
         # MEMORY in bytes, which is how the program takes it.
         "SEASON_MEMORY_LIMIT": "1500000000",
@@ -100,50 +113,74 @@ def satellite(
     }
     if daemons:
         os.environ["SEASON_DAEMONS"] = ",".join(daemons)
-    # Neither is in the image: `run.py` copied them to this pod, with the numpy and zarr that they import.
-    sys.path.insert(0, str(home / "program"))
+    # First, because the program has a module `job` of its own.
+    sys.path.insert(0, str(PROGRAMS))
     import compare
     import engine_job
 
     printed = io.StringIO()
-    start = time.perf_counter()
+    began, start = time.time(), time.perf_counter()
     with contextlib.redirect_stdout(printed):
         engine_job.main()
     seconds = time.perf_counter() - start
-    scenes = json.loads((home / "manifest.json").read_text())["scenes"]
-    differs = compare.difference(out, home / "reference", sorted({s["month"] for s in scenes}))
+    differs = compare.difference(out, expected, months())
     shutil.rmtree(out)
-    return seconds, differs, json.loads(printed.getvalue())
+    return began, seconds, differs, json.loads(printed.getvalue())
 
 
-def difference(result: pa.Table, expected: pa.Table) -> str | None:
-    """The first difference between a result and the expected one, or ``None``. The rows of a result may be in
-    any order; the expected ones are sorted by key."""
-    if set(result.column_names) != set(expected.column_names):
-        return f"columns {result.column_names}, expected {expected.column_names}"
-    if result.num_rows != expected.num_rows:
-        return f"{result.num_rows} rows, expected {expected.num_rows}"
-    result = result.sort_by("key")
-    for name in expected.column_names:
-        want = expected[name].combine_chunks()
-        got = result[name].combine_chunks().cast(want.type)
-        # A null differs too: no expected value is null, and without this a null would be passed over.
-        differs = pc.index(pc.fill_null(pc.equal(got, want), False), pa.scalar(False)).as_py()
-        if differs >= 0:
-            return f"{name} of key {expected['key'][differs]}: {got[differs]}, expected {want[differs]}"
-    return None
+def timeline(report: dict[str, Any], began: float, seconds: float) -> dict[str, float]:
+    """When the run reached each point, in seconds from the start of the measure. The times of a daemon are by the
+    clock of its pod, so they are as exact as the clocks of the nodes agree.
+
+    - ``began``: nautilus started the run in this pod. Before it the program is made.
+    - ``planned``: the last pod had its part of the plan and started its stages.
+    - ``committed``: the last output was complete, which is when the work of the run is done.
+    - ``ended``: this pod's stages had ended and it had let go of what they held.
+    - ``returned``: the measure ends. Since ``ended`` every daemon has said that it is finished, and the
+      connections to them are closed.
+
+    A point is left out if the report has no event of it.
+    """
+
+    def at(micros: float) -> float:
+        return round(micros / 1e6 - began, 3)
+
+    def last(name: str) -> dict[str, float]:
+        times = [event["at_micros"] for event in report["events"] if event["name"] == name]
+        return {name.split(".")[1]: at(max(times))} if times else {}
+
+    meta = report["meta"]
+    return {
+        "began": at(meta["started_at_micros"]),
+        **last("run.planned"),
+        **last("output.committed"),
+        "ended": at(meta["ended_at_micros"]),
+        "returned": round(seconds, 3),
+    }
 
 
 def facts(report: dict[str, Any]) -> list[dict[str, Any]]:
     """What the report of a run says of each of its processes, in seconds and bytes:
 
-    - ``plan_seconds``: from the start of the run in that process until its stages start. For this pod it
-      includes dialing the daemons and waiting until they are ready.
-    - ``splits`` and ``rows_in``: its share, the splits it was dealt and the rows it decoded.
-    - ``busy_seconds``: per stage, the time its thread spent in it, without reading the files.
-    - ``read_seconds``: the time its thread spent reading the files.
+    - ``wall_seconds``: the run in that process. ``plan_seconds`` until its stages start and, with one thread,
+      ``busy_seconds``, ``read_seconds`` and ``idle_seconds`` together are nearly all of it.
+    - ``plan_seconds`` and ``idle_seconds``: by the values that the catalog gives for ``run.plan_micros`` and
+      ``runtime.idle_micros``.
+    - ``splits`` and ``rows_in``: its share, the splits it was dealt and the rows in them.
+    - ``busy_seconds``: per stage, the time its thread spent in it, without reading local files.
+    - ``read_seconds``: the time its thread spent reading local files.
+    - ``cpu_user_seconds``, ``cpu_kernel_seconds`` and ``cpu_throttled_seconds``: the CPU time of all its
+      threads in its own code and in the kernel, and how long its container was held back at its CPU limit.
+      ``busy_seconds`` is the wall time of one thread in the stages; these also have the threads that take in
+      what a store answers.
     - ``memory_wait_seconds``: how long its reader held a split back for memory.
     - ``bytes_sent`` and ``bytes_received``: what crossed to and from the other processes.
+    - ``requests``, ``requests_repeated``, ``requests_open`` and ``longest_request_seconds``: the requests it sent
+      to a store or a server, how many of them it had to send again, the most that were open at once, which is
+      also the most connections it needed, and the longest that one took.
+    - ``connections``: the connections it opened for them. The others it had from the run before.
+    - ``lookups`` and ``longest_lookup_seconds``: how often it asked for the addresses of a server's name, and the
+      longest that an answer took. A lookup that had not ended when the run did is counted and not timed.
     """
     processes: dict[str, dict[str, Any]] = {}
 
@@ -161,16 +198,21 @@ def facts(report: dict[str, Any]) -> list[dict[str, Any]]:
             process["rows_in"] += row["rows_in_total"]
     for event in report["events"]:
         if event["name"] == "run.planned":
-            fields = event["fields"]
-            of(event["node"]).update(
-                plan_seconds=fields["plan_micros"] / 1e6, splits=fields["splits"]
-            )
+            of(event["node"])["splits"] = event["fields"]["splits"]
     for row in report["operators"]:
         process = of(row["node"])
         for counter in row["counters"]:
             if counter["name"] in _COUNTERS:
                 name, per = _COUNTERS[counter["name"]]
                 process[name] = round(process.get(name, 0) + counter["value"] / per, 3)
+            elif counter["name"] in _BY_LABEL:
+                (label,) = counter["labels"].values()
+                parts = process.setdefault(_BY_LABEL[counter["name"]], {})
+                parts[label] = round(counter["value"] / 1e6, 3)
+        for measure in (*row["gauges"], *row["histograms"]):
+            if measure["name"] in _LARGEST:
+                name, per = _LARGEST[measure["name"]]
+                process[name] = round(max(process.get(name, 0), measure["max"] / per), 3)
     return list(processes.values())
 
 

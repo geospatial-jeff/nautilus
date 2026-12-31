@@ -1,57 +1,78 @@
 # The cluster tests
 
-Four tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job, the sum and the
-count of `value` by `key` over a folder of Parquet files, on one pod and then divided among two, three and four
-pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so the time on one pod divided by N
-is what a divided run would take if dividing it cost nothing. Every result is compared with the one that pyarrow
-computes from the same files, and a run with another result fails.
+Five tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
+divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
+the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
+compared with an expected one, and a run with another result fails.
 
-The tests differ only in their input:
+The input of every test is in one S3 bucket, in the region of the cluster. No pod has it on a disk of its own:
+the pods read it from the bucket, as the machines of a job in production do, each byte once in a run. The three daemons
+keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a test ask the bucket for less. The first
+call of `run.py` has the calling pod copy the input to the bucket from the servers that publish it.
 
-| Test | Input | What it shows |
+## The four tests on trip records
+
+Their input is every trip of Uber and Lyft in New York City in 2024, as the city's Taxi and Limousine Commission
+publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Parquet files, one per month, with
+239,470,448 trips, 24 columns and 5.8 GB. A run reads them as `nt.read_parquet("s3://BUCKET/fhvhv-2024")`: each pod is dealt some of the
+236 row groups of the files, and asks the store for the columns of its job in them.
+
+| Test | The job | What it reads |
 |---|---|---|
-| `few-keys` | 4.8 billion rows with 1,000 keys in no order | What dividing a run costs by itself. The sums and counts of 1,000 keys are 16 KB, so the pods have almost nothing to send each other, and what a divided run takes beyond its share is the planning that every pod repeats and the start of the run. |
-| `many-keys` | 2.9 billion rows with 32,768 keys in no order, every key in every file | Sending and adding up. Every pod has a sum and a count for every key and sends them to one pod, which adds them to its own. |
-| `sorted-keys` | 2.8 billion rows with 524,288 keys, which rise along the files | Pods whose keys do not overlap. A pod is dealt row groups that follow each other, so nearly every key is in the rows of one pod only, and the result is right only if the other pods add nothing to it. |
-| `uneven-splits` | 5.1 billion rows with 1,000 keys: 4,608 row groups of 1,048,576 rows, then 4,608 of 65,536 | Whether the run is dealt by what there is to read. Nautilus deals row groups, which it calls splits, and each pod should get as many rows as the next. Dealt by the number of splits, two of four pods would get only large ones, 47% of the rows each, and four pods would be about twice as fast as one. |
+| `zone-revenue` | For every pickup zone: the trips, and the sums of the fares, the tips, the drivers' pay and the miles. | 5 columns, 1.67 GB |
+| `trip-minutes` | For every length of a trip in whole minutes: the trips, and the sums of the miles and the fares. | 3 columns, 1.27 GB |
+| `airport-pickups` | Of the trips that start at Newark, Kennedy or LaGuardia airport, for every zone they end in: the trips, and the mean fare, miles and minutes. | 5 columns, 1.79 GB |
+| `congestion-surcharge` | Of the trips that paid the state's congestion surcharge, for every pickup zone: the trips, and the sums of the surcharge and the fares. | 3 columns, 0.73 GB |
 
-A fifth test, `satellite-images`, is another job: that of `benchmarks/targets/season/` at its scale S, the largest
-NDVI of every pixel in each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes of
-6,144 x 6,144 pixels. The pods read the images over HTTP from a pod of their own, which waits 25 ms before each
-answer as a distant object store would. The calling pod writes both outputs, so what the other pods computed
-crosses to it: 232 MB on four pods. The outputs are compared with the reference of that job.
+`trips.py` has the four programs. The expected result of each is what pyarrow computes from the same bucket, and it
+is kept in the bucket beside the records.
+
+The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
+with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
+sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
+reading cost, and not what sending many rows between pods costs, which `satellite-images` shows. Nautilus cannot
+yet run the other jobs that such records are used for, such as writing out the trips that a filter keeps or
+counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
+
+## The test on satellite images
+
+`satellite-images` is the job of `benchmarks/targets/season/` at its scale S: the largest NDVI of every pixel in
+each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes, of which it reads a window of
+6,144 x 6,144 pixels. `scenes.json` names the scenes. Of each the job needs two images, red and near infrared, which
+makes 26 files and 4.4 GB in the public bucket `sentinel-cogs`. The calling pod writes both outputs, so what the other
+pods computed crosses to it. The expected result is what rasterio and numpy compute from the public files, and it is
+kept in the bucket beside the images.
 
 ## Run them
 
-You need `kubectl`, Python (`run.py` uses only the standard library), and a cluster that has the nautilus image
-on its nodes and room for four pods with one CPU and 2 GiB each. On a kind cluster:
+On EKS, `infra/eks/` makes the cluster, the bucket and a repository for the image, and its Makefile builds the image,
+pushes it and calls `run.py`:
 
 ```sh
-docker build -t nautilus:tests .
-kind load docker-image nautilus:tests --name NAME
-python benchmarks/cluster/run.py --context kind-NAME > results.jsonl
+make -C infra/eks up        # once
+make -C infra/eks expected  # once: the expected result of satellite-images, which needs the development environment
+make -C infra/eks           # build, push and run the tests
 ```
 
-For another cluster, push the image to a registry that its nodes pull from, and name it with `--image`.
-
-`run.py` makes the namespace `nautilus-tests` with the four pods and the secret that they share. The first time
-it also writes the inputs in every pod, 0.7 GB each, which takes under a minute. Then it runs every test on 1, 2,
-3 and 4 pods, three times each, which takes about seven minutes; `--tests`, `--pods` and `--runs` choose fewer.
-
-`satellite-images` runs only if `--images` names the folder `s2` with the files of its job, which are not in the
-repository; `benchmarks/targets/README.md` says what the folder holds.
+On another cluster, build the nautilus image and on it the one of the tests, `benchmarks/cluster/Dockerfile`, as `ship`
+in that Makefile does, push it to a registry that the nodes pull from, and name it and the bucket:
 
 ```sh
-python benchmarks/cluster/run.py --context kind-NAME --images $TARGETS_DATA/s2
+TESTS_STORE=s3://BUCKET python benchmarks/cluster/satellite.py expected   # once
+python benchmarks/cluster/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
 ```
 
-For it `run.py` also makes the pod `images` and copies 1.2 GB of images to it. In the calling pod it installs
-numpy and zarr with pip, which the program of the job and the comparison import, so that pod must reach a package
-index. `--tests satellite-images` runs this test alone, in about two minutes.
+The cluster must let the pods of the namespace `nautilus-tests` read and write the bucket, and have room for four pods
+with one CPU and 2 GiB each. `run.py` needs `kubectl` and only the standard library of Python. The calling pod must
+reach the two publishers, `d37ci6vzurychx.cloudfront.net` and `sentinel-cogs.s3.us-west-2.amazonaws.com`.
 
-The pods stay for the next call, and they keep the image they started from. `kubectl delete namespace
-nautilus-tests` removes them and their inputs: do that before you run an image that you built again under the
-same name.
+`run.py` makes the namespace with the four pods and the secret that they share. Then every test runs on 1, 2, 3 and 4
+pods, three times each; `--tests`, `--pods` and `--runs` choose fewer.
+
+The pods stay for the next call. A call with an `--image` of another name has them take it. An image that was built
+again under the same name is not taken, because the cluster sees no change: before you run one, remove the pods with
+`kubectl delete namespace nautilus-tests`. After a change to the calling pod in `pods.yaml`, which Kubernetes applies
+to no pod that exists, `kubectl delete pod caller` is enough: the next call makes it again.
 
 ## Read the results
 
@@ -62,27 +83,35 @@ the pods ran, and `runs` has what `job.py` printed for each run. If a run failed
 that run said, and `seconds` is of the runs that finished. The exit status is 1 if a run failed or a result
 differed.
 
-A run has, under `telemetry`, what nautilus recorded of every pod; `facts` in `job.py` says what each number is.
-Compare the splits and rows of the pods of one run to see whether the deal was even, and take a pod's
-`busy_seconds` and `read_seconds` from `seconds` to see what the run took outside its stages. In `uneven-splits`
-on four pods, for example, the pods were dealt 1,227, 1,228, 1,227 and 5,534 splits, and each had between 1,273
-and 1,288 million rows.
+A run has three records of what happened in it:
 
-## Times on a kind cluster
+- `telemetry` is what nautilus recorded of every pod; `facts` in `job.py` says what each number is. Compare the
+  splits and rows of the pods of one run to see whether the deal was even: in `zone-revenue` on four pods, for
+  example, the pods were dealt 59, 58, 60 and 59 row groups, and each had between 59.0 and 60.4 million trips.
+- `timeline` is when the run reached each of its points, in seconds from its start; `timeline` in `job.py` names
+  the points. A run that takes longer than any of its pods worked has that time between two of them.
+- `sockets` is what the network stack of each pod counted during the run: the connections it opened and
+  accepted, those that were reset, the TCP segments it sent again, and the UDP datagrams it sent and received,
+  which in these pods are the questions to the name server and its answers. `run.py` reads them from the pod, so
+  they hold what no process counts of itself; `_SOCKETS` and `Cluster.sockets` in `run.py` say where each comes
+  from and which counts mean nothing.
 
-Seconds, the median of three runs, with the time on one pod divided by it in brackets. Measured on 2026-12-30 on a
-kind cluster whose nodes are containers in one Docker VM with 6 CPUs, on an Apple M2 Pro that other programs were
-using. The pods shared the caches of one machine, and what they sent each other never left it, so these times show
-what dividing a run costs the engine and not what a network adds. Every result was the expected one.
+`compare.py BEFORE AFTER` puts the times of two such files side by side and marks the differences that are larger
+than those between two calls on one image.
+
+## Times on EKS
+
+Seconds, the median of three runs, with the time on one pod divided by it in brackets. Measured on 2026-12-31 on
+the cluster of `infra/eks/`: `c7i-flex.large` nodes (2 vCPUs, 4 GiB, x86) in one zone of us-east-2, every pod on a
+node of its own, and the bucket in that region. Every result was the expected one.
+
+What the daemons keep saves requests and not time here: when `satellite-images` is repeated on the same four pods, the
+three daemons read nothing from the bucket, and the run takes as long as before.
 
 | Test | 1 pod | 2 pods | 3 pods | 4 pods |
 |---|---|---|---|---|
-| `few-keys` | 14.02 | 7.81 (1.80) | 5.09 (2.75) | 3.91 (3.59) |
-| `many-keys` | 15.11 | 7.64 (1.98) | 5.16 (2.93) | 3.96 (3.82) |
-| `sorted-keys` | 15.86 | 7.74 (2.05) | 5.22 (3.04) | 3.96 (4.01) |
-| `uneven-splits` | 14.93 | 8.00 (1.87) | 5.40 (2.76) | 4.17 (3.58) |
-| `satellite-images` | 7.06 | 4.34 (1.63) | 3.18 (2.22) | 2.68 (2.63) |
-
-The three runs of a test on one number of pods differed by up to 15%, which is more than any ratio here is above
-its number of pods. The first run of `satellite-images` after its images were copied was slower than that: 9.7 s
-on one pod, against 7.0 and 7.1 s for the two after it.
+| `zone-revenue` | 9.07 | 4.67 (1.94) | 3.10 (2.92) | 2.35 (3.85) |
+| `trip-minutes` | 5.94 | 3.18 (1.87) | 2.24 (2.65) | 1.70 (3.49) |
+| `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
+| `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
+| `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |

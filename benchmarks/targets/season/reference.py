@@ -12,7 +12,7 @@ import job as jobs
 import numpy as np
 import rasterio
 from rasterio.windows import Window
-from user_code import FIELD_COUNT, clear_ndvi, field_raster
+from user_code import FIELD_COUNT, field_raster, ndvi_of
 
 # The settings GDAL's documentation gives for reading COGs over HTTP: do not look for sidecar files, only
 # open .tif, join adjacent ranges into one request, and retry a failed request. Blocks beyond
@@ -39,25 +39,24 @@ def main() -> None:
     job = jobs.load()
     fields = field_raster(job.height, job.width)
     window = (job.row_off, job.col_off, job.height, job.width)
-    half = tuple(n // 2 for n in window)
     weeks: dict = {}
     for month in sorted({scene.month for scene in job.scenes}):
         maximum = np.full(fields.shape, np.nan, np.float32)
-        clear_count = np.zeros(fields.shape, np.uint16)
+        observations = np.zeros(fields.shape, np.uint16)
         for scene in (scene for scene in job.scenes if scene.month == month):
-            red, nir = (read(scene.urls[band], *window) for band in ("red", "nir"))
-            ndvi = clear_ndvi(red, nir, read(scene.urls["scl"], *half))
-            clear = ~np.isnan(ndvi)
+            red, nir = (read(job.url(scene, band), *window) for band in ("red", "nir"))
+            ndvi = ndvi_of(red, nir)
+            valid = ~np.isnan(ndvi)
             np.fmax(maximum, ndvi, out=maximum)
-            clear_count += clear
+            observations += valid
             sums = weeks.setdefault(
                 (scene.iso_year, scene.iso_week), np.zeros((2, FIELD_COUNT + 1))
             )
-            ids = fields[clear]
-            sums[0] += np.bincount(ids, weights=ndvi[clear], minlength=FIELD_COUNT + 1)
+            ids = fields[valid]
+            sums[0] += np.bincount(ids, weights=ndvi[valid], minlength=FIELD_COUNT + 1)
             sums[1] += np.bincount(ids, minlength=FIELD_COUNT + 1)
         np.save(job.out / f"ndvi_max_{month}.npy", maximum)
-        np.save(job.out / f"clear_count_{month}.npy", clear_count)
+        np.save(job.out / f"observations_{month}.npy", observations)
     jobs.write_fields(weeks, job.out)
 
 

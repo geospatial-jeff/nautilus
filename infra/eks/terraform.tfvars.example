@@ -1,0 +1,2 @@
+# Copy to terraform.tfvars, which git ignores, and name the profile of your account.
+aws_profile = "<YOUR_PROFILE>"

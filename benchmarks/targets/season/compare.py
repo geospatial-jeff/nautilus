@@ -2,12 +2,12 @@
 
 Accepted for output A, one maximum and one count per month:
 
-- ``ndvi_max_YYYY-MM.npy`` and ``clear_count_YYYY-MM.npy``
+- ``ndvi_max_YYYY-MM.npy`` and ``observations_YYYY-MM.npy``
 - the same names with ``.tif``, one band each
-- ``monthly.zarr``, a group with arrays ``ndvi_max`` and ``clear_count`` of shape (month, y, x)
+- ``monthly.zarr``, a group with arrays ``ndvi_max`` and ``observations`` of shape (month, y, x)
 
 Accepted for output B: ``field_week.parquet``, a file or a directory of files, with the rows in any order.
-Values must agree within ``TOLERANCE``; counts, NaN positions and the set of rows must agree exactly.
+Values must agree within ``TOLERANCE``; counts, the places of NaN and null, and the set of rows must agree exactly.
 """
 
 from __future__ import annotations
@@ -67,11 +67,11 @@ def field_rows(root: pathlib.Path) -> dict[str, np.ndarray]:
     if not path.exists():
         raise Different(f"no field_week.parquet in {root}")
     table = pq.read_table(path)
-    if missing := {*KEYS, "mean_ndvi", "n_clear"} - set(table.column_names):
+    if missing := {*KEYS, "mean_ndvi", "pixels"} - set(table.column_names):
         raise Different(f"field_week.parquet lacks columns {sorted(missing)}")
     table = table.take(pc.sort_indices(table, sort_keys=[(key, "ascending") for key in KEYS]))
     return {
-        name: table[name].to_numpy(zero_copy_only=False) for name in [*KEYS, "mean_ndvi", "n_clear"]
+        name: table[name].to_numpy(zero_copy_only=False) for name in [*KEYS, "mean_ndvi", "pixels"]
     }
 
 
@@ -90,13 +90,15 @@ def check_fields(got: dict, want: dict) -> None:
             f"field_week: {len(got['field_id'])} rows, expected {len(want['field_id'])}; first differing key"
             f" {row[0]}, expected {row[1]} (iso_year, iso_week, field_id)"
         )
-    gap = np.abs(got["mean_ndvi"] - want["mean_ndvi"])
-    bad = ~(gap <= TOLERANCE) | (got["n_clear"] != want["n_clear"])
+    # to_numpy has made NaN of a mean that is null.
+    a, b = got["mean_ndvi"], want["mean_ndvi"]
+    bad = (np.isnan(a) != np.isnan(b)) | (np.abs(a - b) > TOLERANCE)
+    bad |= got["pixels"] != want["pixels"]
     if bad.any():
         at = int(np.argmax(bad))
         raise Different(
-            f"field_week: {[int(want[key][at]) for key in KEYS]}: mean {got['mean_ndvi'][at]!r}, n"
-            f" {got['n_clear'][at]}, expected {want['mean_ndvi'][at]!r}, {want['n_clear'][at]}"
+            f"field_week: {[int(want[key][at]) for key in KEYS]}: mean {a[at]!r} of"
+            f" {got['pixels'][at]} pixels, expected {b[at]!r} of {want['pixels'][at]}"
             f" ({int(bad.sum())} rows differ)"
         )
 
@@ -104,7 +106,7 @@ def check_fields(got: dict, want: dict) -> None:
 def difference(output: pathlib.Path, reference: pathlib.Path, months: list[str]) -> str | None:
     """The first difference, or ``None``. ``months`` is in order."""
     try:
-        for name in ("clear_count", "ndvi_max"):
+        for name in ("observations", "ndvi_max"):
             for i, month in enumerate(months):
                 got, want = (monthly(root, name, i, months) for root in (output, reference))
                 check_array(f"{name} {month}", got, want)

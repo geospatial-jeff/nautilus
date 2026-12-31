@@ -39,10 +39,10 @@ disk.
 
 ### The season's files
 
-`generate.py` does not exist for the season, because its input is real: 5.4 GB of Sentinel-2 files of tile
+`generate.py` does not exist for the season, because its input is real: 5.7 GB of Sentinel-2 files of tile
 14TPL. `$TARGETS_DATA/s2` must hold
 
-- `manifest-S.json` (13 scenes) and `manifest-M.json` (64 scenes),
+- `manifest-S.json` (13 scenes) and `manifest-M.json` (64 scenes), of the form of `benchmarks/cluster/scenes.json`,
 - `mirror/`, the files, of which only the header and the job's window were downloaded, and
   `mirror/coverage.json`, which says which bytes those are,
 - `reference/S` and `reference/M`, which `season/run.py --scale S --write-reference` writes.
@@ -60,7 +60,7 @@ busy they were: close to four times the wall time, a run measures the server and
 - **Season:** the whole process, from its start to its exit.
 
 `rows_per_second` and `cells_per_second` divide the size of the input by the median time. The cells of the
-season are the pixels of all three bands in the window. `peak_rss_bytes` and `peak_footprint_bytes` are for
+season are the pixels of both bands in the window. `peak_rss_bytes` and `peak_footprint_bytes` are for
 the whole process, imports included; `measure.py` says how the two differ.
 
 ## What dividing a run costs
@@ -132,40 +132,41 @@ environment:
 
 | Variable | Meaning |
 |---|---|
-| `SEASON_MANIFEST` | path of the manifest: the scenes in time order, and the window in 10 m pixels |
-| `SEASON_BASE_URL` | the address to put before `/` and a band's `key` from the manifest |
+| `SEASON_MANIFEST` | path of the manifest: the ids of the scenes in time order, and the window in pixels |
+| `SEASON_BASE_URL` | the address of the bucket: what to put before `/` and the name of a file |
 | `SEASON_OUT` | an empty directory for the outputs |
 | `SEASON_MEMORY_LIMIT` | bytes; set only when the runner got `--memory-limit` |
-| `SEASON_THREADS` | threads of the process; set only by `scale_out.py` |
-| `SEASON_DAEMONS` | `host:port,...` of worker daemons to divide the run among; set only by `scale_out.py`, for a run with daemons |
+| `SEASON_THREADS` | threads of the process; set only by `scale_out.py` and the cluster tests |
+| `SEASON_DAEMONS` | `host:port,...` of worker daemons to divide the run among; set only by `scale_out.py` and the cluster tests, for a run with daemons |
 
 `job.load()` in `season/job.py` reads the first three. The program may use it, and `field_raster` from
 `season/user_code.py`, before its plan starts.
 
-For each scene it reads the window of `red` and `nir` (uint16) and of `scl` (uint8). `scl` has half the
-resolution, so its window has every number halved and one of its pixels covers 2 x 2 pixels of the others.
-An observation is clear when `scl` is 4, 5, 6, 7 or 11 and neither `red` nor `nir` is 0. Its NDVI is
-`(nir - red) / (nir + red)` on the stored values as float32. `clear_ndvi` in `season/user_code.py` is the
-definition.
+For each scene it reads the window of the bands `red` and `nir` (uint16). A pixel of a scene is an observation
+when neither band is 0 there, which is how the files store that they have no data. Clouds are not left out. The
+NDVI is `(nir - red) / (nir + red)` on the stored values as float32. `ndvi_of` in `season/user_code.py` is the
+definition, and `scene_of` in `season/job.py` has the month, the week and the files that the id of a scene stands
+for.
 
-**Output A**, for each calendar month (`month` in the manifest), of the window's shape:
+**Output A**, for each calendar month with a scene, of the window's shape:
 
-- `ndvi_max_YYYY-MM.npy`: float32, the largest NDVI of the month's clear observations, NaN without one.
-- `clear_count_YYYY-MM.npy`: any integer type, the number of clear observations, 0 without one.
+- `ndvi_max_YYYY-MM.npy`: float32, the largest NDVI of the month's observations, NaN without one.
+- `observations_YYYY-MM.npy`: any integer type, the number of observations, 0 without one.
 
-`.tif` files of the same names or one group `monthly.zarr` with the arrays `ndvi_max` and `clear_count` of
+`.tif` files of the same names or one group `monthly.zarr` with the arrays `ndvi_max` and `observations` of
 shape (month, y, x) will also do.
 
-**Output B**, `field_week.parquet`, a file or a directory of files, with the rows in any order:
+**Output B**, `field_week.parquet`, a file or a directory of files, with a row for every field in every week with a
+scene, in any order:
 
 | Column | Type | Meaning |
 |---|---|---|
-| `iso_year`, `iso_week` | integer | of the scene, from the manifest |
+| `iso_year`, `iso_week` | integer | of the date of the scene |
 | `field_id` | integer | 1 to 16,000, from `field_raster(height, width)`; its 0 is no field and gets no row |
-| `mean_ndvi` | float64 | mean over the clear pixels of all scenes of the week, not a mean of scene means |
-| `n_clear` | integer | number of those pixels; a field and week without one gets no row |
+| `mean_ndvi` | float64 | mean over the observations of all scenes of the week, not a mean of scene means; null without one |
+| `pixels` | integer | number of those observations |
 
-NDVI must be within 1e-6 of the reference. Counts, the places of NaN and the set of rows must be equal.
+NDVI must be within 1e-6 of the reference. Counts, the places of NaN and null, and the set of rows must be equal.
 
 With `--memory-limit BYTES`, `within_memory_limit` says whether both memory figures stayed below 1.1 times
 the limit. The control and the tile loop have no such setting.
