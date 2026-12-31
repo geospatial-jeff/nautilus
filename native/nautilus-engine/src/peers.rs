@@ -104,7 +104,7 @@ impl CacheLinks {
     ) -> Result<(Cache, CacheLinks)> {
         let connections = Arc::new(connections);
         let way = Way { connections: connections.clone() };
-        let cache = Cache::shared(store, kept, process, Box::new(way));
+        let cache = Cache::shared(store, kept, process, connections.len(), Box::new(way));
         let mut links = CacheLinks { connections, readers: vec![] };
         for other in (0..links.connections.len()).filter(|&other| links.connections[other].is_some()) {
             let (cache, connections) = (cache.clone(), links.connections.clone());

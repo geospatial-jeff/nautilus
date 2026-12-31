@@ -247,39 +247,6 @@ fn a_process_opens_only_the_images_of_its_own_parts() {
     }
 }
 
-/// The images of one month, so that several processes have parts of each.
-#[test]
-fn the_first_process_with_a_part_of_an_image_owns_its_header() {
-    let mut files = Files::default();
-    let constants = season(&(0..13).collect::<Vec<_>>(), &mut files);
-    let plan = Plan::from_json(&document("season").to_string()).unwrap();
-    let mut outline = Outline::open(&plan, &constants, &files).unwrap();
-    let deal = outline.deal(&[1; 4]).unwrap();
-    files.reads.lock().unwrap().clear();
-    let owners = outline.owners(&deal).unwrap();
-
-    let has = |process: usize, item: u32| {
-        let range = &deal.ranges[process];
-        deal.parts[range.start as usize..range.end as usize].iter().any(|part| part.item == item)
-    };
-    let (mut opened, mut shared) = (BTreeSet::new(), 0);
-    for process in 0..4 {
-        let outline = Outline::open_with(&plan, &constants, &files, &deal).unwrap();
-        assert_eq!(outline.owners(&deal).unwrap(), owners, "process {process}");
-        outline.plan(&files, &deal, process, 1).unwrap();
-        opened.extend(files.reads.lock().unwrap().drain(..).map(|read| read.object));
-    }
-    for object in &opened {
-        let item = object.split('/').nth(3).unwrap().parse().unwrap();
-        let first = (0..4).find(|&process| has(process, item));
-        // The calling process has opened the first image to divide the run, and owns what is not named.
-        assert_eq!(owners.get(object).copied(), if item == 0 { None } else { first }, "{object}");
-        shared += usize::from((0..4).filter(|&process| has(process, item)).count() > 1);
-    }
-    assert!(shared > 0, "no image is divided");
-    assert!(owners.keys().all(|object| opened.contains(object)));
-}
-
 /// A table without keys of the items is one group, which every process with a split has a part of.
 #[test]
 fn a_process_without_splits_takes_no_part() {

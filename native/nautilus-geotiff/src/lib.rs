@@ -473,12 +473,6 @@ impl Source for Stack {
         self.fit(&items)
     }
 
-    fn headers(&self, item: u32) -> Vec<Arc<str>> {
-        let is_of_first = |object: &Arc<str>| self.addresses.values().any(|of| of[0] == *object);
-        let of_item = self.addresses.values().map(|of| &of[item as usize]);
-        of_item.filter(|object| !is_of_first(object)).cloned().collect()
-    }
-
     fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>> {
         let bands = self.ground.wanted(wanted)?;
         let mut splits = vec![];

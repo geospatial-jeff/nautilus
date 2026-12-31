@@ -37,11 +37,12 @@ does nothing held an eight-thread native pipeline to about 70,000 batches a seco
 
 ## Reading from a distant store
 
-A process cannot begin before it has the headers of the images that it was dealt. In a run on several processes each
-header is read from the store once, by one process, and the others get it from there; with a `--cache` that is too small
-for the headers, it is read again for each that asks. Chunks are read by the process that decodes them. The worker daemons keep what they have read, up to `--cache`, so a
-second run of the same job on the same daemons asks the store for less. The calling process reads its part again,
-because its cache ends with the run. The metrics `cache.*` of the [telemetry reference](telemetry-reference.md) say how
+A process cannot begin before it has the headers of the images that it was dealt, and no run before the calling process
+has the footers of all its Parquet files. In a run on several processes each header is read from the store once, by one
+process, and the others get it from there; with a `--cache` that is too small for the headers, it is read again for each
+that asks. Chunks are read by the process that decodes them. The worker daemons keep what they have read, up to
+`--cache`, so a second run of the same job on the same daemons asks the store for less. The calling process reads its
+part again, because its cache ends with the run. The metrics `cache.*` of the [telemetry reference](telemetry-reference.md) say how
 much came from where.
 
 During the run one request brings the bytes of several neighbouring [blocks](glossary.md). Each block is decoded as

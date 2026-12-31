@@ -1,7 +1,6 @@
 //! Reading a format: what a dataset holds, how it divides into blocks, and how bytes become cells.
 
 use std::fmt::Debug;
-use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
@@ -160,12 +159,6 @@ pub trait Source: Debug + Send + Sync {
     /// open already. The default is for a source that knows all items from the start.
     fn load(&mut self, _fetch: &dyn Fetch, _items: &[u32]) -> Result<()> {
         Ok(())
-    }
-    /// The remote objects whose headers [`load`](Source::load) reads for an item, and that nobody has read in order to
-    /// make the source. One process reads them for all that have a part of the item. The default is for a source whose
-    /// headers are all read to make it.
-    fn headers(&self, _item: u32) -> Vec<Arc<str>> {
-        vec![]
     }
     /// One split per block of `parts`, in their order; the planner joins them. The items must be open.
     fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>>;

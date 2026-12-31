@@ -182,7 +182,6 @@ fn run_with_daemons(
     let (outline, deal) = attended(&cache, &mut || cancel.ask(), || {
         let mut outline = Outline::open(&plan, constants, &cache)?;
         let deal = outline.deal(&team.threads)?;
-        cache.own(outline.owners(&deal)?);
         Ok((outline, deal))
     })?;
     connections.post(&Message::Deal { deal: deal.clone(), versions: cache.versions() }.control());

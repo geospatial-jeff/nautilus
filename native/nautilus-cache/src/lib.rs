@@ -1,10 +1,11 @@
-//! A cache of byte ranges that the processes of a run share. It is groupcache with owners that follow from how the run
-//! was divided, and not from a hash.
+//! A cache of byte ranges that the processes of a run share: groupcache for headers, and for chunks a cache that each
+//! process has for itself.
 //!
 //! Whoever needs bytes, the planner or the run, asks the [`Cache`] of its own process. What is not there comes from the
 //! store, and the process that reads it keeps it. Chunks ([`Cache::start`]) are read by the process that needs them.
-//! Headers ([`Fetch::read`]) are needed by all that work on an object, so one of them owns the headers of the object
-//! ([`Cache::own`]) and gives them to the others. `DESIGN.md`, "Reading from a distant store", has the reasons.
+//! Headers ([`Fetch::read`]) are needed by all that work on an object, so one process owns the headers of the object
+//! and gives them to the others. Which one follows from a hash of the object's name. `DESIGN.md`, "Reading from a
+//! distant store", has the reasons.
 //!
 //! What must not be broken here:
 //!
@@ -30,6 +31,7 @@ mod kept;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::channel;
@@ -71,6 +73,8 @@ struct Inner {
     run: u64,
     /// The number of this process in the run.
     process: usize,
+    /// How many the run has.
+    processes: usize,
     /// `None` in a run on one process.
     peers: Option<Box<dyn Peers>>,
     state: Mutex<State>,
@@ -86,8 +90,6 @@ struct State {
     versions: HashMap<Arc<str>, Arc<str>>,
     /// What is on its way, and who waits for it.
     loads: HashMap<Key, Vec<Waiter>>,
-    /// The process that owns the headers of an object, where that is not the calling one.
-    owners: HashMap<Arc<str>, usize>,
     /// What other processes were asked for and have not answered, by the number of the ask.
     asked: HashMap<u64, Asked>,
     asks: u64,
@@ -212,21 +214,22 @@ impl Cache {
     /// The cache of the only process of a run. It keeps nothing: there is no later run, and nearly nothing is asked for
     /// twice in one.
     pub fn alone(store: Store) -> Cache {
-        Cache::new(store, Arc::new(Kept::new(0)), 0, None)
+        Cache::new(store, Arc::new(Kept::new(0)), 0, 1, None)
     }
 
-    /// The cache of process `process` of a run. `kept` is what the process keeps from run to run.
-    pub fn shared(store: Store, kept: Arc<Kept>, process: usize, peers: Box<dyn Peers>) -> Cache {
-        Cache::new(store, kept, process, Some(peers))
+    /// The cache of process `process` of a run on `processes`. `kept` is what the process keeps from run to run.
+    pub fn shared(store: Store, kept: Arc<Kept>, process: usize, processes: usize, peers: Box<dyn Peers>) -> Cache {
+        Cache::new(store, kept, process, processes, Some(peers))
     }
 
-    fn new(store: Store, kept: Arc<Kept>, process: usize, peers: Option<Box<dyn Peers>>) -> Cache {
+    fn new(store: Store, kept: Arc<Kept>, process: usize, processes: usize, peers: Option<Box<dyn Peers>>) -> Cache {
         static RUNS: AtomicU64 = AtomicU64::new(0);
         Cache(Arc::new(Inner {
             store,
             kept,
             run: RUNS.fetch_add(1, Relaxed),
             process,
+            processes,
             peers,
             state: Mutex::default(),
             serving: Mutex::default(),
@@ -276,12 +279,6 @@ impl Cache {
     /// Takes over what another process of the run knows.
     pub fn learn(&self, versions: Vec<(Arc<str>, Arc<str>)>) {
         lock(&self.0.state).versions.extend(versions);
-    }
-
-    /// Says which process owns the headers of these objects. All processes of a run must be told the same. The headers
-    /// of every other object are those of process 0, the calling one: it has read them to divide the run.
-    pub fn own(&self, owners: HashMap<Arc<str>, usize>) {
-        lock(&self.0.state).owners = owners;
     }
 
     /// Takes in what the cache of process `from` has posted. An error if it is no message of a cache; the process is
@@ -443,6 +440,13 @@ impl Inner {
         Some(Entered(self))
     }
 
+    /// The process that owns the headers of an object. Every process finds the same one.
+    fn owner(&self, object: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        object.hash(&mut hasher);
+        (hasher.finish() % self.processes as u64) as usize
+    }
+
     fn record(&self, what: impl FnOnce(&StoreRecorder)) {
         if let Some(recorder) = self.store.recorder() {
             what(recorder);
@@ -476,7 +480,7 @@ impl Inner {
                 }
                 Entry::Vacant(load) => load.insert(vec![waiter]),
             };
-            let owner = state.owners.get(&read.object).copied().unwrap_or(0);
+            let owner = self.owner(&read.object);
             if may_ask && owner != self.process && !state.lost.contains(&owner) {
                 of_others.entry(owner).or_default().push((key, read));
             } else {

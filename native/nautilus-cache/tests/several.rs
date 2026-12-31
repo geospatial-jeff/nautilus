@@ -113,17 +113,14 @@ impl Drop for Run {
 }
 
 impl Run {
-    /// The processes keep what they read in `kept`. Those in `deaf` never answer. They own the headers of `0.tif`,
-    /// `1.tif` and so on in turn, and process 0 those of all else.
-    fn start(server: &Server, kept: &[Arc<Kept>], deaf: &[usize]) -> Run {
+    /// The processes keep what they read in `kept`. Those in `deaf` never answer.
+    fn start(kept: &[Arc<Kept>], deaf: &[usize]) -> Run {
         let (to, lines): (Vec<_>, Vec<Receiver<Posted>>) = kept.iter().map(|_| channel()).unzip();
-        let cache = |(from, kept): (usize, &Arc<Kept>)| {
+        let cache = |(from, from_kept): (usize, &Arc<Kept>)| {
             let peers = Lines { from, to: to.clone() };
-            Cache::shared(Store::new(8), kept.clone(), from, Box::new(peers))
+            Cache::shared(Store::new(8), from_kept.clone(), from, kept.len(), Box::new(peers))
         };
         let caches: Vec<_> = kept.iter().enumerate().map(cache).collect();
-        let owner = |name: usize| (format!("{}/{name}.tif", server.address).into(), name % kept.len());
-        caches.iter().for_each(|cache| cache.own((0..40).map(owner).collect()));
         let read = |(process, line): (usize, Receiver<Posted>)| {
             let (cache, is_deaf) = (caches[process].clone(), deaf.contains(&process));
             std::thread::spawn(move || {
@@ -175,7 +172,7 @@ fn is_right(reads: &[ReadRange], found: &[Bytes]) -> bool {
 #[test]
 fn what_all_ask_for_at_once_is_loaded_once() {
     let server = Server::start(Duration::from_millis(20));
-    let run = Run::start(&server, &kept(4, 1 << 30), &[]);
+    let run = Run::start(&kept(4, 1 << 30), &[]);
     let reads = places(&server);
     std::thread::scope(|threads| {
         for cache in run.caches.iter().chain(&run.caches) {
@@ -194,7 +191,7 @@ fn a_later_run_finds_what_an_earlier_one_has_kept() {
     let header = [server.part("1.tif", 0..100)];
     let tiles: Vec<_> = (1..20).map(|at| server.part("1.tif", at * 16 * CELL..at * 16 * CELL + 5000)).collect();
     for round in 0..3 {
-        let run = Run::start(&server, &kept, &[]);
+        let run = Run::start(&kept, &[]);
         let cache = &run.caches[2];
         cache.read(&header).unwrap();
         // One that is told the version before it has read anything finds the header too.
@@ -206,17 +203,35 @@ fn a_later_run_finds_what_an_earlier_one_has_kept() {
     }
     // Another version of the object is another object.
     *server.version.lock().unwrap() = "2".into();
-    let run = Run::start(&server, &kept, &[]);
+    let run = Run::start(&kept, &[]);
     run.caches[2].read(&header).unwrap();
     chunks(&run.caches[2], &tiles);
     assert_eq!(server.asked().len(), 20);
+}
+
+/// So one process can ask for the headers of all files before the run is divided, and none reads them all.
+#[test]
+fn the_processes_divide_the_headers_among_them() {
+    let server = Server::start(Duration::ZERO);
+    let kept = kept(4, 1 << 30);
+    let run = Run::start(&kept, &[]);
+    let reads: Vec<_> = (0..100).map(|name| server.part(&format!("{name}.parquet"), 0..1000)).collect();
+    // The second finds with the owners what they have read for the first.
+    for cache in &run.caches[..2] {
+        assert!(is_right(&reads, &cache.read(&reads).unwrap()));
+    }
+    assert_eq!(server.asked().len(), 100);
+    for kept in &kept {
+        let headers = kept.bytes() / 1000;
+        assert!((5..=50).contains(&headers), "one process has read {headers} of 100");
+    }
 }
 
 /// No other process answers, so a chunk that one was asked for would never come.
 #[test]
 fn a_process_reads_its_chunks_itself() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(3, 1 << 30), &[0, 1, 2]);
+    let run = Run::start(&kept(3, 1 << 30), &[0, 1, 2]);
     let reads = places(&server);
     for cache in &run.caches {
         assert!(is_right(&reads, &chunks(cache, &reads)));
@@ -227,7 +242,7 @@ fn a_process_reads_its_chunks_itself() {
 #[test]
 fn an_object_that_is_replaced_during_a_run_is_an_error() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(2, 1 << 30), &[]);
+    let run = Run::start(&kept(2, 1 << 30), &[]);
     // Both processes know the version, wherever the first read went.
     run.caches[0].read(&[server.part("a.tif", 0..100)]).unwrap();
     run.caches[1].learn(run.caches[0].versions());
@@ -242,8 +257,9 @@ fn an_object_that_is_replaced_during_a_run_is_an_error() {
 #[test]
 fn a_process_that_is_lost_is_done_without() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(3, 1 << 30), &[1]);
-    let reads = places(&server);
+    let run = Run::start(&kept(3, 1 << 30), &[1]);
+    // So many that every process owns some.
+    let reads: Vec<_> = (0..60).map(|name| server.part(&format!("{name}.tif"), 0..1000)).collect();
     std::thread::scope(|threads| {
         let reading = threads.spawn(|| run.caches[0].read(&reads).unwrap());
         std::thread::sleep(Duration::from_millis(300));
@@ -260,7 +276,7 @@ fn a_process_that_is_lost_is_done_without() {
 #[test]
 fn an_error_of_the_store_is_that_of_who_asked() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(3, 1 << 30), &[]);
+    let run = Run::start(&kept(3, 1 << 30), &[]);
     for cache in &run.caches {
         let error = cache.read(&[server.part("no.tif", 0..10)]).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Io);
@@ -272,7 +288,7 @@ fn an_error_of_the_store_is_that_of_who_asked() {
 #[test]
 fn asks_beyond_the_room_wait_for_it() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(2, 0), &[]);
+    let run = Run::start(&kept(2, 0), &[]);
     let sizes = [SERVED_BYTES / 4, SERVED_BYTES * 2];
     // The room is counted by the size that a read declares, so few bytes are enough.
     let read = |at: usize| ReadRange { size: sizes[at / 2 % 2], ..server.part(&format!("{at}.tif"), 0..1000) };
@@ -289,7 +305,7 @@ fn asks_beyond_the_room_wait_for_it() {
 #[test]
 fn stop_ends_the_reads_and_close_drops_what_waits() {
     let server = Server::start(Duration::from_secs(60));
-    let run = Run::start(&server, &kept(3, 1 << 30), &[]);
+    let run = Run::start(&kept(3, 1 << 30), &[]);
     let reads = places(&server);
     std::thread::scope(|threads| {
         let reading = threads.spawn(|| run.caches[0].read(&reads).unwrap_err());
@@ -314,7 +330,7 @@ fn stop_ends_the_reads_and_close_drops_what_waits() {
 #[test]
 fn blocks_are_complete_with_the_last_of_their_reads() {
     let server = Server::start(Duration::ZERO);
-    let run = Run::start(&server, &kept(3, 1 << 30), &[]);
+    let run = Run::start(&kept(3, 1 << 30), &[]);
     let reads = places(&server);
     // The second time all of it is kept.
     for _ in 0..2 {

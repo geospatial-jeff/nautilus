@@ -1,7 +1,7 @@
 //! Parquet files as a dataset of row groups.
 //!
 //! Only the footers say how many row groups there are, what rows they have and which values. So the process that calls
-//! a run reads all of them, and gives what it has learned to the others as a [`Summary`]. Each of those reads the footer
+//! a run looks at all of them, and gives what it has learned to the others as a [`Summary`]. Each of those reads the footer
 //! of the first file, for the types of the columns, and of the files whose row groups it is given.
 
 use std::collections::BTreeSet;

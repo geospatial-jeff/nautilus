@@ -209,8 +209,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   because most items are not open yet. The calling process deals once and sends the deal to every worker daemon. A group
   whose blocks lie in two ranges is *cut* by the deal; see **Home**.
 - **Cache** — What a process keeps of the byte ranges that it reads from distant stores (`Cache`). The headers of an
-  object have an **owner**, which reads them from the store and gives them to the others: the calling process if it had
-  to read them to divide the run, and otherwise the first process of the deal that works on the object. A worker daemon keeps what it has read for later runs, up to `--cache`.
+  object have an **owner**, which reads them from the store and gives them to the others. Which process that is follows
+  from the name of the object. A worker daemon keeps what it has read for later runs, up to `--cache`.
 - **Share** — What one process of a run on several has to do: its range of the splits, where the parts
   of the groups that the deal cut go, and the groups whose home it is (`Share`).
 

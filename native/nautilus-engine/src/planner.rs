@@ -18,7 +18,6 @@
 //!
 //! A run on one process takes the same steps, with one range of parts.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -146,23 +145,6 @@ impl Outline {
             groups: self.groups(),
             files: self.files.clone(),
         })
-    }
-
-    /// The process that reads the headers of an object for all, for [`Cache::own`](nautilus_cache::Cache::own): the
-    /// first in the deal that has a part of an item in it. Every process works out the same from the same deal.
-    pub fn owners(&self, deal: &Deal) -> Result<HashMap<Arc<str>, usize>> {
-        deal.check(0, self.source.schema().items, self.grid.blocks())?;
-        let (mut owners, mut seen) = (HashMap::new(), HashSet::new());
-        for (process, range) in deal.ranges.iter().enumerate() {
-            for part in &deal.parts[range.start as usize..range.end as usize] {
-                if seen.insert(part.item) {
-                    for object in self.source.headers(part.item) {
-                        owners.entry(object).or_insert(process);
-                    }
-                }
-            }
-        }
-        Ok(owners)
     }
 
     /// Plans what process `process` has of a deal, for this many instances of the scan. Opens the items of its parts.

@@ -241,7 +241,7 @@ every process, on its range of the splits:
 that opened all of them in every process, or in one, would not start faster on more machines. What the run needs in
 order to be divided is little: the table of the items says which month an image is of, and the first image says how
 large all of them are and how their blocks lie. So the parts are dealt by estimates of their size. Each process then
-opens the items of its own parts, and refuses one that does not fit the first. For Parquet the calling process reads all
+opens the items of its own parts, and refuses one that does not fit the first. For Parquet the calling process needs all
 footers, because only they say how many row groups there are; the others get a summary and open only their own files.
 
 The price is that a deal by estimates is less even than one by the sizes in the headers, and that an image which does
@@ -333,18 +333,19 @@ headers of all its items first. Sources only describe byte ranges. The runtime f
 memory and cancellation in one place. A local file is read by the thread that decodes it, because there is no wait to
 hide.
 
-**The processes of a run share a cache of byte ranges, whose owners follow from how the run was divided.** An image has
-one header, which every process that works on the image needs, and many chunks, each of which one process needs, because
-a block is made of whole chunks. So a process reads its chunks from the store itself and keeps them. The header of an
-image is read once for all, by the first process in the deal that has a part of the image, and the others ask that
-process for it. What the calling process has read before it could divide the run, such as the header of the first image
-or the footers of Parquet files, it gives to the others. If a process cannot be reached, whoever asked it reads from the
-store.
+**The processes of a run share the headers that they read, and each reads its chunks itself.** An image or a Parquet file
+has one header, which every process that works on it needs, and many chunks, each of which one process needs, because a
+block is made of whole chunks.
 
-This is groupcache without its hash. groupcache names the owner of a key by a consistent hash, because it cannot know
-who will ask for the key. Here the deal says it before the first chunk is read, and all processes have the deal. With a
-hash, three quarters of the chunks of a run on four machines were read by one that did not need them and crossed the
-network a second time, and every one of the cluster tests took longer than without a cache.
+For headers this is groupcache: a hash of the file's name says which process owns the header. The owner reads it from the
+store and keeps it, and the others ask the owner. If it cannot be reached, whoever asked it reads from the store. The
+calling process needs the footers of all Parquet files before it can divide the run, and in this way all processes read
+them together, or have them already from an earlier run.
+
+For chunks a hash is wrong. groupcache needs it because it cannot know who will ask for a key. Here the deal says it
+before the first chunk is read. With a hash, three quarters of the chunks of a run on four machines were read by one that
+did not need them and crossed the network a second time, and every one of the cluster tests took longer than without a
+cache.
 
 - *The version is part of the key.* groupcache assumes that the value of a key never changes. An object can be replaced
   under its name, so the key has the `ETag`. A run learns it from the first answer for an object, which it always takes

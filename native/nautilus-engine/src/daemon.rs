@@ -693,7 +693,6 @@ fn plan_part(
     };
     let planned = attended(&cache, &mut must_halt, || {
         let outline = Outline::open_with(&plan, &decoded, &cache, &deal)?;
-        cache.own(outline.owners(&deal)?);
         outline.plan(&cache, &deal, job.process, limits.threads)
     });
     if let Some(halt) = halt {
