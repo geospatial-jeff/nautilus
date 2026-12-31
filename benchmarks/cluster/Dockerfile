@@ -9,5 +9,6 @@ RUN pip install --no-cache-dir numpy==2.5.0 zarr==3.5.0
 
 # The folders lie as in the repository, because the programs find each other by it.
 WORKDIR /tests
-COPY cluster/job.py cluster/trips.py cluster/satellite.py cluster/scenes.json cluster/
+COPY cluster/job.py cluster/trips.py cluster/satellite.py cluster/scenes.json \
+  cluster/monthly.py cluster/archive.json cluster/
 COPY targets/season/engine_job.py targets/season/job.py targets/season/user_code.py targets/season/compare.py targets/season/

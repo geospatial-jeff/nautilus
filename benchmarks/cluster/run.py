@@ -30,6 +30,8 @@ CALLER, DAEMONS, IMAGE, SECRET = "caller", 3, "nautilus:tests", "nautilus-cluste
 DATA, PROGRAMS = "/data", "/tests/cluster"
 #: The test on images, as ``job.py`` names it.
 SATELLITE = "satellite-images"
+#: The test on many small images, as ``monthly.py`` names it.
+MONTHLY = "monthly-means"
 #: What the network stack of a pod counts, as the files ``snmp`` and ``netstat`` of ``/proc/net`` name it, and the
 #: name it has in a record.
 _SOCKETS = {
@@ -109,9 +111,11 @@ class Cluster:
     def prepare(self, tests: list[str]) -> None:
         """Has the calling pod copy to the store the input of these tests that it lacks. The files go from the servers
         that publish them to the store and never pass this machine."""
-        programs = [["trips.py", "prepare"]] if set(tests) - {SATELLITE} else []
+        programs = [["trips.py", "prepare"]] if set(tests) & set(TESTS) else []
         if SATELLITE in tests:
             programs.append(["satellite.py", "prepare", DATA])
+        if MONTHLY in tests:
+            programs.append(["monthly.py", "prepare"])
         for program, *arguments in programs:
             print(f"{program}: copying what the store lacks", file=sys.stderr, flush=True)
             command = [*self._python, f"{PROGRAMS}/{program}", *arguments]
@@ -179,10 +183,10 @@ def main() -> None:
     parser.add_argument(
         "--tests",
         nargs="+",
-        choices=[*TESTS, SATELLITE],
+        choices=[*TESTS, SATELLITE, MONTHLY],
         metavar="TEST",
-        default=[*TESTS, SATELLITE],
-        help=f"{', '.join(TESTS)} and {SATELLITE}; without it all",
+        default=[*TESTS, SATELLITE, MONTHLY],
+        help=f"{', '.join(TESTS)}, {SATELLITE} and {MONTHLY}; without it all",
     )
     parser.add_argument(
         "--pods",

@@ -1,6 +1,6 @@
 # The cluster tests
 
-Five tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
+Six tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
 divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
 the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
 compared with an expected one, and a run with another result fails.
@@ -43,6 +43,14 @@ makes 26 files and 4.4 GB in the public bucket `sentinel-cogs`. The calling pod 
 pods computed crosses to it. The expected result is what rasterio and numpy compute from the public files, and it is
 kept in the bucket beside the images.
 
+## The test on many small images
+
+`monthly-means` is the mean of two bands in each month of 2021 to 2023, from the 607 Sentinel-2 scenes of one tile
+that the public bucket has of those years. `archive.json` names them. The bands have pixels of 60 metres, so the 1,214
+files have 6.4 GB together, and the job reads a window of 1,024 x 1,024 pixels of each. There is little to compute in
+an image, so the test shows what opening many of them and dividing them costs. The expected result is what rasterio and
+numpy compute from the public files.
+
 ## Run them
 
 On EKS, `infra/eks/` makes the cluster, the bucket and a repository for the image, and its Makefile builds the image,
@@ -50,7 +58,7 @@ pushes it and calls `run.py`:
 
 ```sh
 make -C infra/eks up        # once
-make -C infra/eks expected  # once: the expected result of satellite-images, which needs the development environment
+make -C infra/eks expected  # once: the expected results of the tests on images, which need the development environment
 make -C infra/eks           # build, push and run the tests
 ```
 
@@ -59,6 +67,7 @@ in that Makefile does, push it to a registry that the nodes pull from, and name 
 
 ```sh
 TESTS_STORE=s3://BUCKET python benchmarks/cluster/satellite.py expected   # once
+TESTS_STORE=s3://BUCKET python benchmarks/cluster/monthly.py expected     # once
 python benchmarks/cluster/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
 ```
 
@@ -103,7 +112,8 @@ than those between two calls on one image.
 
 Seconds, the median of three runs, with the time on one pod divided by it in brackets. Measured on 2026-12-31 on
 the cluster of `infra/eks/`: `c7i-flex.large` nodes (2 vCPUs, 4 GiB, x86) in one zone of us-east-2, every pod on a
-node of its own, and the bucket in that region. Every result was the expected one.
+node of its own, and the bucket in that region. Every result was the expected one. `monthly-means` ran twice, and only
+on one and four pods.
 
 What the daemons keep saves requests and not time here: when `satellite-images` is repeated on the same four pods, the
 three daemons read nothing from the bucket, and the run takes as long as before.
@@ -115,3 +125,4 @@ three daemons read nothing from the bucket, and the run takes as long as before.
 | `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
 | `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
 | `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |
+| `monthly-means` | 17.45 | | | 4.85 (3.60) |

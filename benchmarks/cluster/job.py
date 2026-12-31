@@ -3,7 +3,7 @@
 This pod divides the run among itself and the daemons that are named, which must reach the input under the address
 at which this pod reaches it. Without a daemon it does the run alone.
 
-``seconds`` is the run alone: importing nautilus and comparing the result are not in it, and :func:`trip_records` and
+``seconds`` is the run alone: importing nautilus and comparing the result are not in it, and :func:`table` and
 :func:`satellite` say where it starts and ends. ``timeline`` is when the run reached each of its points in those
 seconds (:func:`timeline`). ``difference`` is ``null`` if the result is the expected one, and names the first
 difference otherwise. ``telemetry`` is what nautilus recorded of each process (:func:`facts`).
@@ -60,7 +60,7 @@ _LARGEST = {
 
 def main() -> None:
     folder, test, daemons = sys.argv[1], sys.argv[2], sys.argv[3:]
-    run = satellite if test == SATELLITE else trip_records
+    run = satellite if test == SATELLITE else table
     began, seconds, differs, report = run(folder, test, daemons)
     record = {
         "test": test,
@@ -73,14 +73,15 @@ def main() -> None:
     print(json.dumps(record), flush=True)
 
 
-def trip_records(
+def table(
     folder: str, test: str, daemons: list[str]
 ) -> tuple[float, float, str | None, dict[str, Any]]:
-    """One of the jobs of ``trips.py``, which lies beside this file, on the trip records in the bucket. Returns
+    """A job whose result is a table: one of ``trips.py`` or that of ``monthly.py``, which lie beside this file. Returns
     when the measure started, by the clock that the times of a report are of; the seconds from the address of the
-    bucket to the finished table, so listing the bucket and reading the footers of its files are in them; the
-    difference of the table from the one that ``trips.py prepare`` wrote; and the report of the run.
+    bucket to the finished table, so listing the bucket and reading the footers of its files, or making the table of
+    images, are in them; the difference of the table from the expected one; and the report of the run.
     """
+    from monthly import TEST, means
     from trips import ADDRESS, JOBS, difference, read_expected
 
     registry = nt.RecorderRegistry()
@@ -89,7 +90,8 @@ def trip_records(
         named = (daemon.rpartition(":") for daemon in daemons)
         options["daemons"] = [(host, int(port)) for host, _, port in named]
     began, start = time.time(), time.perf_counter()
-    result = JOBS[test].program(nt.read_parquet(ADDRESS)).collect(**options)
+    job = means() if test == TEST else JOBS[test].program(nt.read_parquet(ADDRESS))
+    result = job.collect(**options)
     seconds = time.perf_counter() - start
     return began, seconds, difference(result, read_expected(test)), registry.report().to_dict()
 
@@ -98,7 +100,7 @@ def satellite(
     folder: str, test: str, daemons: list[str]
 ) -> tuple[float, float, str | None, dict[str, Any]]:
     """The job of ``benchmarks/targets/season`` on the images in the bucket, as ``satellite.py`` prepared it. Returns
-    what :func:`trip_records` does, where the seconds are those of the program's ``main``, which makes the raster of
+    what :func:`table` does, where the seconds are those of the program's ``main``, which makes the raster of
     the fields, plans, runs and writes both outputs."""
     from satellite import ADDRESS, PROGRAMS, folders, months, variables
 
