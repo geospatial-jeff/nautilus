@@ -139,6 +139,7 @@ impl World {
             group_keys: vec![("group".into(), numbers)],
             groups: self.groups,
             columns: vec![ValueType::Float32, ValueType::Int64],
+            missing: vec![true; 2],
             keys,
             aggregates,
             grid: Arc::new(self.source.grid.clone()),

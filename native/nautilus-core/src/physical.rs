@@ -100,6 +100,8 @@ pub struct ReductionSpec {
     pub groups: u32,
     /// The types of the strip's columns, which [`Aggregate::column`] and [`KeyLayout::Range`] name by their place.
     pub columns: Vec<ValueType>,
+    /// Whether each of them can have a mask. `false` promises that it never does.
+    pub missing: Vec<bool>,
     /// The keys that vary within a split. No keys means one value per group.
     pub keys: Vec<(String, KeyLayout)>,
     /// What is computed.

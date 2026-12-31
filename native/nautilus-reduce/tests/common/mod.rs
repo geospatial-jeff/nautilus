@@ -116,6 +116,7 @@ impl Case {
             keys,
             aggregates,
             columns: types,
+            missing: columns.iter().map(|column| column.valid.is_some() || random.one_in(4)).collect(),
             grid: Arc::new(grid),
         };
         Case { spec: Arc::new(spec), items, columns, selected }
@@ -291,18 +292,29 @@ fn keys(
         0 => vec![],
         1 => {
             let value_type = random.of(&INTEGERS);
-            let len = 1 + random.below(120);
+            let values = 1 + random.below(120);
+            // So wide that its values get a slot when they are found, and with gaps between those that occur.
+            let wide = value_type.size() >= 4 && random.one_in(2);
+            let step = if wide { 1_000 + random.below(1_000) } else { 1 };
+            let len = if wide { values.max(70) * step } else { values };
             let low = match value_type {
+                ValueType::Int32 | ValueType::Int64 if wide => -30_000,
+                ValueType::UInt64 if wide => 0,
                 ValueType::Int8 => -100,
                 ValueType::UInt8 | ValueType::UInt16 | ValueType::UInt32 => 7,
                 ValueType::Int64 => random.of(&[i64::MIN, -1, i64::MAX - 119]),
                 ValueType::UInt64 => random.of(&[0, i64::MAX - 119]),
                 _ => -30_000,
             };
+            // Rows of one key may lie together.
+            let run = random.of(&[1, 2, 5, 40]);
+            let mut key = random.below(values);
+            let mut key = || {
+                key = if random.one_in(run) { random.below(values) } else { key };
+                low + (key * step) as i64
+            };
             let mut values = Values::zeros(value_type, cells);
-            each_type!(&mut values, values => for v in values.to_mut() {
-                *v = (low + random.below(len) as i64) as _;
-            });
+            each_type!(&mut values, values => values.to_mut().iter_mut().for_each(|v| *v = key() as _));
             let valid = random.one_in(2).then(|| random.mask(cells).into());
             columns.push(Column { valid, ..Column::dense(values, 1) });
             one("key", KeyLayout::Range { column: columns.len() - 1, low, len: len as u32, value_type })

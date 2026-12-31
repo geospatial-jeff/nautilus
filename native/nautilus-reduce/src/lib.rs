@@ -17,7 +17,7 @@
 //!   that the aggregates of its column skip. So the filter and the key make one mask for all parts, and each column
 //!   adds its own.
 //! - Aggregates of one column share what tells a missing result from the value 0: their count, or a flag if nobody
-//!   counts.
+//!   counts. Those of all columns that are never missing share that of the rows.
 //! - A sum, a count or the result of a cast that does not fit its type is an error, never a wrapped number.
 //!
 //! Not built: more than one key that varies within a split, except the cell's place along all dimensions together.
@@ -146,7 +146,7 @@ impl Layout {
             if *result == ValueType::Bool && value_type != ValueType::Bool {
                 return Err(Error::unsupported(format!("{name}: an aggregate as bool")));
             }
-            let marks = layout.part(marks(spec, *column));
+            let marks = layout.part(marks(spec, masked(spec, aggregate)?));
             let values = match function {
                 Function::Count => marks,
                 Function::Sum | Function::Mean => layout.part(Part { kind: Kind::Sum, column: *column, value_type }),
@@ -324,11 +324,20 @@ fn type_of(spec: &ReductionSpec, column: usize) -> Result<ValueType> {
     spec.columns.get(column).copied().ok_or_else(missing)
 }
 
-/// The part that says in which slots a column has values. It is a count if one is asked for, of the widest type that
-/// is asked for: the narrower ones are cast from it, which finds what does not fit.
+/// The column of an aggregate if it can be missing. Any other has a value in every row, so a count of the rows is that
+/// of its values.
+fn masked(spec: &ReductionSpec, aggregate: &Aggregate) -> Result<Option<usize>> {
+    let Some(column) = aggregate.column else { return Ok(None) };
+    let missing = spec.missing.get(column).ok_or_else(|| Error::internal("a column that may be missing or not"))?;
+    Ok(missing.then_some(column))
+}
+
+/// The part that says in which slots a column has values, or in which there are rows. It is a count if one is asked for,
+/// of the widest type that is asked for: the narrower ones are cast from it, which finds what does not fit.
 fn marks(spec: &ReductionSpec, column: Option<usize>) -> Part {
     let mut widest = None;
-    for aggregate in spec.aggregates.iter().filter(|a| a.column == column) {
+    let of_column = |a: &&Aggregate| masked(spec, a).is_ok_and(|masked| masked == column);
+    for aggregate in spec.aggregates.iter().filter(of_column) {
         let width = match (aggregate.function, aggregate.result) {
             (Function::Count, ValueType::Bool | ValueType::Float32 | ValueType::Float64) => ValueType::Int64,
             (Function::Count, integer) => integer,
@@ -339,7 +348,7 @@ fn marks(spec: &ReductionSpec, column: Option<usize>) -> Part {
         let reach = |t: ValueType| (t.size(), unsigned(t));
         widest = Some(widest.filter(|known| reach(*known) >= reach(width)).unwrap_or(width));
     }
-    let mean = spec.aggregates.iter().any(|a| a.column == column && a.function == Function::Mean);
+    let mean = spec.aggregates.iter().filter(of_column).any(|a| a.function == Function::Mean);
     match widest.or(mean.then_some(ValueType::Int64)) {
         Some(value_type) => Part { kind: Kind::Count, column, value_type },
         None => Part { kind: Kind::Seen, column, value_type: ValueType::Bool },
@@ -596,6 +605,9 @@ impl Reduction for Fold {
         if !strip.columns.iter().map(|column| column.values.value_type()).eq(self.spec.columns.iter().copied()) {
             return Err(Error::internal("a strip whose columns have other types than the plan says"));
         }
+        if strip.columns.iter().zip(&self.spec.missing).any(|(column, missing)| column.valid.is_some() && !missing) {
+            return Err(Error::internal("a strip with a mask for a column that is never missing"));
+        }
         let Buffers { slots, numbered, masks } = &mut self.buffers;
         let Some((slots, rows)) = find(&self.spec, &self.layout, slots, strip)? else { return Ok(()) };
         masks.resize_with(strip.columns.len(), Vec::new);
@@ -635,16 +647,19 @@ impl Reduction for Fold {
             // one by one, with the same result.
             let mean = |(_, (next, _)): &(usize, (&Part, &mut Values<'static>))| {
                 (part.kind, part.value_type) == (Kind::Count, ValueType::Int64)
-                    && **next == Part { kind: Kind::Sum, column: part.column, value_type: ValueType::Float64 }
+                    && (next.kind, next.value_type) == (Kind::Sum, ValueType::Float64)
+                    && (next.column == part.column || part.column.is_none() && whole(next))
             };
-            if let (Some((column, _)), Some((_, (_, sums)))) = (column, parts.next_if(mean)) {
-                kernels::sum_and_count(slots, kept, &column.values, sums, state);
+            if let Some((_, (of, sums))) = parts.next_if(mean) {
+                let column = of.column.ok_or_else(|| Error::internal("a sum without a column"))?;
+                kernels::sum_and_count(slots, kept, &strip.columns[column].values, sums, state);
                 continue;
             }
             let fits = match (part.kind, column) {
                 (Kind::Count, _) => kernels::count(slots, kept, strip.cells.len(), state),
-                // Every row of this strip has a value in some column, and that column's part says so already.
-                (Kind::Seen, None) if marked => true,
+                // Every row of this strip has a value in some column, and that column's part says so already. An
+                // aggregate looks only at its own part.
+                (Kind::Seen, None) if marked && self.layout.sources.iter().all(|from| from.marks != at) => true,
                 (Kind::Seen, _) => {
                     kernels::see(slots, kept, strip.cells.len(), state);
                     true
@@ -748,6 +763,7 @@ mod tests {
             keys: keys.iter().map(|(name, key)| (name.to_string(), key.clone())).collect(),
             aggregates: vec![of],
             columns: vec![value, ValueType::Int64],
+            missing: vec![false; 2],
             grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
         })
     }

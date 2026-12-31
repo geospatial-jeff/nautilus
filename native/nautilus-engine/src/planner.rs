@@ -29,6 +29,7 @@ use nautilus_core::physical::{
 };
 use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
 use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
+use nautilus_expr::ResultColumn;
 use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files, Summary};
@@ -286,8 +287,8 @@ struct Draft {
     groups: u32,
     keys: Vec<(String, KeyLayout)>,
     aggregates: Vec<Aggregate>,
-    /// The types of `columns`.
-    types: Vec<ValueType>,
+    /// What `columns` give.
+    results: Vec<ResultColumn>,
     grid: Arc<BlockGrid>,
     /// Bytes per cell that go to the owners; 0 if the scan holds the state.
     sent_bytes: u64,
@@ -361,7 +362,7 @@ impl Planner<'_> {
             groups: groups.count,
             keys: within,
             aggregates,
-            types: results.iter().map(|column| column.value_type).collect(),
+            results,
             grid: grid.clone(),
         })
     }
@@ -461,13 +462,14 @@ impl Planner<'_> {
     }
 
     fn output(&self, output: &Output, draft: Draft) -> Result<PhysicalOutput> {
-        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, types, grid, .. } = draft;
+        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, results, grid, .. } = draft;
         let reduction = ReductionSpec {
             group_of_item: group_of_item.into(),
             group_keys,
             groups,
             keys,
-            columns: types,
+            columns: results.iter().map(|column| column.value_type).collect(),
+            missing: results.iter().map(|column| column.missing).collect(),
             aggregates,
             grid,
         };

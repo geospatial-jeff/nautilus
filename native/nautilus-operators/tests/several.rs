@@ -48,6 +48,7 @@ impl Rows {
             group_keys: vec![("group".into(), numbers)],
             groups,
             columns: vec![ValueType::Float32],
+            missing: vec![false],
             keys: vec![],
             aggregates: vec![
                 fold("rows", Function::Count, None, ValueType::Int64),

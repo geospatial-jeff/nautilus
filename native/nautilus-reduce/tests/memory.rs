@@ -66,6 +66,7 @@ fn spec(keys: Vec<(String, KeyLayout)>, columns: Vec<ValueType>, aggregates: Vec
         groups: 1,
         keys,
         aggregates,
+        missing: vec![true; columns.len()],
         columns,
         grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
     })
