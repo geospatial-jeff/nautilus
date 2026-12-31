@@ -16,7 +16,6 @@ neither nautilus nor the copy has a part in it.
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import os
 import pathlib
@@ -27,7 +26,7 @@ import tempfile
 
 import pyarrow as pa
 import pyarrow.fs
-from trips import EXPECTED, HOME, copy, path_of, store
+from common import EXPECTED, HOME, copy_all, path_of, store
 
 import nautilus as nt
 
@@ -73,9 +72,7 @@ def prepare(folder: str) -> None:
         [address for band in ("red", "nir") for address in items(root)[band].to_pylist()]
         for root in (SOURCE, ADDRESS)
     )
-    with concurrent.futures.ThreadPoolExecutor(4) as threads:
-        copied = sum(threads.map(lambda url, address: copy(files, url, address), public, ours))
-    print(f"copied {copied / 1e9:.1f} GB to {ADDRESS}", file=sys.stderr, flush=True)
+    copy_all(files, zip(public, ours, strict=True), 4)
 
     here, _ = folders(folder)
     shutil.rmtree(here, ignore_errors=True)

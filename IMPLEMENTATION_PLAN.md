@@ -104,7 +104,7 @@ reading half of item 2. Nobody builds the others now.
    save" today. The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from
    it. Accepted when the season, killed at 100 random moments, always ends EQUAL and never reads a finished month
    again.
-2. **Private and cloud storage.** Built: `read_parquet` of an object or a folder in an S3 bucket, with the
+2. **Private and cloud storage.** Built: reading Parquet, images and Zarr arrays from an S3 bucket, with the
    credentials of the process's environment. Left: writing to a bucket; `gs://`; Parquet from lists of paths, globs and
    nested folders, also with columns that differ.
 3. **Streams that do not end.** First a source whose list grows, accepted when the season, fed scene by scene, ends

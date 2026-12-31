@@ -22,16 +22,25 @@ import time
 from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
-#: The tests on the trip records, as ``trips.py`` names them.
-TESTS = ["zone-revenue", "trip-minutes", "airport-pickups", "congestion-surcharge"]
-#: As ``pods.yaml`` names them.
-CALLER, DAEMONS, IMAGE, SECRET = "caller", 3, "nautilus:tests", "nautilus-cluster-secret"
 #: The volume of the calling pod, and where the image has the programs of this folder.
 DATA, PROGRAMS = "/data", "/tests/cluster"
-#: The test on images, as ``job.py`` names it.
-SATELLITE = "satellite-images"
-#: The test on many small images, as ``monthly.py`` names it.
-MONTHLY = "monthly-means"
+#: Per call that puts the input of some tests in the store, the tests it does so for.
+PREPARE = {
+    ("trips.py", "prepare"): [
+        "zone-revenue",
+        "trip-minutes",
+        "airport-pickups",
+        "congestion-surcharge",
+    ],
+    ("traffic.py", "prepare"): ["network-traffic"],
+    ("climate.py", "prepare"): ["zonal-temperature", "temperature-extremes"],
+    ("satellite.py", "prepare", DATA): ["satellite-images"],
+    ("moisture.py", "prepare"): ["crop-moisture"],
+    ("monthly.py", "prepare"): ["monthly-means"],
+}
+TESTS = [test for tests in PREPARE.values() for test in tests]
+#: As ``pods.yaml`` names them.
+CALLER, DAEMONS, IMAGE, SECRET = "caller", 3, "nautilus:tests", "nautilus-cluster-secret"
 #: What the network stack of a pod counts, as the files ``snmp`` and ``netstat`` of ``/proc/net`` name it, and the
 #: name it has in a record.
 _SOCKETS = {
@@ -57,7 +66,7 @@ class Cluster:
             namespace,
         ]
         self.namespace = namespace
-        #: Starts a program of this folder in the calling pod, which ``trips.py`` gets the bucket of
+        #: Starts a program of this folder in the calling pod, which ``common.py`` gets the bucket of
         #: ``--store`` for from this variable.
         self._python = ["env", f"TESTS_STORE={store}", "python"]
 
@@ -111,12 +120,9 @@ class Cluster:
     def prepare(self, tests: list[str]) -> None:
         """Has the calling pod copy to the store the input of these tests that it lacks. The files go from the servers
         that publish them to the store and never pass this machine."""
-        programs = [["trips.py", "prepare"]] if set(tests) & set(TESTS) else []
-        if SATELLITE in tests:
-            programs.append(["satellite.py", "prepare", DATA])
-        if MONTHLY in tests:
-            programs.append(["monthly.py", "prepare"])
-        for program, *arguments in programs:
+        for (program, *arguments), needed_by in PREPARE.items():
+            if not set(tests) & set(needed_by):
+                continue
             print(f"{program}: copying what the store lacks", file=sys.stderr, flush=True)
             command = [*self._python, f"{PROGRAMS}/{program}", *arguments]
             done = self.kubectl("exec", CALLER, "--", *command, check=False)
@@ -183,10 +189,10 @@ def main() -> None:
     parser.add_argument(
         "--tests",
         nargs="+",
-        choices=[*TESTS, SATELLITE, MONTHLY],
+        choices=TESTS,
         metavar="TEST",
-        default=[*TESTS, SATELLITE, MONTHLY],
-        help=f"{', '.join(TESTS)}, {SATELLITE} and {MONTHLY}; without it all",
+        default=TESTS,
+        help=f"any of {', '.join(TESTS)}; without it all",
     )
     parser.add_argument(
         "--pods",

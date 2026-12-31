@@ -40,9 +40,9 @@ is left to compute with.
 
 ## Inputs and outputs
 
-Images and Zarr arrays can stay in a distant store, as long as it serves them over HTTP without signed addresses.
-Images and Parquet files can also be in an S3 bucket, under addresses such as `s3://bucket/folder`. Outputs are local
-files, so in a container write them to a mounted volume.
+Every input can be in an S3 bucket, under addresses such as `s3://bucket/folder`. Images and Zarr arrays can also be in
+any other store that serves them over HTTP without signed addresses. Outputs are local files, so in a container write
+them to a mounted volume.
 
 How a bucket is reached is not in its address. Each process takes it from its own environment, in the variables that
 the AWS tools use:

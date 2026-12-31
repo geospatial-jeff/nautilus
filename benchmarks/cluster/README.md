@@ -1,6 +1,6 @@
 # The cluster tests
 
-Six tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
+Ten tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
 divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
 the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
 compared with an expected one, and a run with another result fails.
@@ -8,7 +8,21 @@ compared with an expected one, and a run with another result fails.
 The input of every test is in one S3 bucket, in the region of the cluster. No pod has it on a disk of its own:
 the pods read it from the bucket, as the machines of a job in production do, each byte once in a run. The three daemons
 keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a test ask the bucket for less. The first
-call of `run.py` has the calling pod copy the input to the bucket from the servers that publish it.
+call of `run.py` has the calling pod copy the input to the bucket from the servers that publish it. The expected results
+are in the bucket too, and none was computed with nautilus.
+
+Together the tests use every kind of input, of key, of aggregate and of output that nautilus has. A new one belongs here
+if it runs a part of the engine that no other does; what a verb means is tested in `tests/`, on one machine.
+
+| | In the tests |
+|---|---|
+| Input | Parquet (`zone-revenue` and others), GeoTIFF (`satellite-images`, `crop-moisture`, `monthly-means`), Zarr (`zonal-temperature`, `temperature-extremes`) |
+| Key with a few hundred values | the four on trip records |
+| Key with millions of possible values | `network-traffic` |
+| Key that is the same for a whole image or chunk | `satellite-images`, `crop-moisture`, `monthly-means`, `zonal-temperature` |
+| Key that is a coordinate, a raster, the place of a cell | `zonal-temperature`; `satellite-images`, `crop-moisture`; `satellite-images`, `temperature-extremes` |
+| Filter with and, or, not | `crop-moisture` |
+| Output | a table in the calling process (most), Parquet (`network-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
 
 ## The four tests on trip records
 
@@ -24,15 +38,34 @@ publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Pa
 | `airport-pickups` | Of the trips that start at Newark, Kennedy or LaGuardia airport, for every zone they end in: the trips, and the mean fare, miles and minutes. | 5 columns, 1.79 GB |
 | `congestion-surcharge` | Of the trips that paid the state's congestion surcharge, for every pickup zone: the trips, and the sums of the surcharge and the fares. | 3 columns, 0.73 GB |
 
-`trips.py` has the four programs. The expected result of each is what pyarrow computes from the same bucket, and it
-is kept in the bucket beside the records.
+`trips.py` has the four programs. The expected result of each is what pyarrow computes from the same bucket.
 
 The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
 with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
 sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
-reading cost, and not what sending many rows between pods costs, which `satellite-images` shows. Nautilus cannot
+reading cost, and not what sending many rows between pods costs, which `network-traffic` shows. Nautilus cannot
 yet run the other jobs that such records are used for, such as writing out the trips that a filter keeps or
 counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
+
+## The test on page views
+
+`network-traffic` counts the page views that came from each network, with their reloads and the mean width of the
+screens, and writes a Parquet file. The input is the 100 million page views of the ClickBench benchmark in 100 Parquet
+files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, and lie in no
+order. So every pod holds a state for all of them and sends it to the pod that merges: little is read and much is sent.
+The expected result is what pyarrow computes.
+
+## The two tests on temperatures
+
+Their input is the temperature 2 metres above the ground in every hour of July and August 2023, on a grid of 721 x 1,440
+points, from the reanalysis ERA5 of the European weather centre ECMWF: 1.5 billion values in a Zarr array with a chunk
+per hour. `climate.py` says where it comes from and why it is written anew.
+
+- `zonal-temperature` is the mean along each circle of latitude in every hour, a table with a million rows.
+- `temperature-extremes` is the lowest, the highest and the mean temperature at every point, written as Zarr. Every pod
+  has a value for every point, so whole grids are sent and merged.
+
+The expected results are what numpy computes from the numbers as they were published.
 
 ## The test on satellite images
 
@@ -40,8 +73,15 @@ counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as i
 each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes, of which it reads a window of
 6,144 x 6,144 pixels. `scenes.json` names the scenes. Of each the job needs two images, red and near infrared, which
 makes 26 files and 4.4 GB in the public bucket `sentinel-cogs`. The calling pod writes both outputs, so what the other
-pods computed crosses to it. The expected result is what rasterio and numpy compute from the public files, and it is
-kept in the bucket beside the images.
+pods computed crosses to it. The expected result is what rasterio and numpy compute from the public files.
+
+## The test on images of two resolutions
+
+`crop-moisture` is the lowest and the mean moisture index of every field in each month, without clouds and water. The
+scenes, the window and the fields are those of `satellite-images`, and the images are others: two infrared bands with
+pixels of 20 metres, and the picture for the eye, one file with three bands and pixels of 10 metres. They reach nautilus
+through an `ImageSource` of the test's own. The 39 files have 3.9 GB. The expected result is what rasterio and numpy
+compute from the public files.
 
 ## The test on many small images
 
@@ -67,6 +107,7 @@ in that Makefile does, push it to a registry that the nodes pull from, and name 
 
 ```sh
 TESTS_STORE=s3://BUCKET python benchmarks/cluster/satellite.py expected   # once
+TESTS_STORE=s3://BUCKET python benchmarks/cluster/moisture.py expected    # once
 TESTS_STORE=s3://BUCKET python benchmarks/cluster/monthly.py expected     # once
 python benchmarks/cluster/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
 ```
@@ -112,8 +153,7 @@ than those between two calls on one image.
 
 Seconds, the median of three runs, with the time on one pod divided by it in brackets. Measured on 2026-12-31 on
 the cluster of `infra/eks/`: `c7i-flex.large` nodes (2 vCPUs, 4 GiB, x86) in one zone of us-east-2, every pod on a
-node of its own, and the bucket in that region. Every result was the expected one. `monthly-means` ran twice, and only
-on one and four pods.
+node of its own, and the bucket in that region. Every result was the expected one.
 
 What the daemons keep saves requests and not time here: when `satellite-images` is repeated on the same four pods, the
 three daemons read nothing from the bucket, and the run takes as long as before.
@@ -125,4 +165,8 @@ three daemons read nothing from the bucket, and the run takes as long as before.
 | `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
 | `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
 | `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |
-| `monthly-means` | 17.45 | | | 4.85 (3.60) |
+| `network-traffic` | 2.82 | 1.74 (1.62) | 1.52 (1.86) | 1.53 (1.84) |
+| `zonal-temperature` | 16.09 | 8.73 (1.84) | 5.84 (2.75) | 4.56 (3.53) |
+| `temperature-extremes` | 21.66 | 11.19 (1.94) | 7.69 (2.82) | 5.96 (3.64) |
+| `crop-moisture` | 12.80 | 7.06 (1.81) | 4.93 (2.60) | 3.88 (3.30) |
+| `monthly-means` | 17.44 | 9.21 (1.89) | 5.97 (2.92) | 4.67 (3.74) |

@@ -56,8 +56,8 @@ by side and marks the differences that are larger than those between two calls o
 `BEFORE=` and `AFTER=` name other files than the two newest.
 
 After a change of one line of the engine, `make ship` took 1 minute 20 seconds here, and `make test` of one test
-on four pods took 16 seconds, in which the pods also took the new image. The tests without `monthly-means` on 1 to 4 pods,
-three times each, took 9 minutes. What makes such a cycle shorter than the first:
+on four pods took 16 seconds, in which the pods also took the new image. The four tests on trip records and
+`satellite-images` on 1 to 4 pods, three times each, took 9 minutes. What makes such a cycle shorter than the first:
 
 - The image build keeps what cargo compiled, so a change compiles the crates it touches.
 - The input and the expected results stay in the bucket, also when the nodes go.

@@ -21,9 +21,8 @@ import pathlib
 import sys
 
 import pyarrow as pa
-import pyarrow.parquet as pq
+from common import Test, command, copy_all, store, write_expected
 from satellite import ADDRESS, SOURCE
-from trips import EXPECTED, copy, path_of, store
 
 import nautilus as nt
 from nautilus import col
@@ -53,17 +52,17 @@ def means() -> nt.Dataset:
     )
 
 
+TESTS = {TEST: Test(means, ["month"])}
+
+
 def prepare() -> None:
-    files = store()
-    public, ours = (
-        [address for band in BANDS for address in images(root).items()[band].to_pylist()]
-        for root in (SOURCE, ADDRESS)
-    )
-    with concurrent.futures.ThreadPoolExecutor(TOGETHER) as threads:
-        copied = sum(threads.map(lambda url, address: copy(files, url, address), public, ours))
-    print(f"copied {copied / 1e9:.1f} GB to {ADDRESS}", file=sys.stderr, flush=True)
-    if files.get_file_info(f"{path_of(EXPECTED)}/{TEST}.parquet").type == pa.fs.FileType.NotFound:
-        sys.exit(f"the expected result of {TEST} is missing: `monthly.py expected` makes it")
+    public, ours = (images(root).items() for root in (SOURCE, ADDRESS))
+    pairs = [
+        pair
+        for band in BANDS
+        for pair in zip(public[band].to_pylist(), ours[band].to_pylist(), strict=True)
+    ]
+    copy_all(store(), pairs, TOGETHER)
 
 
 def expected() -> None:
@@ -95,15 +94,9 @@ def expected() -> None:
             result[band] = [sums[month] / counts[month] for month in sorted(counts)]
             if band == "coastal":
                 result["pixels"] = [counts[month] for month in sorted(counts)]
-    address = f"{EXPECTED}/{TEST}.parquet"
-    pq.write_table(pa.table(result), path_of(address), filesystem=store())
-    print(f"wrote the expected result to {address}", file=sys.stderr, flush=True)
+    write_expected(store(), TEST, pa.table(result))
+    print(f"wrote the expected result of {TEST}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["prepare"]:
-        prepare()
-    elif sys.argv[1:] == ["expected"]:
-        expected()
-    else:
-        sys.exit("usage: monthly.py prepare | expected")
+    command(prepare, expected)

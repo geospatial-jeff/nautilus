@@ -12,13 +12,17 @@ difference otherwise. ``telemetry`` is what nautilus recorded of each process (:
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import os
+import pathlib
 import shutil
 import sys
 import time
 from typing import Any
+
+import pyarrow.parquet as pq
 
 import nautilus as nt
 
@@ -76,24 +80,53 @@ def main() -> None:
 def table(
     folder: str, test: str, daemons: list[str]
 ) -> tuple[float, float, str | None, dict[str, Any]]:
-    """A job whose result is a table: one of ``trips.py`` or that of ``monthly.py``, which lie beside this file. Returns
-    when the measure started, by the clock that the times of a report are of; the seconds from the address of the
-    bucket to the finished table, so listing the bucket and reading the footers of its files, or making the table of
-    images, are in them; the difference of the table from the expected one; and the report of the run.
+    """A test of one of the modules beside this file. Returns when the measure started, by the clock that the times of a
+    report are of; the seconds from the making of the job to its finished table or file, so listing a folder of the
+    bucket, reading footers or making the table of images are in them; the difference of the result from the expected
+    one; and the report of the run.
     """
-    from monthly import TEST, means
-    from trips import ADDRESS, JOBS, difference, read_expected
+    from common import difference, read_expected
+    from run import PREPARE
 
+    # Only its own module, because what the others import would take memory from the run.
+    (program,) = (program for (program, *_), tests in PREPARE.items() if test in tests)
+    module = importlib.import_module(program.removesuffix(".py"))
+    job = module.TESTS[test]
     registry = nt.RecorderRegistry()
     options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
     if daemons:
         named = (daemon.rpartition(":") for daemon in daemons)
         options["daemons"] = [(host, int(port)) for host, _, port in named]
+    out = pathlib.Path(folder) / f"{test}.{job.output}"
+    # What a run that was broken off has left.
+    remove(out)
     began, start = time.time(), time.perf_counter()
-    job = means() if test == TEST else JOBS[test].program(nt.read_parquet(ADDRESS))
-    result = job.collect(**options)
+    if job.output == "table":
+        result = job.dataset().collect(**options)
+    elif job.output == "parquet":
+        nt.run([job.dataset().write_parquet(out)], **options)
+    else:
+        nt.run([job.dataset().write_zarr(out)], **options)
     seconds = time.perf_counter() - start
-    return began, seconds, difference(result, read_expected(test)), registry.report().to_dict()
+    if job.output == "parquet":
+        result = pq.read_table(out)
+    elif job.output == "zarr":
+        result = module.read_grid(out)
+    remove(out)
+    return (
+        began,
+        seconds,
+        difference(result, read_expected(test), job.keys),
+        registry.report().to_dict(),
+    )
+
+
+def remove(output: pathlib.Path) -> None:
+    """Removes a file or a folder, if it is there."""
+    if output.is_dir():
+        shutil.rmtree(output)
+    else:
+        output.unlink(missing_ok=True)
 
 
 def satellite(

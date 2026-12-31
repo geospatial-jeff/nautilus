@@ -1,7 +1,7 @@
 # The steps of a change to the engine on the EKS environment. README.md says what each makes and what it costs.
 #
 #   make up        once: the cluster, its nodes, the image repository, the bucket and Prometheus
-#   make expected  once: the expected results of the two tests on images
+#   make expected  once: the expected results of the tests on images
 #   make           for each change: ship, then test
 #   make compare   the times of the last `make test` beside those of the one before
 #   make query     what Prometheus recorded: Q='a PromQL query'
@@ -64,7 +64,7 @@ ship:
 # On this machine and not in a pod, because it needs rasterio, which only the development environment has.
 expected:
 	AWS_PROFILE=$(call output,aws_profile) AWS_REGION=$(call output,region) TESTS_STORE=s3://$(call output,bucket) \
-	  sh -c 'for test in satellite monthly; do \
+	  sh -c 'for test in satellite moisture monthly; do \
 	    $(ROOT)/.venv/bin/python $(ROOT)/benchmarks/cluster/$$test.py expected || exit 1; done'
 
 # `run.py` has the pods take the image that `ship` named, and then runs the tests on them.

@@ -440,8 +440,9 @@ def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) ->
     Numbers are used as they are stored. An array of cells that is packed with ``scale_factor`` or ``add_offset`` is
     refused, but times that xarray stores as "days since" some day arrive as those numbers.
 
-    ``path`` is a local folder, or an ``http://`` or ``https://`` address of a group with consolidated metadata. Chunks
-    can be compressed with Zstandard or not at all; any other codec raises ``NotImplementedError`` when the plan is run.
+    ``path`` is a local folder, or the ``http://``, ``https://`` or ``s3://`` address of a group with consolidated
+    metadata. A bucket is reached as for ``read_parquet``. Chunks can be compressed with Zstandard or not at all; any
+    other codec raises ``NotImplementedError`` when the plan is run.
     """
     arguments: dict[str, Any] = {"path": os.fspath(path)}
     if missing is not None:
