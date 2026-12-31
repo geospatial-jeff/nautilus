@@ -47,6 +47,21 @@ starts from evidence, not a cold read.
 
 ---
 
+## 2026-12-31 — A key with a wide range has state only for the values that occur: 1.8× on 4 pods
+
+- **Commit:** `03100e0`
+- **Change:** a `group_by` over a column that spans more than 65,536 values held, sent and merged arrays with an entry
+  for every value of the range. Now a value gets its slot when it is first found (`nautilus-reduce`), so the state has
+  an entry for each value that occurs. It fits into the processor's caches, and the pod that merges receives only that.
+- **Impact (medians of 3, `network-traffic` of `benchmarks/cluster/run.py` on the EKS cluster of `infra/eks`, one thread
+  a pod, 100M rows, 89,907 keys in a range of 4.2M):** on 1, 2, 3 and 4 pods 2.82 → 2.23 s, 1.74 → 1.31 s,
+  1.52 → 0.98 s and 1.53 → 0.84 s. Four pods are 2.7 times as fast as one, before 1.8 times. The calling pod receives
+  6.5 MB in place of 415 MB.
+- **Correctness:** all 12 runs gave the expected result, which pyarrow computed. 4,000 random reductions equal numpy and
+  pyarrow, narrow and wide ranges among them.
+
+---
+
 ## 2026-12-31 — The x86 image is compiled for AVX2: 1.1× to 1.2× on Parquet jobs
 
 - **Commit:** `dbf3aed`
