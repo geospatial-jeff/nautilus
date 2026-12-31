@@ -18,6 +18,9 @@ docker run --rm --cpus 4 --memory 4g \
   nautilus run jobs:write --memory 3GB --save /data/report.json
 ```
 
+On Intel and AMD the image needs a processor with AVX2, which servers have had since about 2013. On an older one the
+engine ends with an illegal instruction.
+
 `docker compose up --build` runs a job without any input of yours, a benchmark that makes its own, on three containers:
 two worker daemons and the one that calls them. It leaves its report in `.compose-out/`.
 

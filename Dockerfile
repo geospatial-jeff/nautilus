@@ -36,6 +36,8 @@ COPY src ./src
 # cargo compiled from one build to the next on the same machine, so that a change to the engine compiles the crates it
 # touches and not all of them. What cargo compiled is kept for each architecture, because one would overwrite the
 # other's. The variables tell cargo, and the crates that compile C, what to compile for and with which compiler.
+# x86-64-v3 is the processors with AVX2, which servers have had since about 2013. Without it the loops over pixels get
+# the vectors of 2003, half as wide. The image does not run on older processors.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target-$TARGETARCH,target=/src/native/target \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
@@ -44,6 +46,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
       export "CARGO_TARGET_$(echo "$name" | tr a-z A-Z)_LINKER=$cpu-linux-gnu-gcc"; \
       export "CC_$name=$cpu-linux-gnu-gcc" "CXX_$name=$cpu-linux-gnu-g++" "AR_$name=$cpu-linux-gnu-ar"; \
     fi; \
+    if [ "$TARGETARCH" = amd64 ]; then export RUSTFLAGS="-C target-cpu=x86-64-v3"; fi; \
     MATURIN_PEP517_ARGS="--locked" pip wheel --no-deps --wheel-dir /wheels .
 
 
