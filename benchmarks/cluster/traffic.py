@@ -3,8 +3,8 @@ runs in the calling pod before the first run.
 
 The input is the 100 million page views of the ClickBench benchmark, which are real traffic of a web analytics service,
 in the 100 Parquet files in which its authors publish them. The key is the network that a visitor came from. Its numbers
-span nearly the 4,194,304 values that nautilus allows, and they lie in no order, so every pod has a state for all of them
-and sends it to be merged. The trip records have a few hundred keys.
+span nearly the 4,194,304 values that nautilus allows, of which 89,907 occur, in no order. So every pod meets most of them
+and sends a state for each to be merged. The trip records have a few hundred keys.
 
 The expected result is what pyarrow computes from the same files.
 """

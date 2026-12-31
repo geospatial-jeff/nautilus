@@ -41,7 +41,7 @@ engine does follows from where the key varies:
 | the cell's place in a block | `y`, `x`, or the coordinates of all these dimensions together | a dense array per block |
 | the place along one axis | `latitude` alone | an array along that axis |
 | a raster given by the user | `field_id` | an array indexed by label |
-| a table column of integers in a narrow range | `key` | an array indexed by value |
+| a table column of integers in a narrow range | `key` | an array indexed by value; in a wide range most values may never occur, so there it has an entry only for those that do |
 | any other integer column | | none yet: the planner refuses it |
 
 The planner makes this choice, and it is the largest one it makes: an array indexed by key counted 1,776M rows/s where

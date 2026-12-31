@@ -29,6 +29,25 @@ pub(crate) fn above(keys: &Values<'_>, low: i64, len: u32, out: &mut Vec<u32>) -
     })
 }
 
+/// Writes into `out` the slot of each kept key, and 0 for the others. `slot_of` has one more than the slot of every key
+/// that has been found, and 0 for the rest. A key that is new gets the next slot, and `found` has the keys in the order
+/// of their slots.
+pub(crate) fn number(keys: &[u32], kept: Kept<'_>, slot_of: &mut [u32], found: &mut Vec<u32>, out: &mut Vec<u32>) {
+    let mut slot = |key: u32| {
+        let slot = &mut slot_of[key as usize];
+        if *slot == 0 {
+            found.push(key);
+            *slot = found.len() as u32;
+        }
+        *slot - 1
+    };
+    out.clear();
+    match kept {
+        None => out.extend(keys.iter().map(|&key| slot(key))),
+        Some(kept) => out.extend(keys.iter().zip(kept).map(|(&key, &kept)| if kept != 0 { slot(key) } else { 0 })),
+    }
+}
+
 /// Neighbouring cells of a strip with one slot: the first, the one after the last, the slot.
 pub(crate) type Run = (u32, u32, u32);
 
@@ -325,26 +344,37 @@ pub(crate) fn see(slots: Slots<'_>, kept: Kept<'_>, cells: usize, state: &mut Va
     fold(slots, kept, &[(); STRIP_CELLS][..cells], state.to_mut(), one, many);
 }
 
-/// Adds the sums or counts of another state. False if one does not fit.
+/// Adds the sums or counts of another state, whose entries belong to `slots`. False if one does not fit.
 #[must_use]
-pub(crate) fn add(into: &mut Values<'static>, from: &Values<'_>) -> bool {
+pub(crate) fn add(slots: Slots<'_>, into: &mut Values<'static>, from: &Values<'_>) -> bool {
     each_type!(into, into => {
         let into = into.to_mut();
-        sum_cells(Slots::Cells(0), None, of_type(into, from), into, |v| v)
+        sum_cells(slots, None, of_type(into, from), into, |v| v)
     })
 }
 
-/// The state of the largest value if `MAX`, else of the smallest, before the first cell.
-pub(crate) fn no_extreme<const MAX: bool>(value_type: ValueType, slots: usize) -> Values<'static> {
-    fn start<const MAX: bool, T: Total>(state: &mut [T]) {
-        state.fill(if MAX { T::LOWEST } else { T::HIGHEST });
+/// Lengthens sums, counts or flags to `slots`.
+pub(crate) fn more_zeros(state: &mut Values<'static>, slots: usize) {
+    each_type!(state, state => state.to_mut().resize(slots, Default::default()));
+}
+
+/// Lengthens the state of the largest value if `MAX`, else of the smallest, to `slots`. The new ones have seen no cell.
+pub(crate) fn more_extremes<const MAX: bool>(state: &mut Values<'static>, slots: usize) {
+    fn more<const MAX: bool, T: Total>(state: &mut Vec<T>, slots: usize) {
+        state.resize(slots, if MAX { T::LOWEST } else { T::HIGHEST });
     }
-    let mut state = Values::zeros(value_type, slots);
-    match &mut state {
-        Values::Bool(state) => state.to_mut().fill(!MAX as u8),
-        other => each_type!(other, state => start::<MAX, _>(state.to_mut())),
+    match state {
+        Values::Bool(state) => state.to_mut().resize(slots, !MAX as u8),
+        other => each_type!(other, state => more::<MAX, _>(state.to_mut(), slots)),
     }
-    state
+}
+
+/// Makes room for `slots` in all, so that a state never moves while it grows.
+pub(crate) fn make_room(state: &mut Values<'static>, slots: usize) {
+    each_type!(state, state => {
+        let state = state.to_mut();
+        state.reserve_exact(slots.saturating_sub(state.len()));
+    });
 }
 
 /// Sets the slots whose count is not 0, or that were seen.

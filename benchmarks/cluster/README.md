@@ -51,8 +51,8 @@ counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as i
 
 `network-traffic` counts the page views that came from each network, with their reloads and the mean width of the
 screens, and writes a Parquet file. The input is the 100 million page views of the ClickBench benchmark in 100 Parquet
-files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, and lie in no
-order. So every pod holds a state for all of them and sends it to the pod that merges: little is read and much is sent.
+files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, 89,907 of them
+occur, and they lie in no order. So every pod meets most of them and sends its state for each to the pod that merges.
 The expected result is what pyarrow computes.
 
 ## The two tests on temperatures
