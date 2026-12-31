@@ -22,6 +22,17 @@ When you change code, you MUST update every doc the change touches in the same p
 did not write. A docstring or DESIGN.md sentence that the change makes false is a defect; leaving it is
 not allowed.
 
+## Compare with other systems
+
+Most problems of this engine have been solved before. Before you design or optimize a part of it, you MUST find out
+how established systems solve the same problem (for `group_by` and Parquet: ClickHouse, DuckDB, DataFusion, Spark,
+Trino; for arrays and images: Dask, Xarray, GDAL; for the cluster: Kubernetes practice). Read their source or their
+documentation, not your memory of it.
+
+- Take the usual solution unless nautilus has a reason not to. The reason goes into DESIGN.md.
+- A constant such as a threshold needs a measurement or a source, and its comment says which.
+- When you report a change to the user, say how others do it and where nautilus differs.
+
 ## Writing docs
 
 Every doc answers one question for one reader, and says only what the code can't. The code already
