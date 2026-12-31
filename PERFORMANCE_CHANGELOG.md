@@ -47,6 +47,20 @@ starts from evidence, not a cold read.
 
 ---
 
+## 2026-12-31 — The x86 image is compiled for AVX2: 1.1× to 1.2× on Parquet jobs
+
+- **Commit:** `dbf3aed`
+- **Change:** the `Dockerfile` builds for `x86-64-v3` in place of the first x86-64 processors, so the loops over columns
+  get vectors twice as wide. The image needs a processor with AVX2.
+- **Impact (medians of 3, `benchmarks/cluster/run.py` on the EKS cluster of `infra/eks`, one thread a pod, 239M trips in
+  S3), on one pod and on four:** `zone-revenue` 9.90 → 9.07 s and 2.61 → 2.35 s, `trip-minutes` 6.64 → 5.94 s and
+  1.82 → 1.70 s, `airport-pickups` 9.52 → 8.64 s and 2.57 → 2.25 s, `congestion-surcharge` 6.39 → 5.28 s and
+  1.84 → 1.61 s. `satellite-images` stays as it was: 44% of its CPU time is libdeflate, which chose AVX2 or BMI2 at run
+  time before as well.
+- **Correctness:** all 60 runs gave the expected result, which pyarrow, rasterio and numpy computed.
+
+---
+
 ## 2026-12-28 — The native engine: no Python on the data path, 1.2× to 3.9× a short program on three jobs
 
 - **Commit:** `503da63` (deletes the Python engine) to `683e8c3` (the last part of the native one).
