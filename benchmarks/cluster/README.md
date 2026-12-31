@@ -43,9 +43,10 @@ publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Pa
 The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
 with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
 sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
-reading cost, and not what sending many rows between pods costs, which `network-traffic` shows. Nautilus cannot
-yet run the other jobs that such records are used for, such as writing out the trips that a filter keeps or
-counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
+reading cost, and not what sending many rows between pods costs. No test shows that yet: the 89,907 rows of
+`network-traffic` are 5 MB on their way to the calling pod. Nautilus cannot yet run the other jobs that such records are
+used for, such as writing out the trips that a filter keeps or counting the trips of each hour:
+`IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
 
 ## The test on page views
 
@@ -160,13 +161,13 @@ three daemons read nothing from the bucket, and the run takes as long as before.
 
 | Test | 1 pod | 2 pods | 3 pods | 4 pods |
 |---|---|---|---|---|
-| `zone-revenue` | 9.07 | 4.67 (1.94) | 3.10 (2.92) | 2.35 (3.85) |
-| `trip-minutes` | 5.94 | 3.18 (1.87) | 2.24 (2.65) | 1.70 (3.49) |
-| `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
-| `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
-| `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |
-| `network-traffic` | 2.82 | 1.74 (1.62) | 1.52 (1.86) | 1.53 (1.84) |
-| `zonal-temperature` | 16.09 | 8.73 (1.84) | 5.84 (2.75) | 4.56 (3.53) |
-| `temperature-extremes` | 21.66 | 11.19 (1.94) | 7.69 (2.82) | 5.96 (3.64) |
-| `crop-moisture` | 12.80 | 7.06 (1.81) | 4.93 (2.60) | 3.88 (3.30) |
-| `monthly-means` | 17.44 | 9.21 (1.89) | 5.97 (2.92) | 4.67 (3.74) |
+| `zone-revenue` | 9.14 | 4.63 (1.97) | 3.15 (2.90) | 2.41 (3.80) |
+| `trip-minutes` | 5.86 | 3.00 (1.95) | 2.16 (2.71) | 1.64 (3.57) |
+| `airport-pickups` | 8.40 | 4.29 (1.96) | 2.98 (2.82) | 2.27 (3.70) |
+| `congestion-surcharge` | 5.41 | 2.92 (1.85) | 1.99 (2.71) | 1.54 (3.50) |
+| `satellite-images` | 9.13 | 5.15 (1.77) | 3.71 (2.46) | 3.05 (2.99) |
+| `network-traffic` | 2.17 | 1.25 (1.74) | 0.97 (2.24) | 0.77 (2.83) |
+| `zonal-temperature` | 16.30 | 8.39 (1.94) | 5.82 (2.80) | 4.49 (3.63) |
+| `temperature-extremes` | 21.75 | 11.24 (1.93) | 7.57 (2.87) | 5.79 (3.76) |
+| `crop-moisture` | 12.71 | 6.96 (1.83) | 4.94 (2.57) | 3.80 (3.34) |
+| `monthly-means` | 17.62 | 9.09 (1.94) | 5.99 (2.94) | 4.69 (3.76) |
