@@ -114,10 +114,10 @@ def test_zarr(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
 
 @pytest.fixture
 def satellite(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    """``benchmarks/satellite.py`` with six small scenes in two months, which lie below ``tmp_path / "mirror"``."""
+    """``benchmarks/jobs/satellite.py`` with six small scenes in two months, which lie below ``tmp_path / "mirror"``."""
     monkeypatch.setenv("TESTS_STORE", "s3://no-bucket")
     monkeypatch.syspath_prepend(pathlib.Path(__file__).parents[1] / "benchmarks")
-    program = importlib.import_module("satellite")
+    program = importlib.import_module("jobs.satellite")
     random = np.random.default_rng(3)
     scenes = []
     # The fifth is of another month than the two before it and of the same week.
@@ -171,7 +171,7 @@ def test_satellite_images(
     expected.mkdir()
     satellite.reference(str(images), expected)
     nt.run(satellite.outputs(str(images), out))
-    assert satellite.difference(out, expected) is None
+    assert satellite.first_difference(out, expected) is None
     assert frames == [[]]
 
 

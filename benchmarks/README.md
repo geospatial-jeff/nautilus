@@ -1,153 +1,60 @@
-# The cluster tests
+# Benchmarks
 
-Ten tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
-divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
-the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
-compared with an expected one, and a run with another result fails.
+Ten jobs on real data, each run on one to four pods of a Kubernetes cluster with one CPU each. They show how close a run
+on N pods comes to taking an Nth of the time on one. Every result is compared with an expected one that pyarrow, numpy or
+rasterio computed, and never nautilus.
 
-The input of every test is in one S3 bucket, in the region of the cluster. No pod has it on a disk of its own:
-the pods read it from the bucket, as the machines of a job in production do, each byte once in a run. The three daemons
-keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a test ask the bucket for less. The first
-call of `run.py` has the calling pod copy the input to the bucket from the servers that publish it. The expected results
-are in the bucket too, and none was computed with nautilus.
+The input is in one S3 bucket in the region of the cluster, and the pods read it from there, as in production. The daemons
+keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a test ask the bucket for less.
 
-Together the tests use every kind of input, of key, of aggregate and of output that nautilus has. A new one belongs here
-if it runs a part of the engine that no other does; what a verb means is tested in `tests/`, on one machine.
-
-| | In the tests |
-|---|---|
-| Input | Parquet (`zone-revenue` and others), GeoTIFF (`satellite-images`, `crop-moisture`, `monthly-means`), Zarr (`zonal-temperature`, `temperature-extremes`) |
-| Key with a few hundred values | the four on trip records |
-| Key with millions of possible values | `network-traffic` |
-| Key that is the same for a whole image or chunk | `satellite-images`, `crop-moisture`, `monthly-means`, `zonal-temperature` |
-| Key that is a coordinate, a raster, the place of a cell | `zonal-temperature`; `satellite-images`, `crop-moisture`; `satellite-images`, `temperature-extremes` |
-| Filter with and, or, not | `crop-moisture` |
-| Output | a table in the calling process (most), Parquet (`network-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
-
-## The four tests on trip records
-
-Their input is every trip of Uber and Lyft in New York City in 2024, as the city's Taxi and Limousine Commission
-publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Parquet files, one per month, with
-239,470,448 trips, 24 columns and 5.8 GB. A run reads them as `nt.read_parquet("s3://BUCKET/fhvhv-2024")`: each pod is dealt some of the
-236 row groups of the files, and asks the store for the columns of its job in them.
-
-| Test | The job | What it reads |
+| Test | The job | The input |
 |---|---|---|
-| `zone-revenue` | For every pickup zone: the trips, and the sums of the fares, the tips, the drivers' pay and the miles. | 5 columns, 1.67 GB |
-| `trip-minutes` | For every length of a trip in whole minutes: the trips, and the sums of the miles and the fares. | 3 columns, 1.27 GB |
-| `airport-pickups` | Of the trips that start at Newark, Kennedy or LaGuardia airport, for every zone they end in: the trips, and the mean fare, miles and minutes. | 5 columns, 1.79 GB |
-| `congestion-surcharge` | Of the trips that paid the state's congestion surcharge, for every pickup zone: the trips, and the sums of the surcharge and the fares. | 3 columns, 0.73 GB |
+| `zone-revenue` | Per pickup zone: the trips, and the sums of fares, tips, drivers' pay and miles | 239 million trips of Uber and Lyft in New York City in 2024: 12 Parquet files, 5.8 GB |
+| `trip-minutes` | Per length in whole minutes: the trips, and the sums of miles and fares | the same |
+| `airport-pickups` | Of the trips from three airports, per zone of arrival: the trips, and the mean fare, miles and minutes | the same |
+| `congestion-surcharge` | Of the trips that paid the surcharge, per pickup zone: the trips, and the sums of surcharge and fares | the same |
+| `network-traffic` | Per network of the visitor: the views, the reloads and the mean width of the screen, written as Parquet | the 100 million page views of ClickBench: 100 Parquet files, 14.7 GB |
+| `zonal-temperature` | The mean along each circle of latitude in every hour | the hourly temperature of two months on 721 x 1,440 points, from ERA5: a Zarr array of 1.5 billion values |
+| `temperature-extremes` | The lowest, the highest and the mean temperature at every point, written as Zarr | the same |
+| `satellite-images` | The largest NDVI of every pixel in each month, written as Zarr, and the mean NDVI of every field in each week, written as Parquet | two bands of 13 Sentinel-2 scenes: 26 GeoTIFFs, 4.4 GB |
+| `crop-moisture` | The lowest and the mean moisture index of every field in each month, without clouds and water | other bands of those scenes, in two resolutions: 39 GeoTIFFs, 3.9 GB |
+| `monthly-means` | The mean of two bands in each month of three years | 607 Sentinel-2 scenes of one tile: 1,214 small GeoTIFFs, 6.4 GB |
 
-`trips.py` has the four programs. The expected result of each is what pyarrow computes from the same bucket.
-
-The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
-with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
-sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
-reading cost, and not what sending many rows between pods costs, which `network-traffic` shows. Nautilus cannot
-yet run the other jobs that such records are used for, such as writing out the trips that a filter keeps or
-counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
-
-## The test on page views
-
-`network-traffic` counts the page views that came from each network, with their reloads and the mean width of the
-screens, and writes a Parquet file. The input is the 100 million page views of the ClickBench benchmark in 100 Parquet
-files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, and lie in no
-order. So every pod holds a state for all of them and sends it to the pod that merges: little is read and much is sent.
-The expected result is what pyarrow computes.
-
-## The two tests on temperatures
-
-Their input is the temperature 2 metres above the ground in every hour of July and August 2023, on a grid of 721 x 1,440
-points, from the reanalysis ERA5 of the European weather centre ECMWF: 1.5 billion values in a Zarr array with a chunk
-per hour. `climate.py` says where it comes from and why it is written anew.
-
-- `zonal-temperature` is the mean along each circle of latitude in every hour, a table with a million rows.
-- `temperature-extremes` is the lowest, the highest and the mean temperature at every point, written as Zarr. Every pod
-  has a value for every point, so whole grids are sent and merged.
-
-The expected results are what numpy computes from the numbers as they were published.
-
-## The test on satellite images
-
-`satellite-images` is the largest NDVI of every pixel in
-each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes, of which it reads a window of
-6,144 x 6,144 pixels. `scenes.json` names the scenes. Of each the job needs two images, red and near infrared, which
-makes 26 files and 4.4 GB in the public bucket `sentinel-cogs`. The calling pod writes both outputs, so what the other
-pods computed crosses to it. The expected result is what rasterio and numpy compute from the public files.
-
-## The test on images of two resolutions
-
-`crop-moisture` is the lowest and the mean moisture index of every field in each month, without clouds and water. The
-scenes, the window and the fields are those of `satellite-images`, and the images are others: two infrared bands with
-pixels of 20 metres, and the picture for the eye, one file with three bands and pixels of 10 metres. They reach nautilus
-through an `ImageSource` of the test's own. The 39 files have 3.9 GB. The expected result is what rasterio and numpy
-compute from the public files.
-
-## The test on many small images
-
-`monthly-means` is the mean of two bands in each month of 2021 to 2023, from the 607 Sentinel-2 scenes of one tile
-that the public bucket has of those years. `archive.json` names them. The bands have pixels of 60 metres, so the 1,214
-files have 6.4 GB together, and the job reads a window of 1,024 x 1,024 pixels of each. There is little to compute in
-an image, so the test shows what opening many of them and dividing them costs. The expected result is what rasterio and
-numpy compute from the public files.
+A new test belongs here if it runs a part of the engine that none of these does. What a verb means is tested in `tests/`.
 
 ## Run them
 
-On EKS, `infra/eks/` makes the cluster, the bucket and a repository for the image, and its Makefile builds the image,
-pushes it and calls `run.py`:
+On AWS, [`infra/eks/`](../infra/eks/README.md) makes the cluster, the bucket and the image:
 
 ```sh
 make -C infra/eks up        # once
-make -C infra/eks expected  # once: the expected results of the tests on images, which need the development environment
-make -C infra/eks           # build, push and run the tests
+make -C infra/eks expected  # once: the expected results of the tests on GeoTIFFs, which need rasterio
+make -C infra/eks           # build, push and run
 ```
 
-On another cluster, build the nautilus image and on it the one of the tests, `benchmarks/Dockerfile`, as `ship`
-in that Makefile does, push it to a registry that the nodes pull from, and name it and the bucket:
+On another cluster, build `benchmarks/Dockerfile` on the nautilus image as `ship` in that Makefile does, and push it to where
+the nodes can pull it. The pods of the namespace `nautilus-tests` must be able to read and write the bucket.
 
 ```sh
-TESTS_STORE=s3://BUCKET python benchmarks/satellite.py expected   # once
-TESTS_STORE=s3://BUCKET python benchmarks/moisture.py expected    # once
-TESTS_STORE=s3://BUCKET python benchmarks/monthly.py expected     # once
-python benchmarks/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
+TESTS_STORE=s3://BUCKET PYTHONPATH=benchmarks python -m jobs expected satellite-images crop-moisture monthly-means
+python benchmarks/run.py --image IMAGE --store s3://BUCKET > results.jsonl
 ```
 
-The cluster must let the pods of the namespace `nautilus-tests` read and write the bucket, and have room for four pods
-with one CPU and 2 GiB each. `run.py` needs `kubectl` and only the standard library of Python. The calling pod must
-reach the two publishers, `d37ci6vzurychx.cloudfront.net` and `sentinel-cogs.s3.us-west-2.amazonaws.com`.
+The first call copies the input to the bucket from the servers that publish it, and the pods stay for the next call.
+`--tests`, `--pods` and `--runs` choose what runs. An image that was built again under the same name is not taken, because
+Kubernetes sees no change.
 
-`run.py` makes the namespace with the four pods and the secret that they share. Then every test runs on 1, 2, 3 and 4
-pods, three times each; `--tests`, `--pods` and `--runs` choose fewer.
-
-The pods stay for the next call. A call with an `--image` of another name has them take it. An image that was built
-again under the same name is not taken, because the cluster sees no change: before you run one, remove the pods with
-`kubectl delete namespace nautilus-tests`. After a change to the calling pod in `pods.yaml`, which Kubernetes applies
-to no pod that exists, `kubectl delete pod caller` is enough: the next call makes it again.
+An expected result is computed only if the bucket has none. After a change to a job, compute it anew with
+`python -m jobs expected TEST`, for the tests on GeoTIFFs as above and for the others in the calling pod.
 
 ## Read the results
 
-`run.py` prints a table of the median times to standard error, and to standard output one JSON line for each test
-and number of pods. In a line, `seconds` is the median of the runs and `seconds_range` the fastest and the
-slowest, `difference` is `null` if every result was the expected one, `image` is the digest of the image that
-the pods ran, and `runs` has what `job.py` printed for each run. If a run failed, the line has `failed` with what
-that run said, and `seconds` is of the runs that finished. The exit status is 1 if a run failed or a result
-differed.
+`run.py` prints a table of the median times to standard error, and to standard output one JSON line per test and number of
+pods. In a line, `seconds` is the median, `seconds_range` the fastest and the slowest run, and `difference` is `null` if
+every result was the expected one. `runs` has each run with the summary of nautilus's report: what the time of every pod
+went to is in `per_process`. A result that differs, or a run that fails, makes the exit status 1.
 
-A run has three records of what happened in it:
-
-- `telemetry` is what nautilus recorded of every pod; `facts` in `job.py` says what each number is. Compare the
-  splits and rows of the pods of one run to see whether the deal was even: in `zone-revenue` on four pods, for
-  example, the pods were dealt 59, 58, 60 and 59 row groups, and each had between 59.0 and 60.4 million trips.
-- `timeline` is when the run reached each of its points, in seconds from its start; `timeline` in `job.py` names
-  the points. A run that takes longer than any of its pods worked has that time between two of them.
-- `sockets` is what the network stack of each pod counted during the run: the connections it opened and
-  accepted, those that were reset, the TCP segments it sent again, and the UDP datagrams it sent and received,
-  which in these pods are the questions to the name server and its answers. `run.py` reads them from the pod, so
-  they hold what no process counts of itself; `_SOCKETS` and `Cluster.sockets` in `run.py` say where each comes
-  from and which counts mean nothing.
-
-`compare.py BEFORE AFTER` puts the times of two such files side by side and marks the differences that are larger
-than those between two calls on one image.
+`compare.py BEFORE AFTER` puts two such files side by side and marks the differences that are larger than the noise.
 
 ## Times on EKS
 

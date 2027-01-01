@@ -64,8 +64,7 @@ ship:
 # On this machine and not in a pod, because it needs rasterio, which only the development environment has.
 expected:
 	AWS_PROFILE=$(call output,aws_profile) AWS_REGION=$(call output,region) TESTS_STORE=s3://$(call output,bucket) \
-	  sh -c 'for test in satellite moisture monthly; do \
-	    $(ROOT)/.venv/bin/python $(ROOT)/benchmarks/$$test.py expected || exit 1; done'
+	  PYTHONPATH=$(ROOT)/benchmarks $(ROOT)/.venv/bin/python -m jobs expected satellite-images crop-moisture monthly-means
 
 # `run.py` has the pods take the image that `ship` named, and then runs the tests on them.
 test:

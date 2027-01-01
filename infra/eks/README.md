@@ -62,13 +62,12 @@ on four pods took 16 seconds, in which the pods also took the new image. The fou
 - The image build keeps what cargo compiled, so a change compiles the crates it touches.
 - The input and the expected results stay in the bucket, also when the nodes go.
 
-A change to a program that runs in the pods, such as `benchmarks/job.py`, needs `make ship` too, which then
+A change to `benchmarks/jobs/`, which runs in the pods, needs `make ship` too, which then
 builds only the last layer of the image. One to `run.py` or `pods.yaml` does not.
 
 ## What the cluster records
 
-What a pod did in a run is in the line that `run.py` prints for it: what nautilus recorded in that pod, when the
-steps of the run ended, and what the pod's sockets counted (`benchmarks/README.md`). Prometheus has what
+What nautilus recorded of a run is in the line that `run.py` prints for it (`benchmarks/README.md`). Prometheus has what
 no process of a run can count, because it happens in another pod or on the node:
 
 ```sh

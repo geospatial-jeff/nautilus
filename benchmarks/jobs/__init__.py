@@ -1,0 +1,16 @@
+"""The jobs of the benchmarks, which run in the pods: ``python -m jobs``. ``run.py`` reads :data:`TESTS` on a machine
+that has only Python, so this file imports nothing."""
+
+#: The module of each test.
+TESTS = {
+    "zone-revenue": "trips",
+    "trip-minutes": "trips",
+    "airport-pickups": "trips",
+    "congestion-surcharge": "trips",
+    "network-traffic": "traffic",
+    "zonal-temperature": "climate",
+    "temperature-extremes": "climate",
+    "satellite-images": "satellite",
+    "crop-moisture": "moisture",
+    "monthly-means": "monthly",
+}

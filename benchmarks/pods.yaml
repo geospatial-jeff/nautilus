@@ -1,9 +1,9 @@
-# The pods that compute in the cluster tests: one that calls and three worker daemons. `run.py` applies this to its
+# The pods of the benchmarks: one that calls and three worker daemons. `run.py` applies this to its
 # namespace, after it has made the secret that the pods share, and puts the image in.
 #
 # Keep the pods alike, with one CPU each and one thread in its process: the tests compare the times of a run on
-# different numbers of pods. The limit of 1500MB that the daemons get here is the one that `job.py` gives the pod that
-# calls. Of them 500MB are for the cache: on four pods the daemons together can keep what `satellite-images` reads.
+# different numbers of pods. `jobs/__main__.py` gives the pod that calls the same limit of 1500MB as the daemons get here.
+# Of theirs, 500MB are for the cache: on four pods the daemons together can keep what `satellite-images` reads.
 
 # Gives each daemon a name that stays, daemon-N.daemons, at which the calling pod dials it.
 apiVersion: v1
@@ -97,50 +97,53 @@ spec:
 ---
 # The pod that calls. It only waits: `run.py` starts each run in it. Placed and sized as a daemon is, and given the
 # same variables.
-apiVersion: v1
-kind: Pod
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: caller
-  labels:
-    app.kubernetes.io/name: nautilus-tests
-    app.kubernetes.io/component: caller
 spec:
-  terminationGracePeriodSeconds: 2
-  dnsConfig:
-    options:
-      - name: ndots
-        value: "2"
-  affinity:
-    podAntiAffinity:
-      preferredDuringSchedulingIgnoredDuringExecution:
-        - weight: 100
-          podAffinityTerm:
-            labelSelector:
-              matchLabels:
-                app.kubernetes.io/name: nautilus-tests
-            topologyKey: kubernetes.io/hostname
-  containers:
-    - name: caller
-      image: nautilus:tests
-      imagePullPolicy: IfNotPresent
-      command: ["sleep", "infinity"]
-      env:
-        - name: NAUTILUS_CLUSTER_SECRET
-          valueFrom:
-            secretKeyRef:
-              name: nautilus-cluster-secret
-              key: secret
-      volumeMounts:
-        - name: data
-          mountPath: /data
-      resources:
-        requests:
-          cpu: "1"
-          memory: 2Gi
-        limits:
-          cpu: "1"
-          memory: 2Gi
-  volumes:
-    # For the expected result of `satellite-images` and the outputs of a run. No input is in it.
-    - name: data
-      emptyDir: {}
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nautilus-tests
+      app.kubernetes.io/component: caller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nautilus-tests
+        app.kubernetes.io/component: caller
+    spec:
+      terminationGracePeriodSeconds: 2
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: nautilus-tests
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: caller
+          image: nautilus:tests
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          env:
+            - name: NAUTILUS_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nautilus-cluster-secret
+                  key: secret
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
