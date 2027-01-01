@@ -728,12 +728,12 @@ def bench_check(
     """Re-run every pipeline and gate it against ``baseline``, failing (exit 1) on a regression or an
     output change.
 
-    The baseline is recorded once, on the pinned benchmark runner. Throughput is only comparable on that
-    hardware, so a run anywhere else (a dev laptop, a shared CI runner) reports ``machine-differs``: the
-    output, which does not depend on the machine, is still checked, but throughput is not gated, so an
-    off-box run never fails on a speed delta it cannot trust. ``--update`` re-records the baseline from this
-    run — do it on the pinned runner, to move the reference after an intended perf change. If there is no
-    baseline yet, it records one of all built-in benchmarks.
+    Throughput is only comparable on the machine that the baseline was recorded on, so a run anywhere
+    else reports ``machine-differs``: the output, which does not depend on the machine, is still
+    checked, but throughput is not gated, so an off-box run never fails on a speed delta it cannot
+    trust. ``--update`` re-records the baseline from this run — do it on that machine, to move the
+    reference after an intended perf change. If there is no baseline yet, it records one of all built-in
+    benchmarks.
     """
     if not baseline.exists():
         if update:
@@ -741,7 +741,7 @@ def bench_check(
             return
         console.print(
             f"[red]no baseline at[/red] {baseline}  "
-            "(create one with `nautilus bench-check --update` on the benchmark runner)"
+            "(create one with `nautilus bench-check --update`)"
         )
         raise typer.Exit(code=2)
     base = _load_baseline(baseline)

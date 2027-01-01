@@ -295,9 +295,9 @@ Zarr output are not compared, only their number.
 
 ### bench-check
 
-Re-run every pipeline in the baseline at its recorded scale and fail on any regression or output change
-— the CI regression gate. A change counts only when it clears both the threshold and twice the run-to-run
-noise. On another machine than that of the baseline, only the output is compared.
+Re-run every pipeline in the baseline at its recorded scale and fail on any regression or output change.
+A change counts only when it clears both the threshold and twice the run-to-run noise. On another
+machine than that of the baseline, only the output is compared.
 
 ```
 nautilus bench-check [options]

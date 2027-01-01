@@ -21,7 +21,7 @@ resource "aws_iam_role_policy_attachment" "cluster" {
 resource "aws_eks_cluster" "tests" {
   name     = var.project
   role_arn = aws_iam_role.cluster.arn
-  version  = var.kubernetes_version
+  version  = "1.37"
 
   # The API server is reached from the internet, by whoever AWS lets in: a developer's kubectl has no other way to
   # a cluster in a network of its own.

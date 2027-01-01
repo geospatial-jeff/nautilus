@@ -1,55 +1,45 @@
 # The steps of a change to the engine on the EKS environment. README.md says what each makes and what it costs.
 #
-#   make up        once: the cluster, its nodes, the image repository, the bucket and Prometheus
+#   make up        once: the cluster, its nodes, the image repository and the bucket
 #   make expected  once: the expected results of the tests on images
 #   make           for each change: ship, then test
 #   make compare   the times of the last `make test` beside those of the one before
-#   make query     what Prometheus recorded: Q='a PromQL query'
 #   make down      the nodes go; the cluster, the images and the bucket stay
 #   make destroy   everything goes
 
-TF       ?= tofu
-NODES    ?= 6
 # The name that `up` gives the cluster in the kubeconfig.
-CONTEXT  ?= nautilus-eks
+CONTEXT  := nautilus-eks
 # More arguments of benchmarks/run.py, as `ARGS="--tests zone-revenue --runs 1"`.
 ARGS     ?=
 # What `make test` writes. A file for each call, named by the time it began, so that the times of an image stay
 # to compare the next one with.
 RESULTS  ?= results/$(shell date -u +%Y-%m-%dT%H%M%SZ).jsonl
-# The two files of `make compare`. Without them, the two newest of results/.
-BEFORE   ?=
-AFTER    ?=
-# The PromQL query of `make query`.
-Q        ?=
 ROOT     := $(abspath ../..)
-# Prometheus's HTTP API, as a path of the API server of the cluster.
-PROMETHEUS := /api/v1/namespaces/monitoring/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1
 
 # The outputs are read in the recipes and not by make, which would read them before `apply` has written them.
-output = $$($(TF) output -raw $(1))
+output = $$(tofu output -raw $(1))
 
-.PHONY: cycle up down destroy expected ship test compare query
+.PHONY: cycle up down destroy expected ship test compare
 cycle: ship test
 
 up:
-	$(TF) init -input=false
-	$(TF) apply -input=false -auto-approve -var nodes=$(NODES)
+	tofu init -input=false
+	tofu apply -input=false -auto-approve
 	aws eks update-kubeconfig --name $(call output,cluster) --region $(call output,region) \
 	  --profile $(call output,aws_profile) --alias $(CONTEXT)
 
 down:
-	$(TF) apply -input=false -auto-approve -var nodes=0
+	tofu apply -input=false -auto-approve -var nodes=0
 
 destroy:
-	$(TF) destroy -input=false
+	tofu destroy -input=false
 
 # First the nautilus image, then on it the one that the pods of the tests run.
 # The tag is the start of the image's own digest, so an image that did not change is pushed and named as before,
 # and the pods keep running it.
 ship:
-	docker build --platform $(call output,platform) --tag nautilus:eks $(ROOT)
-	docker build --platform $(call output,platform) --tag nautilus:eks-tests --build-arg NAUTILUS=nautilus:eks \
+	docker build --platform linux/amd64 --tag nautilus:eks $(ROOT)
+	docker build --platform linux/amd64 --tag nautilus:eks-tests --build-arg NAUTILUS=nautilus:eks \
 	  --file $(ROOT)/benchmarks/Dockerfile $(ROOT)/benchmarks
 	@set -e; \
 	repository=$(call output,repository); \
@@ -75,12 +65,4 @@ test:
 
 # The names of the files are times, so the last two in the order of their names are the two newest.
 compare:
-	@python3 $(ROOT)/benchmarks/compare.py \
-	  $(or $(BEFORE),$$(ls results/*.jsonl | tail -2 | head -1)) $(or $(AFTER),$$(ls results/*.jsonl | tail -1))
-
-# Prometheus listens only inside the cluster, so the query goes through the API server. The answer is the JSON of
-# Prometheus's HTTP API. The query is passed in the environment, so that make and the shell leave its quotes alone.
-query: export QUERY = $(Q)
-query:
-	@kubectl --context $(CONTEXT) get --raw "$(PROMETHEUS)/query?query=$$(python3 -c \
-	  'import os, urllib.parse; print(urllib.parse.quote(os.environ["QUERY"]))')"
+	@python3 $(ROOT)/benchmarks/compare.py $$(ls results/*.jsonl | tail -2)

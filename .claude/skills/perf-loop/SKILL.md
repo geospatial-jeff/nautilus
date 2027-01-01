@@ -47,11 +47,9 @@ any scale; only the absolute wall changes.
 
 Two different jobs, two tools: `nautilus run … --save report.json` for *one* run you read to **find** the
 bottleneck (step 2), and `nautilus bench <pipeline>` to **measure** throughput rigorously once you have a
-change (step 4). The committed baseline lives in `benchmarks/baseline.json`, recorded on the pinned
-self-hosted benchmark runner; `nautilus bench-check` re-runs the benchmarks and gates against it, failing
-on any regression or output change. On the pinned runner (CI, the `bench-pinned` workflow) throughput is
-gated; run it anywhere else and it reports `machine-differs` — the machine-independent digest still gates,
-throughput does not, so an off-box run never false-fails. Run it before declaring a change done.
+change (step 4). `nautilus bench-check --update` records a baseline in `benchmarks/baseline.json` before the
+change, and `nautilus bench-check` afterwards fails on any regression or output change. On another machine than
+that of the baseline it compares only the output.
 
 ## 2. Read the report
 

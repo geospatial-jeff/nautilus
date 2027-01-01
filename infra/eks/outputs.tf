@@ -18,12 +18,7 @@ output "repository" {
   value       = aws_ecr_repository.nautilus.repository_url
 }
 
-output "platform" {
-  description = "What the image is built for: the architecture of the nodes, as Docker names it."
-  value       = var.architecture == "arm64" ? "linux/arm64" : "linux/amd64"
-}
-
 output "bucket" {
-  description = "The bucket of the tests' inputs."
+  description = "The bucket of the benchmarks."
   value       = aws_s3_bucket.tests.bucket
 }

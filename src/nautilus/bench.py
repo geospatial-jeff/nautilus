@@ -41,8 +41,8 @@ DEFAULT_THRESHOLD = 0.07
 DEFAULT_BASELINE = Path("benchmarks/baseline.json")
 
 #: A wider regression floor for individual benchmarks that swing more than the global floor allows on the
-#: pinned runner. Applied per-benchmark, never to the whole gate. Give the reason beside each entry, and
-#: drop it once the cause is found and fixed. Empty until the runner has shown such a benchmark.
+#: machine of the baseline. Applied per-benchmark, never to the whole gate. Give the reason beside each entry,
+#: and drop it once the cause is found and fixed.
 PER_BENCHMARK_FLOOR: dict[str, float] = {}
 
 
@@ -91,7 +91,7 @@ class Environment:
 
 def _cpu_model() -> str:
     """The CPU model, recorded so :func:`_same_machine` can tell whether a run is on the same hardware as
-    the baseline (the pinned benchmark runner). ``platform.processor()`` is empty on Linux, so read
+    the baseline. ``platform.processor()`` is empty on Linux, so read
     ``/proc/cpuinfo``'s ``model name``; fall back to the architecture, then ``"unknown"``."""
     try:
         with open("/proc/cpuinfo") as f:
@@ -357,11 +357,11 @@ class Comparison:
 
 
 def _same_machine(a: Environment, b: Environment) -> bool:
-    """Whether two runs are on comparable hardware, so a throughput delta is meaningful. The baseline is
-    recorded on the pinned benchmark runner; a run on any other machine (a dev laptop, a shared CI runner)
-    differs in OS image (``platform``) or CPU model (``processor``), and a memory-bound pipeline's
-    throughput swings with the CPU — so a mismatch reads as ``machine-differs`` (throughput skipped,
-    output still checked) rather than a false regression."""
+    """Whether two runs are on comparable hardware, so a throughput delta is meaningful. A run on
+    another machine than that of the baseline differs in OS image (``platform``) or CPU model
+    (``processor``), and a memory-bound pipeline's throughput swings with the CPU — so a mismatch reads
+    as ``machine-differs`` (throughput skipped, output still checked) rather than a false regression.
+    """
     return a.platform == b.platform and a.processor == b.processor
 
 
@@ -421,7 +421,7 @@ def save_baseline(path: Path, results: dict[str, BenchResult]) -> None:
     payload = {
         "version": BASELINE_VERSION,
         "note": (
-            "Throughput is recorded on the pinned benchmark runner and gated only on matching hardware "
+            "Throughput is gated only on the hardware that it was recorded on "
             "(see each entry's environment); the row counts and value_digests are portable and anchor output "
             "correctness on any machine. Maintained by `nautilus bench-check --update`."
         ),

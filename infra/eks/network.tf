@@ -1,7 +1,6 @@
 # A network of its own, which shares nothing with the rest of the account.
 resource "aws_vpc" "cluster" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_support   = true
+  cidr_block           = "10.43.0.0/16"
   enable_dns_hostnames = true
   tags                 = { Name = var.project }
 }
@@ -23,7 +22,7 @@ resource "aws_subnet" "public" {
   count                   = 2
   vpc_id                  = aws_vpc.cluster.id
   availability_zone       = data.aws_availability_zones.available.names[count.index]
-  cidr_block              = cidrsubnet(var.vpc_cidr, 4, count.index)
+  cidr_block              = cidrsubnet(aws_vpc.cluster.cidr_block, 4, count.index)
   map_public_ip_on_launch = true
   tags                    = { Name = "${var.project}-${count.index}" }
 }

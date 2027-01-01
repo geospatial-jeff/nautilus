@@ -85,9 +85,8 @@ the engine forces a change. Its page returns with it.
    on climate data. Of `main`'s example programs `sentinel2_ndvi.py` and `two_worker.py` are back. The others need text
    keys, images as cells or a Python function.
 5. **Benchmark tools:** `nautilus bench` and `bench-check`, a digest of the result that ignores
-   row order and rounding, the synthetic benchmarks, the workflows of the gate on a fixed machine and the Terraform of
-   that machine. Left: `.claude/skills/perf-loop` still describes the engine of `main`; the machine has to be recreated,
-   because a job now needs a compiler, and `bench-rebaseline.yml` has to record a baseline before the gate can pass.
+   row order and rounding, and the synthetic benchmarks. Left: `.claude/skills/perf-loop` still describes the engine of
+   `main`.
 6. **The Python API:** `drop`, `rename`, `with_column` and `count_by`; `plan`, the plan as
    data; `run_async`; `nautilus.testing`, the helpers for testing a pipeline. Left: a `pyarrow` table as input.
 **Left in this step:** an error when a file on a local path, or in a store that sends no `ETag`, changes between planning
