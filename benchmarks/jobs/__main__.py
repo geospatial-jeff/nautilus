@@ -11,8 +11,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import pathlib
-import sys
 import tempfile
 import time
 from types import ModuleType
@@ -22,23 +22,11 @@ import nautilus as nt
 from jobs import TESTS
 from jobs.common import has_expected
 
-#: Of this process. The daemons get theirs in ``pods.yaml``, and a process with more threads is dealt more of a run: keep
-#: the two the same.
-THREADS, MEMORY = 1, "1500MB"
-
-
-def modules_of(tests: list[str]) -> dict[ModuleType, list[str]]:
-    """The modules of these tests, each with the tests that it has among them."""
-    modules: dict[ModuleType, list[str]] = {}
-    for test in tests:
-        modules.setdefault(importlib.import_module(f"jobs.{TESTS[test]}"), []).append(test)
-    return modules
-
 
 def prepare(tests: list[str]) -> None:
-    for module, its_tests in modules_of(tests).items():
+    for module in modules_of(tests):
         module.prepare()
-        if not all(map(has_expected, its_tests)):
+        if not all(map(has_expected, module.TESTS)):
             module.expected()
 
 
@@ -47,13 +35,20 @@ def expected(tests: list[str]) -> None:
         module.expected()
 
 
+def modules_of(tests: list[str]) -> set[ModuleType]:
+    return {importlib.import_module(f"jobs.{TESTS[test]}") for test in tests}
+
+
 def run(name: str, daemons: list[str]) -> None:
-    """``seconds`` are those of the job: to open its input, plan, run and complete its output. ``difference`` is the first
-    from the expected result, or ``null``. ``report`` is the summary of nautilus's report."""
-    (module,) = modules_of([name])
-    test = module.TESTS[name]
+    """``seconds`` are those of the job: to open its input, plan, run and complete its output. ``difference`` is the
+    first from the expected result, or ``null``. ``report`` is the summary of nautilus's report."""
+    test = importlib.import_module(f"jobs.{TESTS[name]}").TESTS[name]
     registry = nt.RecorderRegistry()
-    options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
+    options: dict[str, Any] = {
+        "threads": int(os.environ["THREADS"]),
+        "memory": os.environ["MEMORY"],
+        "registry": registry,
+    }
     if daemons:
         addresses = (daemon.rpartition(":") for daemon in daemons)
         options["daemons"] = [(host, int(port)) for host, _, port in addresses]
@@ -78,11 +73,10 @@ def main() -> None:
     parsed = parser.parse_args()
     if parsed.command == "run":
         run(parsed.test, parsed.daemons)
-        return
-    try:
-        (prepare if parsed.command == "prepare" else expected)(parsed.tests)
-    except ModuleNotFoundError as missing:
-        sys.exit(f"this machine has no {missing.name}: run `make -C infra/eks expected` on yours")
+    elif parsed.command == "prepare":
+        prepare(parsed.tests)
+    else:
+        expected(parsed.tests)
 
 
 if __name__ == "__main__":

@@ -4,12 +4,13 @@ their files are small."""
 
 from __future__ import annotations
 
-import collections
 import concurrent.futures
 import json
 import pathlib
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import nautilus as nt
 from jobs.common import collected, write_expected
@@ -45,21 +46,26 @@ def prepare() -> None:
 
 
 def expected() -> None:
-    def total(address: str) -> tuple[int, int]:
-        """The sum and the number of the pixels of an image that are not missing, which 0 means in these files."""
-        pixels = read(address, WINDOW)
-        return int(pixels.sum(dtype="int64")), int((pixels != 0).sum())
+    def pixels(address: str) -> np.ndarray:
+        image = read(address, WINDOW).astype("f4")
+        # A band stores 0 where it has no data.
+        image[image == 0] = np.nan
+        return image
 
     items = images(SOURCE).items()
-    sums: collections.Counter[tuple[str, str]] = collections.Counter()
-    counts: collections.Counter[tuple[str, str]] = collections.Counter()
+    rows = []
     with concurrent.futures.ThreadPoolExecutor(TOGETHER) as threads:
-        for band in BANDS:
-            found = threads.map(total, items[band].to_pylist())
-            for month, (added, count) in zip(items["month"].to_pylist(), found, strict=True):
-                sums[band, month] += added
-                counts[band, month] += count
-    months = sorted(set(items["month"].to_pylist()))
-    result = {band: [sums[band, month] / counts[band, month] for month in months] for band in BANDS}
-    pixels = [counts["coastal", month] for month in months]
-    write_expected("monthly-means", pa.table({"month": months, **result, "pixels": pixels}))
+        for month in sorted(set(items["month"].to_pylist())):
+            scenes = items.filter(pc.field("month") == month)
+            coastal, nir09 = (
+                np.stack(list(threads.map(pixels, scenes[band].to_pylist()))) for band in BANDS
+            )
+            rows.append(
+                {
+                    "month": month,
+                    "coastal": np.nanmean(coastal, dtype="f8"),
+                    "nir09": np.nanmean(nir09, dtype="f8"),
+                    "pixels": np.count_nonzero(~np.isnan(coastal)),
+                }
+            )
+    write_expected("monthly-means", pa.Table.from_pylist(rows))

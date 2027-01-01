@@ -3,12 +3,10 @@ pyarrow computes from the same files."""
 
 from __future__ import annotations
 
-import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.dataset
 
 import nautilus as nt
-from jobs.common import HOME, collected, copy_all, mean, path_of, store, totals, write_expected
+from jobs.common import HOME, by_pyarrow, collected, copy_all, write_expected
 from nautilus import col, count
 
 #: Where the city's Taxi and Limousine Commission serves its files.
@@ -82,53 +80,42 @@ def prepare() -> None:
 
 
 def expected() -> None:
-    field = pa.dataset.field
-    fares, miles = field("base_passenger_fare"), field("trip_miles")
-    tests = {
+    began, arrived = pc.field("PULocationID"), pc.field("DOLocationID")
+    fares, miles, seconds = (
+        pc.field(n) for n in ("base_passenger_fare", "trip_miles", "trip_time")
+    )
+    surcharge, trips = pc.field("congestion_surcharge"), pc.scalar(1)
+    tables = {
         "zone-revenue": by_pyarrow(
-            {
-                "zone": field("PULocationID"),
+            ADDRESS,
+            {"zone": began},
+            sums={
+                "trips": trips,
                 "fares": fares,
-                "tips": field("tips"),
-                "driver_pay": field("driver_pay"),
+                "tips": pc.field("tips"),
+                "driver_pay": pc.field("driver_pay"),
                 "miles": miles,
-            }
+            },
         ),
         # A division of integers, so it cuts the seconds off as the cast of the job does.
         "trip-minutes": by_pyarrow(
-            {"minutes": pc.divide(field("trip_time"), 60), "miles": miles, "fares": fares}
+            ADDRESS,
+            {"minutes": pc.divide(seconds, 60)},
+            sums={"trips": trips, "miles": miles, "fares": fares},
         ),
         "airport-pickups": by_pyarrow(
-            {
-                "zone": field("DOLocationID"),
-                "fare": fares,
-                "miles": miles,
-                "minutes": pc.divide(field("trip_time").cast(pa.float64()), 60.0),
-            },
-            field("PULocationID").isin(AIRPORTS),
-            means=True,
+            ADDRESS,
+            {"zone": arrived},
+            sums={"trips": trips},
+            means={"fare": fares, "miles": miles, "minutes": seconds.cast("float64") / 60},
+            where=began.isin(AIRPORTS),
         ),
         "congestion-surcharge": by_pyarrow(
-            {
-                "zone": field("PULocationID"),
-                "surcharge": field("congestion_surcharge"),
-                "fares": fares,
-            },
-            field("congestion_surcharge") > 0,
+            ADDRESS,
+            {"zone": began},
+            sums={"trips": trips, "surcharge": surcharge, "fares": fares},
+            where=surcharge > 0,
         ),
     }
-    for test, table in tests.items():
+    for test, table in tables.items():
         write_expected(test, table)
-
-
-def by_pyarrow(
-    columns: dict[str, pc.Expression], where: pc.Expression | None = None, means: bool = False
-) -> pa.Table:
-    """Per value of the first column: the trips, and the sum or the mean of each other column."""
-    trips = pa.dataset.dataset(path_of(ADDRESS), filesystem=store())
-    key, *values = columns
-    # One file at a time, because a pod has no room for a year of trips.
-    batches = trips.to_batches(columns=columns, filter=where, fragment_readahead=1)
-    found = totals((pa.Table.from_batches([batch]) for batch in batches), key, values)
-    of = {name: mean(found, name) if means else found[f"{name}_sum"] for name in values}
-    return pa.table({key: found[key], "trips": found["count_all"]} | of)

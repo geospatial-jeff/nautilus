@@ -1,8 +1,8 @@
 """Run the benchmarks on the pods of a Kubernetes cluster: ``run.py --image IMAGE --store s3://BUCKET``.
 
-It needs ``kubectl`` and only the standard library of Python. A call is safe to repeat: it makes what is missing, such as
-the pods and the input in the bucket. All runs of a round come before those of the next, so that a machine that slows
-down for a while slows every test alike.
+It needs ``kubectl`` and only the standard library of Python. A call is safe to repeat: it makes what is missing, such
+as the pods and the input in the bucket. All runs of a round come before those of the next, so that a machine that
+slows down for a while slows every test alike.
 """
 
 from __future__ import annotations
@@ -77,39 +77,37 @@ def main() -> None:
     runs: dict[tuple[str, int], list[dict[str, Any]]] = {
         (test, pods): [] for test in parsed.tests for pods in parsed.pods
     }
-    try:
-        cluster.set_up(parsed.image)
-        cluster.jobs("prepare", *parsed.tests)
-        for _ in range(parsed.runs):
-            for (test, pods), results in runs.items():
+    failed = False
+    cluster.set_up(parsed.image)
+    cluster.jobs("prepare", *parsed.tests)
+    for _ in range(parsed.runs):
+        for (test, pods), results in runs.items():
+            try:
                 results.append(cluster.run(test, pods))
-                print(f"{test} on {pods}: {results[-1]['seconds']:.2f}", file=sys.stderr)
-    except subprocess.CalledProcessError as failed:
-        # What went wrong is on standard error already: kubectl and the pod have written it there.
-        sys.exit(failed.returncode)
+            except subprocess.CalledProcessError:
+                # The pod has written what went wrong to standard error.
+                print(f"{test} on {pods}: a run failed", file=sys.stderr)
+                failed = True
 
-    medians = {}
     for (test, pods), results in runs.items():
+        if not results:
+            continue
         seconds = [result["seconds"] for result in results]
-        medians[test, pods] = statistics.median(seconds)
         line = {
             "test": test,
             "pods": pods,
             "image": parsed.image,
-            "seconds": medians[test, pods],
+            "seconds": statistics.median(seconds),
             "seconds_range": [min(seconds), max(seconds)],
             "difference": next(filter(None, (result["difference"] for result in results)), None),
             "runs": results,
         }
         print(json.dumps(line))
-
-    print(f"\n{'seconds':<22}" + "".join(f"{pods:>8}" for pods in parsed.pods), file=sys.stderr)
-    for test in parsed.tests:
-        cells = "".join(f"{medians[test, pods]:>8.2f}" for pods in parsed.pods)
-        print(f"{test:<22}{cells}", file=sys.stderr)
-    wrong = [test for (test, _), results in runs.items() if any(r["difference"] for r in results)]
-    if wrong:
-        sys.exit(f"wrong results: {', '.join(dict.fromkeys(wrong))}")
+        print(
+            f"{test} on {pods}: {line['seconds']:.2f} {line['difference'] or ''}", file=sys.stderr
+        )
+        failed |= line["difference"] is not None
+    sys.exit(int(failed))
 
 
 if __name__ == "__main__":

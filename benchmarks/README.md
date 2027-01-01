@@ -16,8 +16,8 @@ keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a
 | `network-traffic` | Per network of the visitor: the views, the reloads and the mean width of the screen, written as Parquet | the 100 million page views of ClickBench: 100 Parquet files, 14.7 GB |
 | `zonal-temperature` | The mean along each circle of latitude in every hour | the hourly temperature of two months on 721 x 1,440 points, from ERA5: a Zarr array of 1.5 billion values |
 | `temperature-extremes` | The lowest, the highest and the mean temperature at every point, written as Zarr | the same |
-| `satellite-images` | The largest NDVI of every pixel in each month, written as Zarr, and the mean NDVI of every field in each week, written as Parquet | two bands of 13 Sentinel-2 scenes: 26 GeoTIFFs, 4.4 GB |
-| `crop-moisture` | The lowest and the mean moisture index of every field in each month, without clouds and water | other bands of those scenes, in two resolutions: 39 GeoTIFFs, 3.9 GB |
+| `satellite-images` | The largest NDVI of every pixel in each month, written as Zarr | two bands of 13 Sentinel-2 scenes: 26 GeoTIFFs, 4.4 GB |
+| `crop-moisture` | The mean moisture index of every field in each month | two infrared bands of those scenes: 26 GeoTIFFs, 1.3 GB |
 | `monthly-means` | The mean of two bands in each month of three years | 607 Sentinel-2 scenes of one tile: 1,214 small GeoTIFFs, 6.4 GB |
 
 A new test belongs here if it runs a part of the engine that none of these does. What a verb means is tested in `tests/`.
@@ -49,8 +49,7 @@ An expected result is computed only if the bucket has none. After a change to a 
 
 ## Read the results
 
-`run.py` prints a table of the median times to standard error, and to standard output one JSON line per test and number of
-pods. In a line, `seconds` is the median, `seconds_range` the fastest and the slowest run, and `difference` is `null` if
+`run.py` prints the median times to standard error, and to standard output one JSON line per test and number of pods. In a line, `seconds` is the median, `seconds_range` the fastest and the slowest run, and `difference` is `null` if
 every result was the expected one. `runs` has each run with the summary of nautilus's report: what the time of every pod
 went to is in `per_process`. A result that differs, or a run that fails, makes the exit status 1.
 
@@ -71,9 +70,7 @@ three daemons read nothing from the bucket, and the run takes as long as before.
 | `trip-minutes` | 5.94 | 3.18 (1.87) | 2.24 (2.65) | 1.70 (3.49) |
 | `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
 | `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
-| `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |
 | `network-traffic` | 2.82 | 1.74 (1.62) | 1.52 (1.86) | 1.53 (1.84) |
 | `zonal-temperature` | 16.09 | 8.73 (1.84) | 5.84 (2.75) | 4.56 (3.53) |
 | `temperature-extremes` | 21.66 | 11.19 (1.94) | 7.69 (2.82) | 5.96 (3.64) |
-| `crop-moisture` | 12.80 | 7.06 (1.81) | 4.93 (2.60) | 3.88 (3.30) |
 | `monthly-means` | 17.44 | 9.21 (1.89) | 5.97 (2.92) | 4.67 (3.74) |

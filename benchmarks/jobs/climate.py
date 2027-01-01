@@ -14,7 +14,7 @@ import json
 import pathlib
 import tempfile
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 import numcodecs
@@ -32,11 +32,11 @@ SOURCE = (
     "full_37-1h-0p25deg-chunk-1.zarr-v3"
 )
 ADDRESS = f"{HOME}/era5-2023-summer.zarr"
-#: The places along the time of the archive, which counts hours from the beginning of 1900.
 HOURS = 62 * 24
+#: The archive counts hours from the beginning of 1900.
 FIRST = (datetime.date(2023, 7, 1) - datetime.date(1900, 1, 1)).days * 24
 TIMES = np.arange(FIRST, FIRST + HOURS)
-TOGETHER = 16
+GRID = (721, 1440)
 
 
 def zonal() -> nt.Dataset:
@@ -61,7 +61,7 @@ def difference_of_extremes(folder: pathlib.Path, _: None) -> str | None:
 
 def by_point(grids: dict[str, np.ndarray]) -> pa.Table:
     """A row per point, which its place in the grids names, because nautilus writes no coordinates."""
-    row, column = np.indices(next(iter(grids.values())).shape)
+    row, column = np.indices(GRID)
     values = {name: grid.ravel() for name, grid in grids.items()}
     return pa.table({"row": row.ravel(), "column": column.ravel(), **values})
 
@@ -85,69 +85,59 @@ def published(array: str, chunk: str) -> np.ndarray:
     )
 
 
-def each_hour[T](work: Callable[[int, np.ndarray], T]) -> Iterator[T]:
-    """What ``work`` makes of the number and the cells of each hour, in order."""
-    with concurrent.futures.ThreadPoolExecutor(TOGETHER) as threads:
-        # Some at a time, because what `map` has finished stays in memory until it is asked for.
-        for start in range(0, HOURS, TOGETHER):
-            yield from threads.map(
-                lambda hour: work(hour, published("2m_temperature", f"{FIRST + hour}.0.0")),
-                range(start, min(start + TOGETHER, HOURS)),
-            )
+def hours() -> Iterator[np.ndarray]:
+    """The temperatures of each hour, in order."""
+    with concurrent.futures.ThreadPoolExecutor(16) as threads:
+        chunks = (f"{FIRST + hour}.0.0" for hour in range(HOURS))
+        for cells in threads.map(
+            lambda chunk: published("2m_temperature", chunk), chunks, buffersize=16
+        ):
+            yield cells.reshape(GRID)
 
 
 def prepare() -> None:
-    """Writes the array to the bucket, unless it is there. Its metadata is written last, so an array that a call did not
-    finish is written again."""
+    """Writes the array to the bucket, unless it is there."""
     files, path = store(), path_of(ADDRESS)
     if files.get_file_info(f"{path}/zarr.json").type == pa.fs.FileType.File:
         return
-    encode = numcodecs.Zstd(level=3).encode
-
-    def write(hour: int, cells: np.ndarray) -> None:
-        with files.open_output_stream(f"{path}/temperature/c/{hour}/0/0") as target:
-            target.write(encode(cells))
-
-    for _ in each_hour(write):
-        pass
+    compressor = zarr.codecs.ZstdCodec(level=3)
     coordinates = {
         "time": TIMES,
-        **{name: published(name, "0") for name in ("latitude", "longitude")},
+        "latitude": published("latitude", "0"),
+        "longitude": published("longitude", "0"),
     }
-    shape = tuple(map(len, coordinates.values()))
-    compressor = zarr.codecs.ZstdCodec(level=3)
     with tempfile.TemporaryDirectory() as made:
         group = zarr.open_group(made, mode="w", zarr_format=3)
-        group.create_array(
+        for name, values in coordinates.items():
+            group.create_array(name, data=values, compressors=compressor, dimension_names=(name,))
+        temperature = group.create_array(
             "temperature",
-            shape=shape,
-            chunks=(1, *shape[1:]),
+            shape=(HOURS, *GRID),
+            chunks=(1, *GRID),
             dtype="float32",
             compressors=compressor,
             dimension_names=tuple(coordinates),
-            attributes={"units": "K"},
         )
-        for name, values in coordinates.items():
-            group.create_array(name, data=values, compressors=compressor, dimension_names=(name,))
+        for hour, cells in enumerate(hours()):
+            temperature[hour] = cells
         zarr.consolidate_metadata(made)
-        pa.fs.copy_files(made, path, destination_filesystem=files)
+        # `zarr.json` is the last of them, so an array that a call did not finish is written again.
+        for child in sorted(pathlib.Path(made).iterdir()):
+            pa.fs.copy_files(str(child), f"{path}/{child.name}", destination_filesystem=files)
 
 
 def expected() -> None:
-    latitude, longitude = published("latitude", "0"), published("longitude", "0")
-    grid = (len(latitude), len(longitude))
     means = []
-    lowest, highest = np.full(grid, np.inf, "f4"), np.full(grid, -np.inf, "f4")
-    total = np.zeros(grid)
-    for cells in each_hour(lambda _, cells: cells.reshape(grid)):
-        exact = cells.astype("f8")
-        means.append(exact.mean(axis=1))
-        total += exact
+    lowest, highest = np.full(GRID, np.inf, "f4"), np.full(GRID, -np.inf, "f4")
+    total = np.zeros(GRID)
+    for cells in hours():
+        means.append(cells.mean(axis=1, dtype="f8"))
+        total += cells
         np.minimum(lowest, cells, out=lowest)
         np.maximum(highest, cells, out=highest)
     circles = {
-        "time": np.repeat(TIMES, len(latitude)),
-        "latitude": np.tile(latitude, HOURS),
+        "time": np.repeat(TIMES, GRID[0]),
+        "latitude": np.tile(published("latitude", "0"), HOURS),
         "temperature": np.concatenate(means),
     }
     write_expected("zonal-temperature", pa.table(circles))

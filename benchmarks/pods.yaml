@@ -1,10 +1,17 @@
 # The pods of the benchmarks: one that calls and three worker daemons. `run.py` applies this to its
 # namespace, after it has made the secret that the pods share, and puts the image in.
 #
-# Keep the pods alike, with one CPU each and one thread in its process: the tests compare the times of a run on
-# different numbers of pods. `jobs/__main__.py` gives the pod that calls the same limit of 1500MB as the daemons get here.
-# Of theirs, 500MB are for the cache: on four pods the daemons together can keep what `satellite-images` reads.
+# Keep the pods alike, with one CPU each: the tests compare the times of a run on different numbers of pods.
 
+# For `nautilus worker` in the daemons and `jobs/__main__.py` in the pod that calls.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+data:
+  THREADS: "1"
+  MEMORY: 1500MB
+---
 # Gives each daemon a name that stays, daemon-N.daemons, at which the calling pod dials it.
 apiVersion: v1
 kind: Service
@@ -66,11 +73,16 @@ spec:
         - name: daemon
           image: nautilus:tests
           imagePullPolicy: IfNotPresent
+          # On four pods the daemons together can keep in 500MB each what `satellite-images` reads.
           args:
-            ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--threads", "1", "--memory", "1500MB", "--cache", "500MB"]
+            ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0",
+             "--threads", "$(THREADS)", "--memory", "$(MEMORY)", "--cache", "500MB"]
           ports:
             - name: control
               containerPort: 9000
+          envFrom:
+            - configMapRef:
+                name: limits
           env:
             - name: POD_IP
               valueFrom:
@@ -134,6 +146,9 @@ spec:
           image: nautilus:tests
           imagePullPolicy: IfNotPresent
           command: ["sleep", "infinity"]
+          envFrom:
+            - configMapRef:
+                name: limits
           env:
             - name: NAUTILUS_CLUSTER_SECRET
               valueFrom:

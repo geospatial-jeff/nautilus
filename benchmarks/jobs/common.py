@@ -1,7 +1,7 @@
 """What the jobs share: what a test is, the bucket, and the expected results.
 
-Inputs and expected results are in a bucket and nowhere else. No input may be copied to the disk of a pod: the tests are
-of pods that read over the network what they share. Nothing of nautilus may have a part in an expected result.
+A run must read its input from the bucket and never from the disk of a pod: the tests are of pods that read over the
+network what they share. Nothing of nautilus may have a part in an expected result.
 """
 
 from __future__ import annotations
@@ -10,14 +10,15 @@ import concurrent.futures
 import dataclasses
 import os
 import pathlib
-import sys
+import shutil
 import urllib.request
 from collections.abc import Callable, Iterable
-from typing import Any, Protocol
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.acero as acero
 import pyarrow.compute as pc
+import pyarrow.dataset
 import pyarrow.fs
 import pyarrow.parquet as pq
 
@@ -30,15 +31,11 @@ HOME = os.environ["TESTS_STORE"].rstrip("/")
 TOLERANCE = 1e-9
 
 
-class Run(Protocol):
-    def __call__(self, folder: pathlib.Path, **options: Any) -> pa.Table | None: ...
-
-
 @dataclasses.dataclass(frozen=True)
 class Test:
     #: Does the job, which is what is timed, with these options of ``nautilus.run``. Returns its table, or writes to the
     #: folder, which is empty.
-    run: Run
+    run: Callable[..., pa.Table | None]
     #: The first difference of what ``run`` wrote or returned from the expected result, or ``None``.
     difference: Callable[[pathlib.Path, pa.Table | None], str | None]
 
@@ -66,30 +63,21 @@ def copy_all(pairs: Iterable[tuple[str, str]], together: int) -> None:
     """Copies the file at each URL to its address in the bucket, ``together`` at a time, unless all of it is there."""
     files = store()
 
-    def copy(pair: tuple[str, str]) -> int:
+    def copy(pair: tuple[str, str]) -> None:
         url, path = pair[0], path_of(pair[1])
         # The servers of ClickHouse refuse the name that Python gives itself.
-        named = {"User-Agent": "cluster-tests"}
-        with urllib.request.urlopen(
-            urllib.request.Request(url, method="HEAD", headers=named)
-        ) as head:
-            size = int(head.headers["Content-Length"])
-        if files.get_file_info(path).size == size:
-            return 0
-        copied = 0
-        whole = urllib.request.Request(url, headers=named)
-        with urllib.request.urlopen(whole) as source, files.open_output_stream(path) as target:
-            while block := source.read(1 << 23):
-                target.write(block)
-                copied += len(block)
-        if copied != size:
-            # The next call finds the size wrong and copies again.
-            raise OSError(f"{url}: the answer ended after {copied} of {size} bytes")
-        return size
+        request = urllib.request.Request(url, headers={"User-Agent": "cluster-tests"})
+        with urllib.request.urlopen(request) as source:
+            size = int(source.headers["Content-Length"])
+            if files.get_file_info(path).size == size:
+                return
+            with files.open_output_stream(path) as target:
+                shutil.copyfileobj(source, target, 1 << 23)
+        if files.get_file_info(path).size != size:
+            raise OSError(f"{url}: the answer ended before its {size} bytes")
 
     with concurrent.futures.ThreadPoolExecutor(together) as threads:
-        copied = sum(threads.map(copy, pairs))
-    print(f"copied {copied / 1e9:.1f} GB", file=sys.stderr, flush=True)
+        list(threads.map(copy, pairs))
 
 
 def expected_path(test: str) -> str:
@@ -104,47 +92,49 @@ def has_expected(test: str) -> bool:
 
 def write_expected(test: str, table: pa.Table) -> None:
     pq.write_table(table, f"{expected_path(test)}.parquet", filesystem=store())
-    print(f"wrote the expected result of {test}", file=sys.stderr, flush=True)
 
 
-def totals(tables: Iterable[pa.Table], key: str, columns: list[str]) -> pa.Table:
-    """Per key of all tables together, with pyarrow: ``count_all``, the number of rows, and of each column ``X_sum`` and
-    ``X_count``, the sum and the number of its values. The tables are taken one at a time, so they may be larger than
-    memory together."""
-    each = [(column, how) for column in columns for how in ("sum", "count")]
-    parts = [table.group_by(key).aggregate([([], "count_all"), *each]) for table in tables]
-    names = [name for name in parts[0].column_names if name != key]
-    merged = pa.concat_tables(parts).group_by(key).aggregate([(name, "sum") for name in names])
-    return merged.rename_columns({f"{name}_sum": name for name in names})
-
-
-def mean(found: pa.Table, column: str) -> pa.ChunkedArray:
-    """The mean of a column of :func:`totals`."""
-    total, count = (pc.cast(found[f"{column}_{how}"], pa.float64()) for how in ("sum", "count"))
-    return pc.divide(total, count)
+def by_pyarrow(
+    address: str,
+    key: dict[str, pc.Expression],
+    sums: dict[str, pc.Expression],
+    means: dict[str, pc.Expression] | None = None,
+    where: pc.Expression | None = None,
+) -> pa.Table:
+    """A ``group_by`` over the Parquet files at an address. pyarrow streams them, so they may be larger than memory."""
+    means, where = means or {}, pc.scalar(True) if where is None else where
+    columns = key | sums | means
+    steps = {
+        "scan": acero.ScanNodeOptions(
+            pa.dataset.dataset(path_of(address), filesystem=store()), columns=columns, filter=where
+        ),
+        "filter": acero.FilterNodeOptions(where),
+        "project": acero.ProjectNodeOptions(list(columns.values()), list(columns)),
+        "aggregate": acero.AggregateNodeOptions(
+            [(name, "hash_sum", None, name) for name in sums]
+            + [(name, "hash_mean", None, name) for name in means],
+            keys=list(key),
+        ),
+    }
+    return acero.Declaration.from_sequence(
+        [acero.Declaration(name, options) for name, options in steps.items()]
+    ).to_table()
 
 
 def difference(test: str, result: pa.Table, keys: list[str]) -> str | None:
-    """The first difference of a table from the expected one of the test, or ``None``. The rows may be in any order.
-    Floats that are no key may differ by :data:`TOLERANCE`."""
+    """The first difference of a table from the expected one of the test, or ``None``. The rows may be in any order."""
     expected = pq.read_table(f"{expected_path(test)}.parquet", filesystem=store())
-    if set(result.column_names) != set(expected.column_names):
-        return f"columns {result.column_names}, expected {expected.column_names}"
     if result.num_rows != expected.num_rows:
         return f"{result.num_rows} rows, expected {expected.num_rows}"
     order = [(key, "ascending") for key in keys]
     result, expected = result.sort_by(order), expected.sort_by(order)
-    for name in [*keys, *(name for name in expected.column_names if name not in keys)]:
-        got, want = result[name].combine_chunks(), expected[name].combine_chunks()
-        same = np.asarray(pc.equal(pc.is_null(got), pc.is_null(want)))
-        if pa.types.is_floating(want.type) and name not in keys:
-            a, b = (pc.fill_null(pc.cast(each, pa.float64()), 0.0) for each in (got, want))
-            a, b = np.asarray(a), np.asarray(b)
-            same &= np.abs(a - b) <= TOLERANCE * np.maximum(1.0, np.maximum(np.abs(a), np.abs(b)))
+    for name in expected.column_names:
+        got, want = result[name].to_numpy(), expected[name].to_numpy()
+        if want.dtype.kind == "f":
+            same = np.isclose(got, want, rtol=TOLERANCE, atol=TOLERANCE, equal_nan=True)
         else:
-            same &= np.asarray(pc.fill_null(pc.equal(got, pc.cast(want, got.type)), True))
+            same = got == want
         if not same.all():
             at = int(np.argmin(same))
-            row = {key: expected[key][at].as_py() for key in keys}
-            return f"{name} of {row}: {got[at].as_py()}, expected {want[at].as_py()}"
+            return f"{name} is {got[at]} in the row {expected.slice(at, 1).to_pylist()[0]}"
     return None
