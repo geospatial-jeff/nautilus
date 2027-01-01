@@ -37,7 +37,7 @@ use crate::connections::Connections;
 use crate::deal::Deal;
 use crate::explain::{self, Processes};
 use crate::figures::Others;
-use crate::memory::Need;
+use crate::memory;
 use crate::peers::{self, CacheLinks, Target, Use};
 use crate::planner::Outline;
 use crate::protocol::{self, Job, Message, VERSION};
@@ -190,7 +190,7 @@ fn run_with_daemons(
     // does before its first read.
     let planned = attended(&cache, &mut || cancel.ask(), || outline.plan(&cache, &deal, 0, limits.threads))?;
     let mut plan = planned.physical;
-    let need = Need::of(&plan, Some(kept))?;
+    let need = memory::fit(&mut plan, Some(kept), limits.memory)?;
     need.check(limits.memory)?;
     registry.opens(|| {
         let headers = headers(registry.store().as_deref());

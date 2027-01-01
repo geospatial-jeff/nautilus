@@ -209,6 +209,9 @@ impl Out for Recorder {
         // The stages are built without a share, and then nothing leaves the process.
         Err(Error::internal(format!("a run on one process sends to process {process}")))
     }
+    fn owe(&self, bytes: u64) -> Lease {
+        self.lease(bytes)
+    }
     fn lease(&self, bytes: u64) -> Lease {
         Lease::new(bytes, self.account.clone())
     }

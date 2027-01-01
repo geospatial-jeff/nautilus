@@ -38,8 +38,15 @@ use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names};
 use crate::order::{self, Leader};
 
-/// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
-const WIDEST_RANGE: i64 = 1 << 22;
+/// The largest range of a key for which the state is an array indexed by it. A wider or unknown one is hashed.
+///
+/// Measured with 20 million rows and four aggregates: at this range the array takes 0.6 of the time of the table on 8
+/// threads and 0.4 on one. At four times the range the two are equal on 8 threads, and every thread has an array.
+const WIDEST_RANGE: i64 = 1 << 18;
+
+/// The buckets of a hashed key. As many threads of a run can merge at a time. With 16 and with 256 the time of 5 and of
+/// 20 million values was the same within the noise.
+pub(crate) const BUCKETS: u32 = 64;
 
 /// A plan that can run, and what `explain` has to know beside it.
 #[derive(Debug)]
@@ -65,7 +72,7 @@ pub struct Outline {
     wanted: Wanted,
     outputs: Vec<PhysicalOutput>,
     grid: Arc<BlockGrid>,
-    /// Bytes per cell that the scan sends on, for all outputs.
+    /// Bytes per cell that the scan sends on, for all outputs: to the owners, and at most what overflows.
     sent_bytes: u64,
     files: Option<Summary>,
 }
@@ -110,9 +117,12 @@ impl Outline {
         let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
         let used = stored.filter(|column| read.contains(&column.name.as_str()));
         let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
-        let sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
+        let mut sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
         let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
         let outputs = outputs.collect::<Result<Vec<_>>>()?;
+        for output in &outputs {
+            sent_bytes += nautilus_reduce::overflow_bytes(&output.reduction)?;
+        }
         drop(planner);
         Ok(Outline { source, verb, wanted, outputs, grid, sent_bytes, files })
     }
@@ -164,10 +174,11 @@ impl Outline {
         let mut splits = order::join(splits, &self.grid);
         let Outline { source, wanted, mut outputs, .. } = self;
         let leader = order::arrange(&mut splits, &mut outputs, blocks, instances)?;
-        let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
         let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
         let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
         let share = (deal.ranges.len() > 1).then(|| deal.share(&outputs, blocks, process));
+        let routes = share.as_ref().map(|share| &share.routes[..]);
+        let state = nautilus_operators::state_costs(&outputs, &splits, instances, routes)?;
         let source = Arc::from(source);
         let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share };
         Ok(Planned { physical, leader })
@@ -259,6 +270,13 @@ fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) 
         )));
     }
     Ok(())
+}
+
+/// The most values of a hashed key that one bucket gets if there are `values`. The hash spreads them evenly but not
+/// exactly: a quarter more never happens by chance once a bucket has some hundreds.
+fn in_bucket(values: u64) -> usize {
+    let even = values.div_ceil(u64::from(BUCKETS));
+    values.min(even + even / 4 + 1000) as usize
 }
 
 /// What is decided about an output before the splits are known.
@@ -403,26 +421,29 @@ impl Planner<'_> {
             Meaning::Cells(value) => {
                 let read = OutputColumns { filter: None, columns: vec![value.clone()] };
                 let value_type = self.names.results(&read)?[0].value_type;
-                let (low, high) = self.range(name, value, value_type)?;
-                let width = high.checked_sub(low).filter(|width| *width < WIDEST_RANGE).ok_or_else(|| {
-                    Error::unsupported(format!(
-                        "the key {name} goes from {low} to {high}; a range of more than {WIDEST_RANGE} needs a hash \
-                         table, which is not built yet"
-                    ))
-                })?;
+                let range = self.range(name, value, value_type)?;
                 let column = place_of(columns, value.clone());
-                Key::Within(KeyLayout::Range { column, low, len: width as u32 + 1, value_type })
+                // `None` for more than 64 bits hold.
+                let values = range.and_then(|(low, high)| high.checked_sub(low)?.checked_add(1));
+                if let (Some((low, _)), Some(len @ ..=WIDEST_RANGE)) = (range, values) {
+                    return Ok(Key::Within(KeyLayout::Range { column, low, len: len as u32, value_type }));
+                }
+                let items = if grid.item_axis.is_some() { 1 } else { schema.items as u64 };
+                let rows = grid.window().iter().fold(items, |all, &cells| all.saturating_mul(cells));
+                let most = in_bucket(values.map_or(rows, |values| rows.min(values as u64)));
+                Key::Within(KeyLayout::Hashed { column, value_type, buckets: BUCKETS, most })
             }
         })
     }
 
-    /// The smallest and the largest value that a key can have: what the files say, or what its type can hold.
-    fn range(&self, name: &str, value: &Expr, value_type: ValueType) -> Result<(i64, i64)> {
+    /// The smallest and the largest value that a key can have: what the files say, or what its type can hold. `None` if
+    /// neither says it.
+    fn range(&self, name: &str, value: &Expr, value_type: ValueType) -> Result<Option<(i64, i64)>> {
         let stored = if let Expr::Column(stored) = value { self.source.schema().column(stored) } else { None };
         if let Some(range) = stored.and_then(|column| column.range) {
-            return Ok(range);
+            return Ok(Some(range));
         }
-        Ok(match value_type {
+        Ok(Some(match value_type {
             ValueType::Bool => (0, 1),
             ValueType::Int8 => (i8::MIN.into(), i8::MAX.into()),
             ValueType::UInt8 => (0, u8::MAX.into()),
@@ -432,15 +453,8 @@ impl Planner<'_> {
                 let of = format!("the key {name} of type {}; a key per cell must be an integer", value_type.name());
                 return Err(Error::unsupported(of));
             }
-            _ => {
-                let why = if stored.is_some() { "the files do not state its range" } else { "it is computed" };
-                return Err(Error::unsupported(format!(
-                    "the key {name} of type {}: {why}, and a key without a known range needs a hash table, which is \
-                     not built yet",
-                    value_type.name()
-                )));
-            }
-        })
+            _ => return Ok(None),
+        }))
     }
 
     fn output(&self, output: &Output, draft: Draft) -> Result<PhysicalOutput> {

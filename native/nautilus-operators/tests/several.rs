@@ -12,7 +12,8 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::Int64Type;
 use common::{Away, Keep, Memory, Random, closes};
 use nautilus_core::physical::{
-    Aggregate, Function, HeldBy, MergerSpec, OutputColumns, PhysicalOutput, Place, ReductionSpec, Route, Share,
+    Aggregate, Function, HeldBy, KeyLayout, MergerSpec, OutputColumns, PhysicalOutput, Place, ReductionSpec, Route,
+    Share,
 };
 use nautilus_core::plan::Expr;
 use nautilus_core::{
@@ -47,8 +48,8 @@ impl Rows {
             group_of_item: group_of_item.into(),
             group_keys: vec![("group".into(), numbers)],
             groups,
-            columns: vec![ValueType::Float32],
-            missing: vec![false],
+            columns: vec![ValueType::Float32, ValueType::Int64],
+            missing: vec![false, false],
             keys: vec![],
             aggregates: vec![
                 fold("rows", Function::Count, None, ValueType::Int64),
@@ -67,7 +68,8 @@ impl Rows {
     /// The stages of a process that has these splits, in this order, or why they cannot be built.
     fn try_stages(&self, splits: &[Split], sink: Box<dyn Sink>, share: Option<&Share>) -> Result<Vec<Stage>> {
         let held = HeldBy::Scan { closes: closes(splits, &self.spec.group_of_item, self.spec.groups, |_| true) };
-        let columns = OutputColumns { filter: None, columns: vec![Expr::column("value")] };
+        let value = Expr::column("value");
+        let columns = OutputColumns { filter: None, columns: vec![value.clone(), value.cast(ValueType::Int64)] };
         let output = PhysicalOutput { name: "sums".into(), columns, reduction: self.spec.clone(), held, sink };
         let source: Arc<dyn Source> = Arc::new(self.source.clone());
         let wanted = Wanted { columns: ["value"].map(String::from).into() };
@@ -109,10 +111,14 @@ impl Rows {
     }
 }
 
+fn share_of(process: usize, routes: Vec<Route>, mergers: Vec<Vec<u32>>) -> Share {
+    share_in(Place::Whole, process, routes, mergers)
+}
+
 /// The share of a process of three whose one keeper sends each group as `routes` say, and whose mergers wait for
 /// these parts.
-fn share_of(process: usize, routes: Vec<Route>, mergers: Vec<Vec<u32>>) -> Share {
-    let merger = |parts: Vec<u32>| MergerSpec { output: 0, place: Place::Whole, parts: parts.into() };
+fn share_in(place: Place, process: usize, routes: Vec<Route>, mergers: Vec<Vec<u32>>) -> Share {
+    let merger = |parts: Vec<u32>| MergerSpec { output: 0, place, parts: parts.into() };
     let mergers = mergers.into_iter().map(merger).collect();
     Share { process, processes: 3, routes: vec![vec![routes.into()]], mergers }
 }
@@ -149,6 +155,9 @@ impl Out for Calls {
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()> {
         self.away.borrow_mut().push(Away { process, to, output, payload, lease });
         Ok(())
+    }
+    fn owe(&self, bytes: u64) -> Lease {
+        self.lease(bytes)
     }
     fn lease(&self, bytes: u64) -> Lease {
         self.leased.set(self.leased.get() + bytes);
@@ -222,7 +231,7 @@ fn a_keeper_sends_each_group_that_closes_where_its_route_says() {
     assert_eq!((group_of(table), result.lease.bytes()), (0, bytes));
     // The lease goes with the state to a merger of the same process, which gives it back when it has merged.
     assert_eq!((state.group, state.lease.bytes()), (1, bytes));
-    assert!(matches!(none, Payload::NoState { group: 4 }), "{none:?}");
+    assert!(matches!(none, Payload::EndOfPart { group: 4, pieces: 0 }), "{none:?}");
 
     let away = out.away.take();
     let [state, none] = &away[..] else { panic!("a state and a word for the merger of process 2") };
@@ -232,7 +241,7 @@ fn a_keeper_sends_each_group_that_closes_where_its_route_says() {
     // A lease gives back to the process that made it, so it stays here until the other process has the state.
     assert!(matches!(&state.payload, Payload::State(state) if state.group == 2 && state.lease.bytes() == 0));
     assert_eq!(state.lease.bytes(), bytes);
-    assert!(matches!(none.payload, Payload::NoState { group: 5 }) && none.lease.bytes() == 0);
+    assert!(matches!(none.payload, Payload::EndOfPart { group: 5, pieces: 0 }) && none.lease.bytes() == 0);
 
     // The scan and the keeper each lease their copy of all six groups, and what is not sent on is back at once.
     assert_eq!((out.leased.get(), out.returned()), (12 * bytes, 9 * bytes));
@@ -278,7 +287,7 @@ fn a_part_without_a_state_counts_and_adds_nothing() {
     for (read, expected) in [(3, rows.alone(5)), (2, rows.alone(4))] {
         let mut parts = rows.parts(1, [0, 2, 4], read);
         parts.extend(rows.parts(2, [1, 3, 5], 2));
-        let without = parts.iter().filter(|part| matches!(part, Payload::NoState { group: 2 })).count();
+        let without = parts.iter().filter(|part| matches!(part, Payload::EndOfPart { group: 2, pieces: 0 })).count();
         assert_eq!(without, 4 - read);
         let mut stages = rows.home(&[], &Keep::default(), &[2, 2, 2]);
         let out = Calls::default();
@@ -310,6 +319,49 @@ fn a_merger_that_lacks_a_part_at_the_last_mark_fails() {
     assert!(out.sent.borrow().is_empty(), "no result is made of the parts that came");
 }
 
+/// A bucket comes in pieces, which the merger counts: it finishes the group neither before the last of them nor
+/// without it, whatever comes first.
+#[test]
+fn a_bucket_is_finished_when_all_pieces_of_all_parts_have_arrived() {
+    let mut rows = Rows::new([0; 6]);
+    // Every row has a value of its own.
+    let key = KeyLayout::Hashed { column: 1, value_type: ValueType::Int64, buckets: 1, most: 12 };
+    Arc::get_mut(&mut rows.spec).unwrap().keys = vec![("key".into(), key)];
+    let share = share_in(Place::Bucket(0), 0, vec![Route::Here], vec![vec![2]]);
+    let home = || rows.stages(&[], Box::new(Keep::default()), Some(&share));
+    // What the scans of two processes have sent, each in a piece of its own for each of its splits.
+    let parts = || {
+        let pieces = rows.splits.iter().flat_map(|split| {
+            let route = Route::Merger { process: 0, instance: 0 };
+            let share = share_of(1, vec![route], vec![]);
+            let mut stages =
+                rows.stages(std::slice::from_ref(split), Box::new(Keep::default().elsewhere()), Some(&share));
+            let sent = through_state(&mut stages, std::slice::from_ref(split), 1).away.take();
+            assert!(matches!(sent[1].payload, Payload::EndOfPart { group: 0, pieces: 1 }), "{sent:?}");
+            sent.into_iter().map(|away| away.payload).take(1)
+        });
+        pieces.chain([2, 4].map(|pieces| Payload::EndOfPart { group: 0, pieces })).collect::<Vec<_>>()
+    };
+    for seed in 0..50 {
+        let (mut stages, out, mut parts) = (home(), Calls::default(), parts());
+        Random(seed).shuffle(&mut parts);
+        while let Some(part) = parts.pop() {
+            assert!(out.sent.borrow().is_empty(), "seed {seed}: a result before the last piece");
+            stages[MERGE].instances[0].on_data(0, part, &out).unwrap();
+        }
+        stages[MERGE].instances[0].on_advance(0, &out).unwrap();
+        assert_eq!(tables(out.sent.take(), ENCODE)[0].num_rows(), 12, "seed {seed}");
+    }
+
+    let (mut stages, out) = (home(), Calls::default());
+    for part in parts().into_iter().skip(1) {
+        stages[MERGE].instances[0].on_data(0, part, &out).unwrap();
+    }
+    let error = stages[MERGE].instances[0].on_advance(0, &out).unwrap_err();
+    assert_eq!(error.message, "the merger of sums, bucket 0 lacks 1 pieces of group 0");
+    assert!(out.sent.borrow().is_empty(), "no result is made of the pieces that came");
+}
+
 #[test]
 fn a_part_that_a_merger_does_not_wait_for_fails() {
     let rows = Rows::new([0, 0, 1, 1, 2, 2]);
@@ -329,7 +381,10 @@ fn a_part_that_a_merger_does_not_wait_for_fails() {
         // A part of group 1, whose home is elsewhere.
         (parts.next().unwrap(), "the merger of sums got a part of group 1, of which it waits for none"),
         // A group that the output does not have.
-        (Payload::NoState { group: 3 }, "the merger of sums got a part of group 3, of which it waits for none"),
+        (
+            Payload::EndOfPart { group: 3, pieces: 0 },
+            "the merger of sums got a part of group 3, of which it waits for none",
+        ),
         (encoded, "the merge stage got a payload of another stage"),
     ];
     for (part, message) in refused {

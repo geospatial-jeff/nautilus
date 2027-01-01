@@ -6,8 +6,8 @@
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
-//! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
-//! | state | an owner per block, or one keeper | `Chunk` or `State` | [`Payload::Result`] on an advance |
+//! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance and when [`Reduction::overflow`] has some |
+//! | state | an owner per block, or a keeper, or one per bucket | `Chunk` or `State` | [`Payload::Result`] on an advance |
 //! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
 //!
@@ -16,9 +16,10 @@
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
-//! | merge | one per output and place with a group that is merged in this process | `State` or [`Payload::NoState`], one from each process that has splits of the group | `Result`, when the last of them has arrived |
+//! | merge | one per output and place with a group that is merged in this process | from each process that has splits of the group its part: a `State` or [`Payload::EndOfPart`], or for a bucket any number of `State` and then an `EndOfPart` | `Result`, when the last part is complete |
 //!
-//! There the state stage sends the closed state of such a group to its merger, which may be in another process
+//! There the state stage sends the closed state of such a group to its merger, and that of a bucket as it comes from the
+//! scan, which may be in another process
 //! ([`Out::send_away`]), and the encode stage of a process without sinks sends what it has compressed to the process
 //! that has them.
 //!
@@ -69,9 +70,17 @@ pub trait Reduction: Send {
     /// Folds a strip. A cell counts if `selected` keeps it and its key is not missing; an aggregate of a column then
     /// skips it if its value is missing.
     fn update(&mut self, strip: &Strip<'_>) -> Result<()>;
-    /// Adds what another instance of the same spec and place has folded. The lease of `state` is dropped.
+    /// Takes out what it holds, divided by bucket, if that is as much as an instance of the scan may hold. Asked for
+    /// after every [`Reduction::update`]. The keepers get it, and the instance goes on with nothing, so its state has a
+    /// size that is known however many values a key has. The states are as those of [`Reduction::close`].
+    fn overflow(&mut self) -> Vec<State> {
+        vec![]
+    }
+    /// Adds what another instance of the same spec has folded, in the same place or, for a bucket, in the scan. The lease
+    /// of `state` is dropped.
     fn merge(&mut self, state: State) -> Result<()>;
-    /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before.
+    /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before. An
+    /// instance of the scan has a state per bucket that it has seen a key of.
     /// Groups of which it has seen nothing are left out, but see [`Reduction::finish`] for blocks. The states have
     /// [`Lease::none`]; the operator puts in the lease.
     fn close(&mut self, mark: Rank) -> Result<Vec<State>>;
@@ -171,10 +180,11 @@ pub enum Payload {
         rows: u64,
     },
     State(State),
-    /// In place of a `State` for a merger of several processes: the sender has splits of the group and has seen no
-    /// cell of it. The merger counts it as that process's part.
-    NoState {
+    /// For a merger of several processes: the part that the sender has of the group is complete. It had seen no cell, or
+    /// it has sent this many states of a bucket before, which may arrive later than this.
+    EndOfPart {
         group: u32,
+        pieces: u32,
     },
     Result(ResultPart),
     Encoded(Encoded),
@@ -187,7 +197,7 @@ impl Payload {
     /// is decoded.
     pub fn rows(&self) -> u64 {
         match self {
-            Payload::Block(_) | Payload::NoState { .. } => 0,
+            Payload::Block(_) | Payload::EndOfPart { .. } => 0,
             Payload::Chunk { rows, .. } => *rows,
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
             Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
@@ -208,7 +218,7 @@ impl Payload {
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
             Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
-            Payload::NoState { .. } => 0,
+            Payload::EndOfPart { .. } => 0,
             Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
                 columns.iter().map(of_column).sum()
             }
@@ -272,11 +282,15 @@ pub trait Out {
     ///
     /// `lease` is what the reader paid for the cells of the payload. It is given back when the other process has
     /// taken the payload in, so the payload itself must carry none: a [`State`] goes with [`Lease::none`], and its own
-    /// lease goes here. Only [`Payload::State`], [`Payload::NoState`] and [`Payload::Encoded`] without
+    /// lease goes here. Only [`Payload::State`], [`Payload::EndOfPart`] and [`Payload::Encoded`] without
     /// [`Encoded::Written`] can cross, and the stage that receives must not be an earlier one than the stage that
     /// sends. The ticket is not kept: the stage is done with an advance when all it sent away is in line. Gives an
     /// error as [`Out::send`] does, and if the run has no such process.
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()>;
+    /// Takes `bytes` that nobody has paid for, for a payload that is sent away before its group closes. The split that it
+    /// came from gets its own bytes back when its ticket is gone, and the payload may then still wait in line. Never
+    /// waits: the reader does, until they are given back.
+    fn owe(&self, bytes: u64) -> Lease;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
     ///
     /// All leases of a run together must be exactly what [`StateCost`](crate::physical::StateCost) lists, also for

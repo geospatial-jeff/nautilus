@@ -110,10 +110,10 @@ What a key can be depends on where its value changes. A key that cannot be used 
 | All other dimensions of the cells | `"y", "x"` | together; the result has one value per cell, for `.write_zarr` |
 | Another coordinate of a Zarr group | `"latitude"` | one |
 | A raster | `field=nt.raster(fields)` | one |
-| An integer column whose values span at most 4,194,304 | `"station"` | one |
+| An integer column, read or computed | `"station"` | one |
 
-A computed key has no range in the headers, so cast it to an integer type of 8 or 16 bits. Columns of the
-items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
+The number of different values of an integer column is limited by memory alone. A run that finds more than it has room
+for ends with a `MemoryError` that names the key. Columns of the items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
 
 ## Joining
 

@@ -46,7 +46,6 @@ impl Inputs {
         let table = Constant::Table(RecordBatch::try_from_iter(table).unwrap());
 
         let columns: Vec<(&str, ArrayRef)> = vec![
-            ("wide", Arc::new(Int64Array::from(vec![0, 10_000_000]))),
             ("narrow", Arc::new(Int64Array::from(vec![0, 7]))),
             ("text", Arc::new(StringArray::from(vec!["a", "b"]))),
             ("value", Arc::new(Float64Array::from(vec![0.5, 1.5]))),
@@ -149,24 +148,6 @@ fn every_refusal_names_what_is_wrong() {
 
     let cases: Vec<Case> = vec![
         // Keys.
-        (
-            "a wide range",
-            vec![inputs.rows(), count(0, &["wide"])],
-            vec![collect(1)],
-            Unsupported,
-            &["group_by: ", "key wide", "0 to 10000000", "4194304"],
-        ),
-        (
-            "a computed key",
-            vec![
-                inputs.rows(),
-                select(json!([{"name": "next", "value": plus_one("narrow")}]), json!([])),
-                count(1, &["next"]),
-            ],
-            vec![collect(2)],
-            Unsupported,
-            &["group_by: ", "key next of type int64", "computed"],
-        ),
         (
             "text that varies by row",
             vec![inputs.rows(), count(0, &["text"])],

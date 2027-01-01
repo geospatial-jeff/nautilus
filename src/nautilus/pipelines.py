@@ -111,8 +111,8 @@ def bench_geo_zonal() -> Dataset:
 def bench_geo_climatology() -> Dataset:
     """Benchmark: ``AVG(temperature) GROUP BY (latitude, longitude, hour)``, more than a million small groups.
     One integer key ``gid`` stands for the three. The hardest aggregation here: the state of the
-    groups is as large as what is read. Scale via NAUTILUS_GEO_* (``NAUTILUS_GEO_DAYS`` sets the group size);
-    a grid can have at most 174,762 cells, because a key spans at most 4,194,304 values."""
+    groups is as large as what is read. Scale via NAUTILUS_GEO_* (``NAUTILUS_GEO_DAYS`` sets the group size).
+    """
     return (
         nt.read_parquet(grid_parquet(**geo_bench_params()))
         .group_by("gid")

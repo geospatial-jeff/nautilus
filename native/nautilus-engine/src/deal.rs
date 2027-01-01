@@ -89,8 +89,8 @@ impl Deal {
     /// Which part of the run process `process` has, for a run on several. The rules:
     ///
     /// - A group in one place of an output is *contributed to* by every process whose range has a part of the group
-    ///   that adds to the place: any part of the group if the scan holds the state, a part with the block if owners
-    ///   do.
+    ///   that adds to the place: any part of the group if the scan holds the state, whatever the bucket, and a part
+    ///   with the block if owners do.
     /// - With one contributor the group is finished there ([`Route::Here`]). With several, one of them is its home:
     ///   the contributor at index `(group + place index) % contributors`, counted in rising order of the processes, so
     ///   that the homes spread over them. Every contributor has the route to the home's merger.
@@ -152,14 +152,14 @@ fn homes(
     let (mut routes, mut mergers) = (vec![], vec![]);
     for (number, output) in outputs.iter().enumerate() {
         let groups = output.reduction.groups as usize;
-        let places = match output.held {
-            HeldBy::Scan { .. } => 1,
-            HeldBy::Owners { .. } => blocks as usize,
+        let places: Vec<_> = match output.held {
+            HeldBy::Scan { .. } => output.reduction.kept_at(),
+            HeldBy::Owners { .. } => (0..blocks).map(Place::Block).collect(),
         };
         // Nearly every place has no group that is merged, and all of those share one list.
         let here: Arc<[Route]> = vec![Route::Here; groups].into();
-        let mut of_output = vec![here; places];
-        let several: Vec<_> = contributors(output, splits, deal, places).into_iter().collect();
+        let mut of_output = vec![here; places.len()];
+        let several: Vec<_> = contributors(output, splits, deal, places.len()).into_iter().collect();
         for of_place in several.chunk_by(|(one, _), (two, _)| one.0 == two.0) {
             let place = of_place[0].0.0;
             // The merger that each process has for this place, if it is the home of a group here.
@@ -180,11 +180,7 @@ fn homes(
             }
             of_output[place] = of_groups.into();
             if instances.contains_key(&me) {
-                let place = match output.held {
-                    HeldBy::Scan { .. } => Place::Whole,
-                    HeldBy::Owners { .. } => Place::Block(place as u32),
-                };
-                mergers.push(MergerSpec { output: number, place, parts: parts.into() });
+                mergers.push(MergerSpec { output: number, place: places[place], parts: parts.into() });
             }
         }
         routes.push(of_output);
@@ -221,7 +217,8 @@ fn contributors(
                 }
             };
             match output.held {
-                HeldBy::Scan { .. } => add(0),
+                // Whether a process has a key of a bucket is not known, so it has a part in each.
+                HeldBy::Scan { .. } => (0..places).for_each(&mut add),
                 HeldBy::Owners { .. } => split.blocks.iter().for_each(|&block| add(block as usize)),
             }
         }
@@ -247,13 +244,18 @@ pub fn merger_bytes(plan: &PhysicalPlan) -> Result<u64> {
 /// The most bytes of one payload that another process can send this one: the state of a group that a merger here is
 /// the home of, and in process 0 also a finished part of any output. 0 for a run on one process.
 ///
+/// A process settles from its own limit how many values a hashed key may have, so one with a larger limit can send more.
+/// Such a payload is taken in when no other is there.
+///
 /// It counts cells and not the frame around them, which is small beside the room that a process keeps in any case.
 pub fn largest_payload(plan: &PhysicalPlan) -> Result<u64> {
     let Some(share) = &plan.share else { return Ok(0) };
     let mut largest = 0;
     for merger in &share.mergers {
-        // More than the state itself for a block, which never hurts: it also counts what `finish` makes of it.
-        largest = largest.max(nautilus_reduce::state_bytes(&plan.outputs[merger.output].reduction, merger.place)?);
+        // More than the state itself for a block, which never hurts: it also counts what `finish` makes of it. What
+        // comes for a bucket is a piece of a table of the scan.
+        let from = if matches!(merger.place, Place::Bucket(_)) { Place::Whole } else { merger.place };
+        largest = largest.max(nautilus_reduce::state_bytes(&plan.outputs[merger.output].reduction, from)?);
     }
     if share.process == 0 {
         largest = plan.outputs.iter().map(part_bytes).fold(largest, u64::max);
@@ -273,7 +275,7 @@ fn part_bytes(output: &PhysicalOutput) -> u64 {
     let keys = spec.keys.iter().map(|(_, key)| match key {
         KeyLayout::Axis { values, .. } => widest(values),
         KeyLayout::Raster(labels) => widest(&labels.values),
-        KeyLayout::Range { value_type, .. } => value_type.size() as u64 + 1,
+        KeyLayout::Range { value_type, .. } | KeyLayout::Hashed { value_type, .. } => value_type.size() as u64 + 1,
         KeyLayout::Cell { .. } => 0,
     });
     let of_group = spec.group_keys.iter().map(|(_, values)| widest(values));

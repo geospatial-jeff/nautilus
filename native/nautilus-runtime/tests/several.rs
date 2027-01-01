@@ -19,7 +19,7 @@ use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use common::{Tables, operator};
 use nautilus_cache::Cache;
-use nautilus_core::physical::StateCost;
+use nautilus_core::physical::{Place, StateCost};
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, ErrorKind, Lease, Operator, Payload, Result, Split, Stage, State, To, Values};
 use nautilus_runtime::{Graph, GraphOutput, Held, Inbound, Limits, Peers, RecorderRegistry, Remote, Snapshot};
@@ -154,7 +154,7 @@ impl Peers for Port {
 }
 
 fn part(sum: u64, lease: Lease) -> Payload {
-    Payload::State(State { group: 0, block: None, columns: vec![Values::UInt64(Cow::Owned(vec![sum]))], lease })
+    Payload::State(State { group: 0, place: Place::Whole, columns: vec![Values::UInt64(Cow::Owned(vec![sum]))], lease })
 }
 
 /// The sum that a part brings, `None` for a process that had no split.
@@ -164,7 +164,7 @@ fn sum_of(payload: &Payload) -> Result<Option<u64>> {
             [Values::UInt64(sum)] => Ok(Some(sum[0])),
             _ => Err(Error::internal("a part of another kind")),
         },
-        Payload::NoState { .. } => Ok(None),
+        Payload::EndOfPart { .. } => Ok(None),
         _ => Err(Error::internal("a payload of another stage")),
     }
 }
@@ -241,8 +241,8 @@ impl Job {
                     match (splits > 0, home == process) {
                         (true, true) => out.send(to, 0, part(sum.load(SeqCst), lease)),
                         (true, false) => out.send_away(home, to, 0, part(sum.load(SeqCst), Lease::none()), lease),
-                        (false, true) => out.send(to, 0, Payload::NoState { group: 0 }),
-                        (false, false) => out.send_away(home, to, 0, Payload::NoState { group: 0 }, lease),
+                        (false, true) => out.send(to, 0, Payload::EndOfPart { group: 0, pieces: 0 }),
+                        (false, false) => out.send_away(home, to, 0, Payload::EndOfPart { group: 0, pieces: 0 }, lease),
                     }
                 },
             )

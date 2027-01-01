@@ -436,7 +436,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             _OUTPUT,
             Reduction.SUM,
             "Groups of an output that close at a split known beforehand. State kept per block counts a group once "
-            "per block. In a run on several processes a group whose splits lie in several of them counts once in each "
+            "per block, and state divided by a hash of the key once per bucket. In a run on several processes a group whose splits lie in several of them counts once in each "
             "of those, and once more in the process that merges it.",
             relates_to=("output.groups_closed",),
             deterministic=True,
@@ -1010,9 +1010,10 @@ EVENT_SPECS: dict[str, EventSpec] = {
         ),
         EventSpec(
             "group.closed",
-            ("output", "group", "key", "block", "rows", "split"),
+            ("output", "group", "key", "block", "bucket", "rows", "split"),
             "The state of a group was turned into a result, because every split up to the one given is done. key has "
-            "the values of the group; block is there if the state is kept per block. rows is the size of the result, 0 "
+            "the values of the group; block is there if the state is kept per block, and bucket if it is divided by a hash "
+            "of the key. rows is the size of the result, 0 "
             "for a group that got no row. In a run on several processes split counts within the splits of the "
             "process, and a group that was merged has none: it is done when the part of every process has arrived.",
             min_tier=Tier.COUNTERS_PLUS_EVENTS,

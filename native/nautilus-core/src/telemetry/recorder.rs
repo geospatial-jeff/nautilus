@@ -114,8 +114,8 @@ pub struct InstanceRecorder {
     batch_rows: Histogram,
     state_bytes: Gauge,
     of_stage: Arc<Gauge>,
-    /// [`RunRecorder::groups_open`], for the stage whose groups the reader counts there; `None` for every other.
-    groups_open: Option<Arc<Gauge>>,
+    /// [`RunRecorder::groups_open`].
+    groups_open: Arc<Gauge>,
     log: Arc<EventLog>,
     operator_id: &'static str,
     op_class: &'static str,
@@ -153,9 +153,6 @@ impl RunRecorder {
         groups_open.set(0);
         let stage = |(operator_id, op_class, instances): (&'static str, &'static str, usize)| {
             let state_bytes = Arc::new(Gauge::default());
-            // Only for the state stage does the reader count a group as open when it admits the group's first split.
-            // A merger closes groups of other processes' splits too, which the reader here has never counted.
-            let groups_open = (operator_id == "state").then(|| groups_open.clone());
             let instance = |subtask_index| InstanceRecorder {
                 batches_in: Counter::default(),
                 rows_in: Counter::default(),
@@ -272,9 +269,12 @@ impl InstanceRecorder {
     /// to the merger of another instance.
     pub fn closed(&self, output: usize, groups: u64) {
         self.outputs[output].groups_closed.add(groups);
-        if let Some(open) = &self.groups_open {
-            open.sub(groups);
-        }
+    }
+
+    /// Takes groups off those that the reader has counted as open. Once for each: of the keepers that have a bucket of
+    /// a group one does it, and a merger never, because the reader did not count its groups.
+    pub fn no_longer_open(&self, groups: u64) {
+        self.groups_open.sub(groups);
     }
 
     /// Records an event of this stage.
@@ -551,19 +551,6 @@ mod tests {
         assert_eq!(kinds, expected);
         let with_sinks = run(&[("scan", "Scan", 1), ("encode", "Encode", 1), ("sink", "Write", 1)]);
         assert_eq!(with_sinks.read()[2].kind, "sink");
-    }
-
-    #[test]
-    fn a_merger_closes_groups_that_the_reader_never_counted_as_open() {
-        let recorder = run(&[("scan", "Scan", 1), ("state", "Keeper", 1), ("merge", "Merger", 1)]);
-        recorder.groups_open.add(1);
-        recorder.stages[1].instances[0].closed(0, 1);
-        // In a debug build a level below 0 would panic here.
-        recorder.stages[2].instances[0].closed(0, 1);
-        assert_eq!(recorder.groups_open.value(), 0);
-        let closed = |stage: usize| recorder.stages[stage].instances[0].read().counters;
-        let of_output = ("output.groups_closed", vec![("output", "0".to_string())], 1);
-        assert!(closed(1).contains(&of_output) && closed(2).contains(&of_output));
     }
 
     #[test]

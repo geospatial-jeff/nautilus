@@ -202,9 +202,8 @@ class Dataset:
         - beside them, either one key that changes from cell to cell, or all other dimensions together, such as
           ``"y", "x"``, which gives one value per pixel for ``write_zarr``.
 
-        A key that changes from cell to cell is an integer column, a raster, or a coordinate such as ``latitude``. An
-        integer column can span at most 4,194,304 values from its smallest to its largest, which the headers must state.
-        No header states the range of a computed key, so cast it to an integer type of 8 or 16 bits.
+        A key that changes from cell to cell is an integer column, a raster, or a coordinate such as ``latitude``. A
+        run that finds more different values of an integer column than it has memory for raises ``MemoryError``.
 
         A float column raises ``ValueError`` here if its type is known. Any other key that cannot be used raises
         ``NotImplementedError`` when the plan is run.
@@ -579,7 +578,7 @@ def _is_big_endian(array: Any) -> bool:
     """Whether these are integers whose bytes the engine would take in the wrong order."""
     try:
         order, kind = memoryview(array).format[:1], memoryview(array).format[1:]
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False  # It is no array, which the engine says better.
     return order in (">", "!") and kind in tuple("hilqHILQ")
 

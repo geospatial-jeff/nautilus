@@ -6,9 +6,9 @@
 //! of a narrow range. Which slots a strip touches is worked out once per strip ([`Slots`]), and the parts are then
 //! folded one after the other ([`kernels`]). That is why the layouts do not multiply with the aggregates.
 //!
-//! In a range of more than [`DENSE`] values most may never occur. There a value gets a slot when it is first found
-//! ([`Found`]), so the parts have an entry only for those that occur. They fit into the caches of the processor, and
-//! little is sent and merged.
+//! A value of a [`KeyLayout::Hashed`] gets its slot when it is first found ([`Table`]), so the parts have an entry only
+//! for those that occur. An instance of the scan holds at most [`SCAN_KEYS`] of them. What it finds is divided by
+//! bucket when it goes to the keepers, so each of those has a table that is small and that no other needs.
 //!
 //! What must hold here:
 //!
@@ -23,6 +23,7 @@
 //! Not built: more than one key that varies within a split, except the cell's place along all dimensions together.
 
 mod kernels;
+mod table;
 
 use std::sync::Arc;
 
@@ -30,15 +31,16 @@ use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::take;
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Place, ReductionSpec};
 use nautilus_core::{
-    BlockId, Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, State, Strip, ValueType,
+    Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, STRIP_CELLS, Shape, State, Strip, ValueType,
     Values,
 };
 
 use kernels::{Kept, Run, Slots};
+use table::{MOST_BUCKETS, Table, bucket};
 
-/// The widest range of a key in which every value has a slot from the start. Up to here all parts of a few aggregates
-/// fit into a processor's second cache, and looking up the slot of a value would only cost time.
-const DENSE: usize = 1 << 16;
+/// The most values of a hashed key that an instance of the scan holds of one group. Half of it made 90,000 values take 1.4
+/// to 1.8 times as long, and twice of it gained nothing on 8 threads.
+pub const SCAN_KEYS: usize = 1 << 17;
 
 /// The type of an aggregate without a cast. `value` is the type of its column, and `None` for a count of rows; the
 /// other functions need a column.
@@ -76,8 +78,11 @@ pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Re
 pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
     let layout = Layout::new(spec, place)?;
     let mut per_slot = layout.bytes_per_slot();
-    if layout.sparse {
-        per_slot += size_of::<u32>();
+    if layout.hashed.is_some() {
+        // In the scan a second time for what was found before a split and overflows in it. For its own cells the split
+        // pays ([`overflow_bytes`]).
+        let copies = if place == Place::Whole { 2 } else { 1 };
+        per_slot = copies * per_slot + Table::BYTES_PER_KEY;
     }
     if layout.block.is_some() {
         for (aggregate, from) in spec.aggregates.iter().zip(&layout.sources) {
@@ -88,6 +93,15 @@ pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
         }
     }
     Ok((layout.slots * per_slot) as u64)
+}
+
+/// The most bytes that each cell of a split adds to what overflows while the scan folds it: those of a new value. A
+/// split can fill the table of an instance many times before a keeper takes anything in.
+pub fn overflow_bytes(spec: &ReductionSpec) -> Result<u64> {
+    if !matches!(spec.keys[..], [(_, KeyLayout::Hashed { .. })]) {
+        return Ok(0);
+    }
+    Ok(Layout::new(spec, Place::Whole)?.bytes_per_slot() as u64)
 }
 
 /// One array of the state.
@@ -124,8 +138,8 @@ struct Source {
 struct Layout {
     /// The most that a group can have.
     slots: usize,
-    /// Whether a value of the key gets its slot when it is first found.
-    sparse: bool,
+    /// The column of a hashed key and the number of its buckets.
+    hashed: Option<(usize, u32)>,
     /// Cells of the block, if the slots are its cells: 1 along the items' own dimension, over which it folds.
     block: Option<Shape>,
     parts: Vec<Part>,
@@ -136,9 +150,11 @@ struct Layout {
 impl Layout {
     fn new(spec: &ReductionSpec, place: Place) -> Result<Layout> {
         let (slots, block) = Layout::slots(spec, place)?;
-        let is_range = matches!(spec.keys[..], [(_, KeyLayout::Range { .. })]);
-        let sparse = is_range && slots > DENSE;
-        let mut layout = Layout { slots, sparse, block, parts: vec![], sources: vec![] };
+        let hashed = match spec.keys[..] {
+            [(_, KeyLayout::Hashed { column, buckets, .. })] => Some((column, buckets)),
+            _ => None,
+        };
+        let mut layout = Layout { slots, hashed, block, parts: vec![], sources: vec![] };
         for aggregate in &spec.aggregates {
             let Aggregate { name, function, column, result } = aggregate;
             let value = column.map(|column| type_of(spec, column)).transpose()?;
@@ -193,13 +209,25 @@ impl Layout {
                 return Ok((shape.cells(), Some(shape)));
             }
             (Place::Whole, []) => 1,
+            (_, [(name, KeyLayout::Hashed { column, value_type, buckets, most })]) => {
+                if !is_integer(*value_type) || type_of(spec, *column)? != *value_type {
+                    return refused(format!("the key {name} of type {}", value_type.name()));
+                }
+                if !buckets.is_power_of_two() || *buckets > MOST_BUCKETS {
+                    return Err(Error::internal(format!("the key {name} in {buckets} buckets")));
+                }
+                match place {
+                    Place::Whole => SCAN_KEYS.min(most.saturating_mul(*buckets as usize)).max(2 * STRIP_CELLS),
+                    _ => *most,
+                }
+            }
+            (Place::Bucket(_), _) => return Err(Error::internal("a bucket of a key that is not hashed")),
             (Place::Whole, [(name, key)]) => match key {
                 KeyLayout::Cell { .. } => return refused(format!("the scan cannot hold a value per {name}")),
                 KeyLayout::Axis { dimension, values, .. } if *dimension < dimensions => values.len(),
                 KeyLayout::Raster(labels) if dimensions >= 2 => labels.values.len(),
                 KeyLayout::Range { column, value_type, len, .. } => {
-                    let integer = !matches!(value_type, ValueType::Bool | ValueType::Float32 | ValueType::Float64);
-                    if !integer || type_of(spec, *column)? != *value_type {
+                    if !is_integer(*value_type) || type_of(spec, *column)? != *value_type {
                         return refused(format!("the key {name}, a range of {}", value_type.name()));
                     }
                     *len as usize
@@ -222,18 +250,18 @@ impl Layout {
         })
     }
 
-    /// Bytes of a slot in all parts, and in the list of the keys that were found.
+    /// Bytes of a slot in all parts, and of its key if the state has it.
     fn bytes_per_slot(&self) -> usize {
         let parts: usize = self.parts.iter().map(|part| part.value_type.size()).sum();
-        parts + if self.sparse { size_of::<u32>() } else { 0 }
+        parts + if self.hashed.is_some() { size_of::<u64>() } else { 0 }
     }
 
     fn empty(&self) -> Group {
-        if self.sparse {
-            // Memory that nothing was written to costs nothing, so there is room for all slots from the start.
+        if self.hashed.is_some() {
+            // Room for all slots from the start: memory that nothing was written to costs nothing, and an array that
+            // grew would be copied and need twice its size.
             let parts = self.parts.iter().map(|part| Values::with_capacity(part.value_type, self.slots));
-            let found = Found { slot_of: vec![0; self.slots], keys: Vec::with_capacity(self.slots) };
-            return Group { parts: parts.collect(), found: Some(found) };
+            return Group { parts: parts.collect(), table: Some(Table::with_capacity(self.slots)) };
         }
         let empty = |part: &Part| match part.kind {
             Kind::Sum | Kind::Count | Kind::Seen => Values::zeros(part.value_type, self.slots),
@@ -243,7 +271,7 @@ impl Layout {
                 state
             }
         };
-        Group { parts: self.parts.iter().map(empty).collect(), found: None }
+        Group { parts: self.parts.iter().map(empty).collect(), table: None }
     }
 }
 
@@ -262,61 +290,51 @@ impl Part {
 struct Group {
     /// One array per part of the layout.
     parts: Vec<Values<'static>>,
-    /// If the layout is sparse.
-    found: Option<Found>,
-}
-
-/// Which values of a key have been found. They are numbered from the start of the range.
-struct Found {
-    /// See [`kernels::number`].
-    slot_of: Vec<u32>,
-    /// The value of each slot.
-    keys: Vec<u32>,
+    /// The keys of the slots, if they are hashed.
+    table: Option<Table>,
 }
 
 impl Group {
-    /// The group that a state is of. A sparse one has its keys as the last column.
-    fn of(state: State, layout: &Layout) -> Result<Group> {
-        let mut parts = state.columns;
-        if !layout.sparse {
-            return Ok(Group { parts, found: None });
-        }
-        let keys = keys_of(&mut parts)?;
-        let mut found = Found { slot_of: vec![0; layout.slots], keys: Vec::with_capacity(layout.slots) };
-        kernels::number(&keys, None, &mut found.slot_of, &mut found.keys, &mut vec![]);
-        if found.keys.len() != keys.len() {
-            return Err(Error::internal("a state that has a key twice"));
-        }
-        parts.iter_mut().for_each(|part| kernels::make_room(part, layout.slots));
-        Ok(Group { parts, found: Some(found) })
-    }
-
-    fn into_state(self, group: u32, block: Option<BlockId>) -> State {
+    fn into_state(self, group: u32, place: Place) -> State {
         let mut columns = self.parts;
-        columns.extend(self.found.map(|found| Values::UInt32(found.keys.into())));
-        State { group, block, columns, lease: Lease::none() }
+        columns.extend(self.table.map(|table| Values::UInt64(table.into_keys().into())));
+        State { group, place, columns, lease: Lease::none() }
     }
 
-    /// The slots of these values of the key, for a sparse layout. New ones get a slot in every part. Returns how many
-    /// that are.
-    fn number(&mut self, keys: &[u32], kept: Kept<'_>, layout: &Layout, slots: &mut Vec<u32>) -> Result<usize> {
-        let found = self.found.as_mut().ok_or_else(|| Error::internal("a dense group in a sparse layout"))?;
-        let before = found.keys.len();
-        kernels::number(keys, kept, &mut found.slot_of, &mut found.keys, slots);
-        let known = found.keys.len();
-        if known > before {
-            layout.parts.iter().zip(&mut self.parts).for_each(|(part, state)| part.lengthen(state, known));
-        }
-        Ok(known - before)
+    /// How many keys its table has.
+    fn found(&self) -> usize {
+        self.table.as_ref().map_or(0, Table::len)
+    }
+
+    /// Writes the slots of these keys into `slots`, for a hashed layout. New ones get a slot in every part.
+    fn number(&mut self, keys: &[u64], kept: Kept<'_>, layout: &Layout, slots: &mut Vec<u32>) -> Result<()> {
+        let table = self.table.as_mut().ok_or_else(|| Error::internal("a hashed key without a table"))?;
+        table.number(keys, kept, slots);
+        layout.parts.iter().zip(&mut self.parts).for_each(|(part, state)| part.lengthen(state, table.len()));
+        Ok(())
+    }
+
+    /// Takes out what it holds as one state per bucket that has any, and keeps its memory.
+    fn divide(&mut self, group: u32, buckets: u32) -> Vec<State> {
+        let Some(table) = &mut self.table else { return vec![] };
+        let mut slots = vec![vec![]; buckets as usize];
+        (0..).zip(table.keys()).for_each(|(slot, &key)| slots[bucket(key, buckets) as usize].push(slot));
+        let filled = (0..).zip(&slots).filter(|(_, slots)| !slots.is_empty());
+        let states = filled.map(|(bucket, slots): (u32, &Vec<u32>)| {
+            let mut columns: Vec<_> = self.parts.iter().map(|part| kernels::gather(part, slots)).collect();
+            columns
+                .push(Values::UInt64(slots.iter().map(|&slot| table.keys()[slot as usize]).collect::<Vec<_>>().into()));
+            State { group, place: Place::Bucket(bucket), columns, lease: Lease::none() }
+        });
+        let states = states.collect();
+        self.parts.iter_mut().for_each(kernels::clear);
+        table.clear();
+        states
     }
 }
 
-/// Takes the keys out of the columns of a sparse state.
-fn keys_of(columns: &mut Vec<Values<'static>>) -> Result<Vec<u32>> {
-    match columns.pop() {
-        Some(Values::UInt32(keys)) => Ok(keys.into_owned()),
-        _ => Err(Error::internal("a sparse state without its keys")),
-    }
+fn is_integer(value_type: ValueType) -> bool {
+    !matches!(value_type, ValueType::Bool | ValueType::Float32 | ValueType::Float64)
 }
 
 fn type_of(spec: &ReductionSpec, column: usize) -> Result<ValueType> {
@@ -371,7 +389,7 @@ struct Fold {
     groups: Vec<Option<Group>>,
     /// How many of them that is.
     open: u64,
-    /// The keys that they have found together, if the layout is sparse.
+    /// The keys that their tables have together.
     found: u64,
     buffers: Buffers,
 }
@@ -380,7 +398,8 @@ struct Fold {
 #[derive(Default)]
 struct Buffers {
     slots: SlotBuffers,
-    /// The slots of a sparse layout.
+    /// The keys of a hashed layout, and their slots.
+    keys: Vec<u64>,
     numbered: Vec<u32>,
     /// Per column of the strip, the rows that have a value in it. Out of date for a column without a mask.
     masks: Vec<Vec<u8>>,
@@ -471,6 +490,8 @@ fn find<'a>(
             Ok(rows.contains(&1).then_some((Slots::Index(index), Some(rows))))
         }
         KeyLayout::Cell { .. } => Err(Error::internal("a value per cell without a block")),
+        // Their slots are not known before the group is.
+        KeyLayout::Hashed { .. } => Err(Error::internal("a hashed key has no slots yet")),
     }
 }
 
@@ -492,42 +513,49 @@ impl Fold {
     }
 
     fn check_state(&self, state: &State) -> Result<usize> {
-        let Layout { slots: most, sparse, .. } = self.layout;
-        let slots = if sparse { state.columns.last().map_or(0, |keys| keys.len()) } else { most };
+        let is_hashed = self.layout.hashed.is_some();
+        let slots = if is_hashed { state.columns.last().map_or(0, |keys| keys.len()) } else { self.layout.slots };
         let types = state.columns.iter().map(|part| (part.value_type(), part.len()));
         let own = self.layout.parts.iter().map(|part| part.value_type);
-        let own = own.chain(sparse.then_some(ValueType::UInt32)).map(|value_type| (value_type, slots));
-        // Keys that another process sent index the arrays here.
-        let in_range = match state.columns.last() {
-            Some(Values::UInt32(keys)) if sparse => keys.iter().all(|&key| (key as usize) < most),
-            _ => !sparse,
-        };
-        if state.group as usize >= self.groups.len() || slots > most || !types.eq(own) || !in_range {
+        let own = own.chain(is_hashed.then_some(ValueType::UInt64)).map(|value_type| (value_type, slots));
+        if state.group as usize >= self.groups.len() || state.place != self.place || !types.eq(own) {
             return Err(Error::internal("a state of another reduction"));
         }
         Ok(state.group as usize)
     }
 
-    /// What [`State::block`] is for the states of this place.
-    fn block(&self) -> Option<BlockId> {
-        match self.place {
-            Place::Whole => None,
-            Place::Block(block) => Some(block),
-        }
-    }
-
     /// The group with this number, which is open no more.
-    fn take_out(&mut self, group: usize) -> Option<State> {
+    fn take_out(&mut self, group: usize) -> Option<Group> {
         let of = self.groups.get_mut(group)?.take()?;
         self.open -= 1;
-        self.found -= of.found.as_ref().map_or(0, |found| found.keys.len()) as u64;
-        Some(of.into_state(group as u32, self.block()))
+        self.found -= of.found() as u64;
+        Some(of)
     }
 
-    /// The rows of one group: its slots that have any, with their keys, in the order of the keys.
+    /// The buckets into which an instance of the scan divides what it has folded; `None` if it does not.
+    fn buckets(&self) -> Option<u32> {
+        self.layout.hashed.filter(|_| self.place == Place::Whole).map(|(_, buckets)| buckets)
+    }
+
+    /// Checks that a bucket has no more keys than were paid for.
+    fn check_found(&self, group: usize) -> Result<()> {
+        let most = self.layout.slots;
+        if self.groups[group].as_ref().is_none_or(|of| of.found() <= most) {
+            return Ok(());
+        }
+        let name = self.spec.keys.first().map_or("the key", |(name, _)| name);
+        let buckets = self.layout.hashed.map_or(1, |(_, buckets)| buckets as usize);
+        Err(Error::memory(format!(
+            "group_by {name}: it has more than about {} different values, and the state of more does not fit into the \
+             memory limit beside the input. Raise the limit, or run on more processes",
+            most.saturating_mul(buckets)
+        )))
+    }
+
+    /// The rows of one group: its slots that have any, with their keys.
     fn table(&self, group: u32, mut parts: Vec<Values<'static>>) -> Result<RecordBatch> {
         let schema = self.spec.table_schema().ok_or_else(|| Error::internal("cells are not rows"))?;
-        let keys = if self.layout.sparse { Some(keys_of(&mut parts)?) } else { None };
+        let keys = if self.layout.hashed.is_some() { parts.pop() } else { None };
         let mut seen = vec![0; parts.first().map_or(0, |part| part.len())];
         for (part, state) in self.layout.parts.iter().zip(&parts) {
             if matches!(part.kind, Kind::Count | Kind::Seen) {
@@ -535,16 +563,7 @@ impl Fold {
             }
         }
         let has_rows = |slot: &u32| seen[*slot as usize] != 0;
-        let rows = match &keys {
-            None => UInt32Array::from_iter_values((0..seen.len() as u32).filter(has_rows)),
-            Some(keys) => {
-                // Each key at its place in the range, which sorts them.
-                let mut slot_of = vec![0; self.layout.slots];
-                (1..).zip(keys).for_each(|(next, &key)| slot_of[key as usize] = next);
-                let slots = slot_of.iter().filter(|next| **next != 0).map(|next| next - 1);
-                UInt32Array::from_iter_values(slots.filter(has_rows))
-            }
-        };
+        let rows = UInt32Array::from_iter_values((0..seen.len() as u32).filter(has_rows));
         let of_group = UInt32Array::from(vec![group; rows.len()]);
         let mut columns: Vec<ArrayRef> = vec![];
         for (_, values) in &self.spec.group_keys {
@@ -555,12 +574,17 @@ impl Fold {
                 KeyLayout::Axis { values, .. } => take(values, &rows, None)?,
                 KeyLayout::Raster(labels) => take(&labels.values, &rows, None)?,
                 KeyLayout::Range { low, value_type, .. } => {
-                    let above = |slot: u32| keys.as_ref().map_or(slot, |keys| keys[slot as usize]);
-                    let keys = rows.values().iter().map(|&slot| low.wrapping_add(above(slot) as i64));
+                    let keys = rows.values().iter().map(|&slot| low.wrapping_add(slot as i64));
                     let keys: Vec<i64> = keys.collect();
                     let keys = kernels::cast(&Values::Int64(keys.into()), None, *value_type);
                     keys.ok_or_else(|| Error::internal("a range beyond the type of its key"))?.to_arrow(None)
                 }
+                KeyLayout::Hashed { value_type, .. } => match &keys {
+                    Some(Values::UInt64(keys)) => {
+                        take(&kernels::narrow(keys, *value_type).to_arrow(None), &rows, None)?
+                    }
+                    _ => return Err(Error::internal("a state without its keys")),
+                },
                 KeyLayout::Cell { .. } => return Err(Error::internal("cells are not rows")),
             });
         }
@@ -608,8 +632,22 @@ impl Reduction for Fold {
         if strip.columns.iter().zip(&self.spec.missing).any(|(column, missing)| column.valid.is_some() && !missing) {
             return Err(Error::internal("a strip with a mask for a column that is never missing"));
         }
-        let Buffers { slots, numbered, masks } = &mut self.buffers;
-        let Some((slots, rows)) = find(&self.spec, &self.layout, slots, strip)? else { return Ok(()) };
+        let Buffers { slots, keys, numbered, masks } = &mut self.buffers;
+        let (slots, rows) = match self.layout.hashed {
+            None => match find(&self.spec, &self.layout, slots, strip)? {
+                Some((slots, rows)) => (Some(slots), rows),
+                None => return Ok(()),
+            },
+            Some((column, _)) => {
+                let Column { values, valid, .. } = &strip.columns[column];
+                kernels::widen(values, keys);
+                let rows = valid.as_ref().map(|valid| {
+                    both(strip.selected, valid, &mut slots.rows);
+                    &slots.rows[..]
+                });
+                (None, rows.or(strip.selected))
+            }
+        };
         masks.resize_with(strip.columns.len(), Vec::new);
         for (column, mask) in strip.columns.iter().zip(&mut *masks) {
             if let Some(valid) = &column.valid {
@@ -626,15 +664,17 @@ impl Reduction for Fold {
             self.layout.empty()
         });
         let slots = match slots {
-            Slots::Index(keys) if self.layout.sparse => {
-                self.found += state.number(keys, rows, &self.layout, numbered)? as u64;
-                if state.parts.iter().any(|part| part.is_empty()) {
-                    // The filter has dropped every row so far.
+            Some(slots) => slots,
+            None => {
+                let before = state.found();
+                state.number(keys, rows, &self.layout, numbered)?;
+                self.found += (state.found() - before) as u64;
+                if state.found() == 0 {
+                    // The filter has dropped every row so far, and the kernels look at the slots of those too.
                     return Ok(());
                 }
                 Slots::Index(numbered)
             }
-            slots => slots,
         };
         let mut parts = self.layout.parts.iter().zip(&mut state.parts).enumerate().peekable();
         while let Some((at, (part, state))) = parts.next() {
@@ -682,22 +722,46 @@ impl Reduction for Fold {
         Ok(())
     }
 
+    fn overflow(&mut self) -> Vec<State> {
+        let Some(buckets) = self.buckets() else { return vec![] };
+        // The next strip may have a new key in every cell.
+        let most = self.layout.slots - STRIP_CELLS;
+        if self.found <= most as u64 {
+            return vec![];
+        }
+        let full = self.groups.iter_mut().zip(0..).filter_map(|(of, group)| Some((of.as_mut()?, group)));
+        let mut states = vec![];
+        for (of, group) in full.filter(|(of, _)| of.found() > most) {
+            self.found -= of.found() as u64;
+            states.extend(of.divide(group, buckets));
+        }
+        states
+    }
+
     fn merge(&mut self, state: State) -> Result<()> {
         let group = self.check_state(&state)?;
-        let Some(own) = &mut self.groups[group] else {
-            let of = Group::of(state, &self.layout)?;
-            self.found += of.found.as_ref().map_or(0, |found| found.keys.len()) as u64;
-            self.groups[group] = Some(of);
+        let keys = match state.columns.last() {
+            Some(Values::UInt64(keys)) if self.layout.hashed.is_some() => Some(keys),
+            _ => None,
+        };
+        if keys.is_none() && self.groups[group].is_none() {
+            self.groups[group] = Some(Group { parts: state.columns, table: None });
             self.open += 1;
             return Ok(());
-        };
+        }
+        let own = self.groups[group].get_or_insert_with(|| {
+            self.open += 1;
+            self.layout.empty()
+        });
         let numbered = &mut self.buffers.numbered;
-        let slots = match state.columns.last() {
-            Some(Values::UInt32(keys)) if self.layout.sparse => {
-                self.found += own.number(keys, None, &self.layout, numbered)? as u64;
+        let slots = match keys {
+            Some(keys) => {
+                let before = own.found();
+                own.number(keys, None, &self.layout, numbered)?;
+                self.found += (own.found() - before) as u64;
                 Slots::Index(numbered)
             }
-            _ => Slots::Cells(0),
+            None => Slots::Cells(0),
         };
         for (at, ((part, into), from)) in self.layout.parts.iter().zip(&mut own.parts).zip(&state.columns).enumerate() {
             match part.kind {
@@ -710,23 +774,32 @@ impl Reduction for Fold {
                 Kind::Max | Kind::Seen => kernels::extreme::<true>(slots, None, from, into),
             }
         }
-        Ok(())
+        self.check_found(group)
     }
 
     fn close(&mut self, mark: Rank) -> Result<Vec<State>> {
         let closes = self.closes.clone();
-        let closing = closes.iter().enumerate().filter(|(_, rank)| **rank <= mark);
-        Ok(closing.filter_map(|(group, _)| self.take_out(group)).collect())
+        let closing = (0..).zip(closes.iter()).filter(|(_, rank)| **rank <= mark);
+        let mut states = vec![];
+        for (group, _) in closing {
+            let Some(mut of) = self.take_out(group as usize) else { continue };
+            match self.buckets() {
+                Some(buckets) => states.extend(of.divide(group, buckets)),
+                None => states.push(of.into_state(group, self.place)),
+            }
+        }
+        Ok(states)
     }
 
     fn take(&mut self, group: u32) -> Option<State> {
-        self.take_out(group as usize)
+        let of = self.take_out(group as usize)?;
+        Some(of.into_state(group, self.place))
     }
 
     fn finish(&self, state: State) -> Result<ResultPart> {
         self.check_state(&state)?;
-        let data = match (state.block, self.layout.block) {
-            (Some(block), Some(shape)) => {
+        let data = match (self.place, self.layout.block) {
+            (Place::Block(block), Some(shape)) => {
                 ResultData::Block { group: state.group, block, shape, columns: self.results(state.columns)? }
             }
             _ => ResultData::Table(self.table(state.group, state.columns)?),
@@ -735,17 +808,16 @@ impl Reduction for Fold {
     }
 
     fn state_bytes(&self) -> u64 {
-        let (slots, per_slot) = (self.layout.slots as u64, self.layout.bytes_per_slot() as u64);
-        if self.layout.sparse {
-            return self.open * slots * size_of::<u32>() as u64 + self.found * per_slot;
-        }
-        self.open * slots * per_slot
+        let slots = if self.layout.hashed.is_some() { self.found } else { self.open * self.layout.slots as u64 };
+        slots * self.layout.bytes_per_slot() as u64
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
     use nautilus_core::physical::{Labels, NEVER};
     use nautilus_core::{Axis, BlockGrid, Chunk, ErrorKind};
 
@@ -837,8 +909,7 @@ mod tests {
             assert!(merger.take(1).is_none() && merger.take(3).is_none(), "a group without a part, and no group");
 
             let taken = merger.take(2).unwrap();
-            let block = if let Place::Block(block) = place { Some(block) } else { None };
-            assert_eq!((taken.group, taken.block, taken.lease.bytes()), (2, block, 0));
+            assert_eq!((taken.group, taken.place, taken.lease.bytes()), (2, place, 0));
             assert_eq!(merger.state_bytes(), held / 2, "the other group stays");
             assert!(merger.take(2).is_none(), "a group is taken out once");
             // The same as one reduction that folded both parts itself.
@@ -853,59 +924,87 @@ mod tests {
         }
     }
 
-    /// A range is folded, sent and merged alike whether its values have slots from the start or get them when they are
-    /// found. The dropped cell and the group of which everything is dropped must leave no row.
+    fn hashed(buckets: u32, most: usize) -> Arc<ReductionSpec> {
+        let key = KeyLayout::Hashed { column: 1, value_type: ValueType::Int64, buckets, most };
+        spec(&[("key", key)], aggregate(Function::Sum, ValueType::Int64), ValueType::Int64)
+    }
+
+    /// Every key comes twice, far apart, so the scan has sent most of them on before it meets them again.
     #[test]
-    fn a_wide_range_gives_the_rows_of_a_narrow_one() {
-        for function in [Function::Count, Function::Sum, Function::Mean, Function::Min, Function::Max] {
-            let of = |len: usize| {
-                let key = KeyLayout::Range { column: 1, low: -2, len: len as u32, value_type: ValueType::Int64 };
-                let result = result_type(function, Some(ValueType::Int32)).unwrap();
-                let one = spec(&[("key", key)], aggregate(function, result), ValueType::Int32);
-                let spec = Arc::new(ReductionSpec { group_of_item: vec![0, 1].into(), groups: 2, ..(*one).clone() });
-                let fold =
-                    |into: &mut dyn Reduction, item: u32, values: [i32; 4], keys: [i64; 4], selected: [u8; 4]| {
-                        let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
-                        let chunk = Chunk { item, block: 0, offset, shape, selected: None, columns: vec![] };
-                        let columns = [Values::Int32(values.to_vec().into()), Values::Int64(keys.to_vec().into())];
-                        let columns = columns.map(|values| Column::dense(values, 2));
-                        let strip = Strip { chunk: &chunk, cells: 0..4, selected: Some(&selected), columns: &columns };
-                        into.update(&strip).unwrap();
-                    };
-                let new = || build(&spec, Place::Whole, vec![1, 1].into()).unwrap();
-                let (mut first, mut second, mut merger) = (new(), new(), new());
-                fold(&mut *first, 0, [5, 7, -9, 1], [900, -2, 900, 3], [1, 1, 1, 0]);
-                fold(&mut *first, 1, [1; 4], [1; 4], [0; 4]);
-                fold(&mut *second, 0, [2, 4, 6, 8], [40, 900, -2, 40], [1; 4]);
-                for state in [first.close(1).unwrap(), second.close(1).unwrap()].into_iter().flatten() {
-                    merger.merge(state).unwrap();
-                }
-                assert!(merger.state_bytes() <= 2 * state_bytes(&spec, Place::Whole).unwrap());
-                let tables = [0, 1].map(|group| {
-                    let state = merger.take(group).unwrap();
-                    let ResultData::Table(table) = merger.finish(state).unwrap().data else { panic!("no table") };
-                    table
-                });
-                assert_eq!(merger.state_bytes(), 0);
-                tables
+    fn more_values_than_the_scan_holds_come_together_in_the_buckets() {
+        const KEYS: i64 = 400_000;
+        for buckets in [1, 4, 64] {
+            let spec = hashed(buckets, KEYS as usize);
+            let mut scan = build(&spec, Place::Whole, vec![1].into()).unwrap();
+            let keep = |place| build(&spec, place, vec![1].into()).unwrap();
+            let mut keepers: Vec<_> = spec.kept_at().into_iter().map(keep).collect();
+            let mut merge = |state: State| {
+                let Place::Bucket(bucket) = state.place else { panic!("{:?}", state.place) };
+                keepers[bucket as usize].merge(state).unwrap();
             };
-            let [narrow, wide] = [DENSE, DENSE + 1].map(of);
-            assert_eq!(narrow, wide, "{function:?}");
-            assert_eq!(narrow.map(|table| table.num_rows()), [3, 0]);
+            let (most, mut overflows, mut sent) = (state_bytes(&spec, Place::Whole).unwrap(), 0, 0);
+            for first in (0..KEYS).chain(0..KEYS).step_by(4) {
+                let keys = [0, 1, 2, 3].map(|at| (first + at) * 1_000_003 - 7);
+                fold(&mut *scan, Values::Int64(vec![first; 4].into()), keys, [1, 1, 0, 1]).unwrap();
+                assert!(scan.state_bytes() <= most / 2);
+                let states = scan.overflow();
+                let bytes = |state: &State| state.columns.iter().map(|part| part.as_bytes().len() as u64).sum::<u64>();
+                sent += states.iter().map(bytes).sum::<u64>();
+                overflows += !states.is_empty() as usize;
+                states.into_iter().for_each(&mut merge);
+            }
+            assert!(overflows > 3);
+            let paid = most / 2 + 8 * KEYS as u64 * overflow_bytes(&spec).unwrap();
+            assert!(sent <= paid, "{sent} bytes overflowed and {paid} were paid for");
+            scan.close(1).unwrap().into_iter().for_each(&mut merge);
+            assert_eq!(scan.state_bytes(), 0);
+
+            let mut rows = vec![];
+            for keeper in &mut keepers {
+                for state in keeper.close(1).unwrap() {
+                    let ResultData::Table(table) = keeper.finish(state).unwrap().data else { panic!("no table") };
+                    let column = |at: usize| table.column(at).as_primitive::<Int64Type>().values().to_vec();
+                    rows.extend(column(0).into_iter().zip(column(1)));
+                }
+            }
+            rows.sort_unstable();
+            let kept = (0..KEYS).filter(|key| key % 4 != 2);
+            assert!(rows.into_iter().eq(kept.map(|key| (key * 1_000_003 - 7, 2 * (key / 4 * 4)))), "{buckets} buckets");
         }
     }
 
     #[test]
-    fn a_wide_state_with_keys_that_cannot_be_is_refused() {
-        let key = KeyLayout::Range { column: 1, low: 0, len: DENSE as u32 + 1, value_type: ValueType::Int64 };
-        let spec = spec(&[("key", key)], aggregate(Function::Count, ValueType::Int64), ValueType::Int8);
-        let mut one = build(&spec, Place::Whole, vec![1].into()).unwrap();
-        for keys in [vec![1, 1], vec![0, DENSE as u32 + 1], vec![3]] {
-            fold(&mut *one, Values::Int8(vec![0; 4].into()), [1, 2, 1, 2], [1; 4]).unwrap();
-            let mut state = one.take(0).unwrap();
-            *state.columns.last_mut().unwrap() = Values::UInt32(keys.into());
-            assert_eq!(one.merge(state).unwrap_err().kind, ErrorKind::Internal);
-        }
+    fn a_bucket_with_more_values_than_were_paid_for_is_an_error_of_memory() {
+        let spec = hashed(1, 3);
+        let part = |keys| {
+            let mut scan = build(&spec, Place::Whole, vec![1].into()).unwrap();
+            fold(&mut *scan, Values::Int64(vec![1; 4].into()), keys, [1; 4]).unwrap();
+            scan.close(1).unwrap().remove(0)
+        };
+        let mut keeper = build(&spec, Place::Bucket(0), vec![1].into()).unwrap();
+        keeper.merge(part([5, 6, 7, 5])).unwrap();
+        keeper.merge(part([7, 6, 5, 5])).unwrap();
+        let error = keeper.merge(part([5, 6, 7, 8])).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Memory);
+        assert!(error.message.contains("group_by key") && error.message.contains("3 different values"), "{error:?}");
+    }
+
+    #[test]
+    fn a_state_of_another_bucket_or_without_its_keys_is_refused() {
+        let spec = hashed(2, 10);
+        let part = || {
+            let mut scan = build(&spec, Place::Whole, vec![1].into()).unwrap();
+            fold(&mut *scan, Values::Int64(vec![1; 4].into()), [1; 4], [1; 4]).unwrap();
+            scan.close(1).unwrap().remove(0)
+        };
+        let Place::Bucket(own) = part().place else { panic!("no bucket") };
+        let mut keeper = build(&spec, Place::Bucket(1 - own), vec![1].into()).unwrap();
+        assert_eq!(keeper.merge(part()).unwrap_err().kind, ErrorKind::Internal);
+        let mut keeper = build(&spec, Place::Bucket(own), vec![1].into()).unwrap();
+        let mut state = part();
+        state.columns.pop();
+        assert_eq!(keeper.merge(state).unwrap_err().kind, ErrorKind::Internal);
+        keeper.merge(part()).unwrap();
     }
 
     #[test]

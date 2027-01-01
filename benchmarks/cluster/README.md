@@ -1,6 +1,6 @@
 # The cluster tests
 
-Ten tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
+Tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
 divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
 the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
 compared with an expected one, and a run with another result fails.
@@ -18,11 +18,11 @@ if it runs a part of the engine that no other does; what a verb means is tested 
 |---|---|
 | Input | Parquet (`zone-revenue` and others), GeoTIFF (`satellite-images`, `crop-moisture`, `monthly-means`), Zarr (`zonal-temperature`, `temperature-extremes`) |
 | Key with a few hundred values | the four on trip records |
-| Key with millions of possible values | `network-traffic` |
+| Key with values anywhere among millions | `network-traffic` with 90,000 of them, `address-traffic` with ten million |
 | Key that is the same for a whole image or chunk | `satellite-images`, `crop-moisture`, `monthly-means`, `zonal-temperature` |
 | Key that is a coordinate, a raster, the place of a cell | `zonal-temperature`; `satellite-images`, `crop-moisture`; `satellite-images`, `temperature-extremes` |
 | Filter with and, or, not | `crop-moisture` |
-| Output | a table in the calling process (most), Parquet (`network-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
+| Output | a table in the calling process (most), Parquet (`network-traffic`, `address-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
 
 ## The four tests on trip records
 
@@ -43,18 +43,21 @@ publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Pa
 The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
 with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
 sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
-reading cost, and not what sending many rows between pods costs. No test shows that yet: the 89,907 rows of
-`network-traffic` are 5 MB on their way to the calling pod. Nautilus cannot yet run the other jobs that such records are
+reading cost, and not what sending many rows between pods costs. `address-traffic` below shows that. Nautilus cannot yet run the other jobs that such records are
 used for, such as writing out the trips that a filter keeps or counting the trips of each hour:
 `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
 
-## The test on page views
+## The two tests on page views
 
 `network-traffic` counts the page views that came from each network, with their reloads and the mean width of the
 screens, and writes a Parquet file. The input is the 100 million page views of the ClickBench benchmark in 100 Parquet
-files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, 89,907 of them
-occur, and they lie in no order. So every pod meets most of them and sends its state for each to the pod that merges.
-The expected result is what pyarrow computes.
+files with 14.7 GB. The numbers of the networks span four million values, of which 89,907 occur, in no order. So
+every pod meets most of them, and the pods merge them together, each its share.
+
+`address-traffic` computes the same for each address that a visitor came from. There are about ten million, most of them
+with a few views, so what the pods send each other and hold is large beside what they read.
+
+The expected results are what pyarrow computes.
 
 ## The two tests on temperatures
 

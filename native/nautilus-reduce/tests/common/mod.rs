@@ -176,6 +176,8 @@ impl Case {
     /// The whole result, folded in up to 4 instances in a random order, whose states are merged in a random order.
     /// Each group is merged in one of the two ways there are: in an instance that closes it at its mark, or in one
     /// that no mark closes and that gives it up by its number, as the merger of several processes does.
+    ///
+    /// A hashed key is folded in the scan and merged in one keeper per bucket.
     pub fn run(&self, random: &mut Random) -> Result<Vec<ResultPart>> {
         // Group `g` closes at mark `g + 1`.
         let closes: Arc<[Rank]> = (1..=self.spec.groups as Rank).collect();
@@ -184,6 +186,9 @@ impl Case {
             true => (0..self.spec.grid.blocks()).map(Place::Block).collect(),
             false => vec![Place::Whole],
         };
+        if self.spec.kept_at() != [Place::Whole] {
+            return self.run_in_buckets(random, closes);
+        }
         let mut results = vec![];
         for place in places {
             let mut splits: Vec<_> = self
@@ -229,6 +234,40 @@ impl Case {
             }
             assert!(instances.iter().chain([&last]).all(|instance| instance.state_bytes() == 0));
         }
+        Ok(results)
+    }
+}
+
+impl Case {
+    fn run_in_buckets(&self, random: &mut Random, closes: Arc<[Rank]>) -> Result<Vec<ResultPart>> {
+        let build = |place| build(&self.spec, place, closes.clone());
+        let mut scan = (0..1 + random.below(4)).map(|_| build(Place::Whole)).collect::<Result<Vec<_>>>()?;
+        let mut keepers = self.spec.kept_at().into_iter().map(build).collect::<Result<Vec<_>>>()?;
+        let mut splits: Vec<_> = self.blocks().collect();
+        random.shuffle(&mut splits);
+        for (item, block) in splits {
+            let instance = random.below(scan.len());
+            self.fold(random, item, block, &mut *scan[instance])?;
+        }
+        let mut results = vec![];
+        for mark in 1..=self.spec.groups as Rank {
+            let mut states = vec![];
+            for instance in &mut scan {
+                states.extend(instance.close(mark)?);
+            }
+            random.shuffle(&mut states);
+            for state in states {
+                let Place::Bucket(bucket) = state.place else { panic!("a state of {:?}", state.place) };
+                keepers[bucket as usize].merge(state)?;
+            }
+            for keeper in &mut keepers {
+                for state in keeper.close(mark)? {
+                    assert_eq!(state.group as Rank, mark - 1);
+                    results.push(keeper.finish(state)?);
+                }
+            }
+        }
+        assert!(scan.iter().chain(&keepers).all(|instance| instance.state_bytes() == 0));
         Ok(results)
     }
 }
@@ -279,7 +318,7 @@ fn spoil(values: &mut Values<'static>, kept: &[bool]) {
     }
 }
 
-/// No key, or one of a random layout; a [`KeyLayout::Range`] adds its column.
+/// No key, or one of a random layout; a [`KeyLayout::Range`] and a [`KeyLayout::Hashed`] add their column.
 fn keys(
     random: &mut Random,
     sizes: &[usize],
@@ -292,11 +331,10 @@ fn keys(
         0 => vec![],
         1 => {
             let value_type = random.of(&INTEGERS);
-            let values = 1 + random.below(120);
-            // So wide that its values get a slot when they are found, and with gaps between those that occur.
+            let spread = 1 + random.below(120);
+            // For a hashed key, with gaps between the values that occur.
             let wide = value_type.size() >= 4 && random.one_in(2);
             let step = if wide { 1_000 + random.below(1_000) } else { 1 };
-            let len = if wide { values.max(70) * step } else { values };
             let low = match value_type {
                 ValueType::Int32 | ValueType::Int64 if wide => -30_000,
                 ValueType::UInt64 if wide => 0,
@@ -308,16 +346,21 @@ fn keys(
             };
             // Rows of one key may lie together.
             let run = random.of(&[1, 2, 5, 40]);
-            let mut key = random.below(values);
+            let mut key = random.below(spread);
             let mut key = || {
-                key = if random.one_in(run) { random.below(values) } else { key };
+                key = if random.one_in(run) { random.below(spread) } else { key };
                 low + (key * step) as i64
             };
             let mut values = Values::zeros(value_type, cells);
             each_type!(&mut values, values => values.to_mut().iter_mut().for_each(|v| *v = key() as _));
             let valid = random.one_in(2).then(|| random.mask(cells).into());
             columns.push(Column { valid, ..Column::dense(values, 1) });
-            one("key", KeyLayout::Range { column: columns.len() - 1, low, len: len as u32, value_type })
+            let (column, len) = (columns.len() - 1, spread as u32);
+            if wide {
+                one("key", KeyLayout::Hashed { column, value_type, buckets: random.of(&[1, 2, 64]), most: spread })
+            } else {
+                one("key", KeyLayout::Range { column, low, len, value_type })
+            }
         }
         2 => {
             let dimension = random.below(sizes.len());

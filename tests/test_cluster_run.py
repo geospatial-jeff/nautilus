@@ -157,6 +157,24 @@ def test_a_built_in_pipeline_gives_what_it_gives_on_one_process(
     assert sum(read.values()) == sum(cells_read(alone.telemetry).values()) > 0
 
 
+def test_many_values_anywhere_are_merged_by_all_processes(
+    daemons: Daemons, tmp_path: pathlib.Path
+) -> None:
+    """The values are too far apart for an array, and more of them than an instance of the scan holds."""
+    random = np.random.default_rng(11)
+    key = random.integers(0, 200_000, 600_000) * (2**40 + 1) - 2**57
+    table = pa.table({"key": key, "value": random.integers(-1000, 1000, len(key)) / 4})
+    pq.write_table(table, tmp_path / "wide.parquet", row_group_size=50_000)
+    sums = totals(nt.read_parquet(tmp_path / "wide.parquet"))
+    expected = table.group_by("key").aggregate(
+        [("value", "sum"), ("value", "max"), ([], "count_all")]
+    )
+    expected = expected.rename_columns(["key", "total", "most", "n"]).sort_by("key")
+    for roster in (None, daemons.roster):
+        found = sums.collect(threads=2, daemons=roster).sort_by("key")
+        assert found.equals(expected.select(found.column_names).cast(found.schema))
+
+
 def test_every_process_reads_and_this_one_writes_the_outputs(
     rows: nt.Dataset, tmp_path: pathlib.Path, daemons: Daemons
 ) -> None:

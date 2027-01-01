@@ -13,7 +13,7 @@
 //!
 //! **Every process that has splits of a group sends the group's merger exactly one part.** A [`Merger`] counts parts
 //! and looks at no mark, so a keeper whose group closes with nothing in it still sends a part that says so
-//! ([`Payload::NoState`]). A part too few or one too many fails the run.
+//! ([`Payload::EndOfPart`]). A part too few or one too many fails the run.
 //!
 //! **Every owner hears of every block of its group, also of one of which the filter keeps no cell.** Its owner still
 //! gets a cell of it, a dropped one: the block has to be in the result, with counts of 0.
@@ -48,15 +48,36 @@ pub const MERGE: usize = 2;
 /// The state that the reader has to pay for, given the splits in rank order.
 ///
 /// `outputs` must have the closing ranks of these same splits. For one process of several they are its own splits: a
-/// group that has none of them never closes there and costs nothing.
-pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usize) -> Result<Vec<StateCost>> {
+/// group that has none of them never closes there and costs nothing. `routes` are those of the [`Share`] for these
+/// outputs, and `None` for a run on one process or one that is not divided yet.
+pub fn state_costs(
+    outputs: &[PhysicalOutput],
+    splits: &[Split],
+    instances: usize,
+    routes: Option<&[Vec<Arc<[Route]>>]>,
+) -> Result<Vec<StateCost>> {
     let mut costs = vec![];
-    for output in outputs {
+    for (number, output) in outputs.iter().enumerate() {
         let spec = &output.reduction;
-        // One copy per instance of the scan, and one for the keeper that adds them up.
-        let copies = if matches!(output.held, HeldBy::Scan { .. }) { instances as u64 + 1 } else { 1 };
-        let places: Vec<_> = places(&output.held).collect();
-        let mut opens = vec![vec![NEVER; spec.groups as usize]; places.len()];
+        // What is paid for together: all that the scan and its keepers hold of a group, or what the owner of a block does.
+        // A group has the same bytes in every bucket, and those that it passes on hold nothing.
+        let mut passed_on = 0;
+        let costs_of: Vec<_> = match &output.held {
+            HeldBy::Scan { closes } => {
+                let mut bytes = nautilus_reduce::state_bytes(spec, Place::Whole)? * instances as u64;
+                for place in spec.kept_at() {
+                    let kept = nautilus_reduce::state_bytes(spec, place)?;
+                    bytes += kept;
+                    passed_on += if matches!(place, Place::Bucket(_)) { kept } else { 0 };
+                }
+                vec![(bytes, closes)]
+            }
+            HeldBy::Owners { closes } => {
+                let of = |(block, closes)| Ok((nautilus_reduce::state_bytes(spec, Place::Block(block))?, closes));
+                (0..).zip(closes).map(of).collect::<Result<_>>()?
+            }
+        };
+        let mut opens = vec![vec![NEVER; spec.groups as usize]; costs_of.len()];
         for (rank, split) in splits.iter().enumerate() {
             let group = spec.group_of_item[split.item as usize] as usize;
             let mut open = |place: usize| opens[place][group] = opens[place][group].min(rank as Rank);
@@ -65,9 +86,11 @@ pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usiz
                 HeldBy::Owners { .. } => split.blocks.iter().for_each(|&block| open(block as usize)),
             }
         }
-        for ((place, closes), opens) in places.into_iter().zip(opens) {
-            let bytes = nautilus_reduce::state_bytes(spec, place)? * copies;
-            for (&closes, opens) in closes.iter().zip(opens) {
+        for ((bytes, closes), opens) in costs_of.into_iter().zip(opens) {
+            for (group, (&closes, opens)) in closes.iter().zip(opens).enumerate() {
+                // Every process with splits of a group has a part in all of its buckets, so the first speaks for all.
+                let is_passed_on = routes.is_some_and(|routes| routes[number][0][group] != Route::Here);
+                let bytes = if is_passed_on { bytes - passed_on } else { bytes };
                 match (opens, closes) {
                     (NEVER, NEVER) => {}
                     (NEVER, _) => return Err(Error::internal("a group closes that no split belongs to")),
@@ -82,24 +105,23 @@ pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usiz
 
 /// Every place where finished groups of an output come together, with the closing ranks there. The instances of the
 /// state stage follow this order, and so do the routes of a [`Share`].
-fn places(held: &HeldBy) -> impl Iterator<Item = (Place, &Arc<[Rank]>)> {
-    let (whole, blocks) = match held {
-        HeldBy::Scan { closes } => (Some((Place::Whole, closes)), &[][..]),
-        HeldBy::Owners { closes } => (None, &closes[..]),
-    };
-    whole.into_iter().chain((0..).map(Place::Block).zip(blocks))
+fn places(output: &PhysicalOutput) -> Vec<(Place, &Arc<[Rank]>)> {
+    match &output.held {
+        HeldBy::Scan { closes } => output.reduction.kept_at().into_iter().map(|place| (place, closes)).collect(),
+        HeldBy::Owners { closes } => (0..).map(Place::Block).zip(closes).collect(),
+    }
 }
 
 /// The ranks at which a group of any output closes.
 pub fn closing_ranks(outputs: &[PhysicalOutput]) -> BTreeSet<Rank> {
-    let all = outputs.iter().flat_map(|output| places(&output.held));
+    let all = outputs.iter().flat_map(places);
     all.flat_map(|(_, closes)| closes.iter().copied()).filter(|rank| *rank != NEVER).collect()
 }
 
 /// How many groups of an output will close, each counted in every place where its state comes together: a month of the
-/// season closes once per block.
+/// season closes once per block, and a group with a hashed key once per bucket.
 pub fn groups(output: &PhysicalOutput) -> u64 {
-    places(&output.held).map(|(_, closes)| closes.iter().filter(|rank| **rank != NEVER).count() as u64).sum()
+    places(output).iter().map(|(_, closes)| closes.iter().filter(|rank| **rank != NEVER).count() as u64).sum()
 }
 
 /// Builds all instances. `splits` is the number of splits of this process, which is its last mark.
@@ -135,13 +157,14 @@ pub fn stages(
     let mut first = vec![];
     for (number, output) in outputs.iter().enumerate() {
         first.push(keepers.len());
-        for (index, (place, closes)) in places(&output.held).enumerate() {
+        for (index, (place, closes)) in places(output).into_iter().enumerate() {
             keepers.push(Box::new(Keeper {
                 output: number,
                 shares: Shares::new(output, place, closes)?,
                 spec: output.reduction.clone(),
                 place,
                 routes: share.map(|share| share.routes[number][index].clone()),
+                pieces: BTreeMap::new(),
                 process: share.map_or(0, |share| share.process),
                 encode,
             }));
@@ -170,6 +193,7 @@ pub fn stages(
             spec: output.reduction.clone(),
             place: of.place,
             left: of.parts.to_vec(),
+            pieces: BTreeMap::new(),
             encode,
             end,
         }))
@@ -210,7 +234,7 @@ fn check_share(share: &Share, outputs: &[PhysicalOutput]) -> Result<()> {
     }
     for (number, (output, routes)) in outputs.iter().zip(&share.routes).enumerate() {
         let groups = output.reduction.groups as usize;
-        let places: Vec<_> = places(&output.held).map(|(place, _)| place).collect();
+        let places: Vec<_> = places(output).into_iter().map(|(place, _)| place).collect();
         if routes.len() != places.len() || routes.iter().any(|of_group| of_group.len() != groups) {
             return wrong("the places or the groups of an output");
         }
@@ -234,11 +258,7 @@ fn check_share(share: &Share, outputs: &[PhysicalOutput]) -> Result<()> {
     }
     for merger in &share.mergers {
         let fits = outputs.get(merger.output).is_some_and(|output| {
-            let has_place = match (&output.held, merger.place) {
-                (HeldBy::Scan { .. }, Place::Whole) => true,
-                (HeldBy::Owners { closes }, Place::Block(block)) => (block as usize) < closes.len(),
-                _ => false,
-            };
+            let has_place = places(output).iter().any(|(place, _)| *place == merger.place);
             has_place && merger.parts.len() == output.reduction.groups as usize
         });
         if !fits {
@@ -275,28 +295,37 @@ impl Shares {
 
     /// Takes out the groups that close, each with its lease, and gives back the shares of those of which nothing is
     /// here. Returns the states, and the numbers of the groups without one.
-    fn close(&mut self, mark: Rank, out: &dyn Out) -> Result<(Vec<State>, Vec<u32>)> {
+    ///
+    /// Nobody has paid for a group of which `holds` says that it is passed on and not held here.
+    fn close(&mut self, mark: Rank, out: &dyn Out, holds: impl Fn(u32) -> bool) -> Result<(Vec<State>, Vec<u32>)> {
         let closing: Vec<u32> = self.closing(mark).map(|group| group as u32).collect();
         self.passed = mark;
         let mut states = self.reduction.close(mark)?;
-        let mut is_here = vec![false; closing.len()];
-        for state in &mut states {
+        // How many states there are of each group: several if the scan has divided them by bucket.
+        let mut count = vec![0; closing.len()];
+        for state in &states {
             // The reduction gives up everything that closes at or before the mark, so a state of a group that does
             // not close now is one that came after the group had closed.
             let at = closing.binary_search(&state.group);
-            is_here[at.map_err(|_| Error::internal("a group got cells after it had closed"))?] = true;
-            state.lease = out.lease(self.bytes);
+            count[at.map_err(|_| Error::internal("a group got cells after it had closed"))?] += 1;
         }
-        let absent = closing.into_iter().zip(is_here).filter(|(_, is_here)| !is_here).map(|(group, _)| group);
+        for of_group in states.chunk_by_mut(|one, two| one.group == two.group) {
+            let of = of_group.len() as u64;
+            for (state, number) in of_group.iter_mut().zip(0..) {
+                state.lease = out.lease(self.bytes / of + u64::from(number < self.bytes % of));
+            }
+        }
+        let absent = closing.into_iter().zip(count).filter(|(_, count)| *count == 0).map(|(group, _)| group);
         let absent: Vec<u32> = absent.collect();
-        drop(out.lease(self.bytes * absent.len() as u64));
+        drop(out.lease(self.bytes * absent.iter().filter(|group| holds(**group)).count() as u64));
         Ok((states, absent))
     }
 }
 
 /// What the scan does with the cells of one output. The number is the first instance of the output in the state stage.
 enum Use {
-    /// Folds them here. The keeper that adds up what all instances of the scan have folded is that instance.
+    /// Folds them here. The keeper that adds up what all instances of the scan have folded is that instance, or for a
+    /// bucket that instance plus the bucket.
     Fold(Shares, usize),
     /// Collects the cells of a chunk and sends them to the owner, which is that instance plus the block.
     PassOn(Pixels, usize),
@@ -309,6 +338,12 @@ struct Scan {
     uses: Vec<Use>,
     /// Per output, what its filter has kept of the block in work.
     kept: Vec<u64>,
+}
+
+/// Sends what an instance of the scan has folded to its keeper. `first` is the first one of the output.
+fn to_keeper(state: State, first: usize, output: usize, out: &dyn Out) -> Result<()> {
+    let bucket = if let Place::Bucket(bucket) = state.place { bucket as usize } else { 0 };
+    out.send(To::Instance { stage: STATE, instance: first + bucket }, output, Payload::State(state))
 }
 
 impl Operator for Scan {
@@ -325,7 +360,14 @@ impl Operator for Scan {
                 let rows = if recorder.is_some() { strip.kept() } else { 0 };
                 kept[output] += rows;
                 match &mut uses[output] {
-                    Use::Fold(shares, _) => shares.reduction.update(strip),
+                    Use::Fold(shares, first) => {
+                        shares.reduction.update(strip)?;
+                        shares
+                            .reduction
+                            .overflow()
+                            .into_iter()
+                            .try_for_each(|state| to_keeper(state, *first, output, out))
+                    }
                     Use::PassOn(pixels, first) => {
                         let to = To::Instance { stage: STATE, instance: *first + chunk.block as usize };
                         pixels.add(strip, rows).map_or(Ok(()), |piece| out.send(to, output, piece))
@@ -344,10 +386,12 @@ impl Operator for Scan {
 
     fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()> {
         for (output, of) in self.uses.iter_mut().enumerate() {
-            if let Use::Fold(shares, keeper) = of {
-                for state in shares.close(mark, out)?.0 {
-                    out.send(To::Instance { stage: STATE, instance: *keeper }, output, Payload::State(state))?;
-                }
+            if let Use::Fold(shares, first) = of {
+                shares
+                    .close(mark, out, |_| true)?
+                    .0
+                    .into_iter()
+                    .try_for_each(|state| to_keeper(state, *first, output, out))?;
             }
         }
         if let Some(recorder) = out.recorder() {
@@ -442,8 +486,11 @@ impl Pixels {
     }
 }
 
-/// The owner of a block, or the keeper that adds up what the instances of the scan have folded: both hold state until
-/// its group closes.
+/// The owner of a block, or a keeper that adds up what the instances of the scan have folded, of all or of one bucket:
+/// both hold state until its group closes.
+///
+/// A keeper of a bucket holds no state of a group that is merged elsewhere. It passes on what it gets, so no process
+/// needs room for values that it does not merge. Trino and Spark send partial groups on in the same way.
 struct Keeper {
     output: usize,
     shares: Shares,
@@ -451,26 +498,41 @@ struct Keeper {
     place: Place,
     /// Per group, where it goes when it closes. `None` in a run on one process, where every group is finished here.
     routes: Option<Arc<[Route]>>,
+    /// Of each open group that is passed on, how many states have been.
+    pieces: BTreeMap<u32, u32>,
     /// This process.
     process: usize,
     /// The number of the encode stage.
     encode: usize,
 }
 
+/// Whether what a place has of a group with this route goes to the group's merger as it comes, and not when it closes.
+fn passes_on(place: Place, route: Route) -> bool {
+    matches!(place, Place::Bucket(_)) && route != Route::Here
+}
+
+fn route_of(routes: &Option<Arc<[Route]>>, group: u32) -> Route {
+    routes.as_ref().map_or(Route::Here, |routes| routes[group as usize])
+}
+
 impl Keeper {
     fn route(&self, group: u32) -> Route {
-        self.routes.as_ref().map_or(Route::Here, |routes| routes[group as usize])
+        route_of(&self.routes, group)
     }
 
-    /// Sends this process's part of a group to the group's merger: a [`Payload::State`], or a [`Payload::NoState`].
+    /// Sends this process's part of a group to the group's merger, or a piece of it: a [`Payload::State`], or a
+    /// [`Payload::EndOfPart`].
     fn send_part(&self, process: u32, instance: u32, mut part: Payload, out: &dyn Out) -> Result<()> {
         let to = To::Instance { stage: MERGE, instance: instance as usize };
         if process as usize == self.process {
             // With its lease, which the merger drops when it has merged the state.
             return out.send(to, self.output, part);
         }
+        let bytes = part.bytes();
         // A lease gives its bytes back to the process that made it, so it cannot go with the state.
         let lease = match &mut part {
+            // What a scan has sent before the group closes has no lease.
+            Payload::State(state) if state.lease.bytes() == 0 => out.owe(bytes),
             Payload::State(state) => std::mem::replace(&mut state.lease, Lease::none()),
             _ => Lease::none(),
         };
@@ -502,8 +564,10 @@ fn record_closed(
             ("rows", rows.into()),
         ];
         fields.extend(mark.map(|mark| ("split", Value::from(mark))));
-        if let Place::Block(block) = place {
-            fields.push(("block", (block as u64).into()));
+        match place {
+            Place::Whole => {}
+            Place::Block(block) => fields.push(("block", u64::from(block).into())),
+            Place::Bucket(bucket) => fields.push(("bucket", u64::from(bucket).into())),
         }
         fields
     });
@@ -512,7 +576,13 @@ fn record_closed(
 impl Operator for Keeper {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
         match payload {
-            Payload::State(state) => self.shares.reduction.merge(state)?,
+            Payload::State(state) => match self.route(state.group) {
+                route @ Route::Merger { process, instance } if passes_on(self.place, route) => {
+                    *self.pieces.entry(state.group).or_default() += 1;
+                    self.send_part(process, instance, Payload::State(state), out)?;
+                }
+                _ => self.shares.reduction.merge(state)?,
+            },
             Payload::Chunk { chunk, .. } => {
                 for cells in chunk.strips() {
                     let columns: Vec<_> = chunk.columns.iter().map(|column| column.slice(cells.clone())).collect();
@@ -532,7 +602,8 @@ impl Operator for Keeper {
         let records = out.recorder().is_some();
         // The groups that are finished here, each with the rows of its result.
         let mut finished = BTreeMap::new();
-        let (states, absent) = self.shares.close(mark, out)?;
+        let holds = |group| !passes_on(self.place, route_of(&self.routes, group));
+        let (states, absent) = self.shares.close(mark, out, holds)?;
         let closed = (states.len() + absent.len()) as u64;
         for state in states {
             let group = state.group;
@@ -558,13 +629,18 @@ impl Operator for Keeper {
                     }
                 }
                 Route::Merger { process, instance } => {
-                    self.send_part(process, instance, Payload::NoState { group }, out)?;
+                    let pieces = self.pieces.remove(&group).unwrap_or(0);
+                    self.send_part(process, instance, Payload::EndOfPart { group, pieces }, out)?;
                 }
             }
         }
         if let Some(recorder) = out.recorder() {
             // Also the groups whose part went to a merger, which counts each once more when it has all its parts.
             recorder.closed(self.output, closed);
+            // All buckets of a group close at the same mark, so the first keeper speaks for the others.
+            if !matches!(self.place, Place::Bucket(1..)) {
+                recorder.no_longer_open(closed);
+            }
             recorder.holds_state(self.shares.reduction.state_bytes());
             // The event says that a result was made, so for those groups it is the merger's to record.
             for (group, rows) in finished {
@@ -594,8 +670,11 @@ struct Merger {
     reduction: Box<dyn Reduction>,
     spec: Arc<ReductionSpec>,
     place: Place,
-    /// Per group, the parts that have not arrived; 0 for a group whose home is not here.
+    /// Per group, the parts that are not complete; 0 for a group whose home is not here.
     left: Vec<u32>,
+    /// Of each open group of a bucket, how many more states have arrived than the complete parts have. It is below 0
+    /// while some are on their way.
+    pieces: BTreeMap<u32, i64>,
     /// The number of the encode stage.
     encode: usize,
     /// The last mark.
@@ -608,30 +687,40 @@ impl Merger {
         match self.place {
             Place::Whole => format!("the merger of {}", self.name),
             Place::Block(block) => format!("the merger of {}, block {block}", self.name),
+            Place::Bucket(bucket) => format!("the merger of {}, bucket {bucket}", self.name),
         }
     }
 }
 
 impl Operator for Merger {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
-        let group = match &payload {
-            Payload::State(state) => state.group,
-            Payload::NoState { group } => *group,
+        // How many parts are complete with this, and by how much the number of pieces that are awaited changes.
+        let is_bucket = matches!(self.place, Place::Bucket(_));
+        let (group, ends, pieces) = match &payload {
+            Payload::State(state) => (state.group, !is_bucket as u32, is_bucket as i64),
+            Payload::EndOfPart { group, pieces } => (*group, 1, -i64::from(*pieces)),
             _ => return Err(unexpected("merge")),
         };
         // Before the state is merged: one that is not waited for would stay here, where nothing takes it out.
-        let Some(left) = self.left.get_mut(group as usize).filter(|left| **left > 0) else {
+        let before = self.pieces.get(&group).copied().unwrap_or(0);
+        let is_open = |left: &&mut u32| **left > 0 || (ends == 0 && before < 0);
+        let Some(left) = self.left.get_mut(group as usize).filter(is_open) else {
             let named = self.named();
             return Err(Error::internal(format!("{named} got a part of group {group}, of which it waits for none")));
         };
-        *left -= 1;
-        let is_last = *left == 0;
+        *left -= ends;
+        let pieces = before + pieces;
+        let is_last = *left == 0 && pieces == 0;
+        match pieces {
+            0 => self.pieces.remove(&group),
+            _ => self.pieces.insert(group, pieces),
+        };
         if let Payload::State(state) = payload {
             self.reduction.merge(state)?;
         }
         if is_last {
             let mut rows = 0;
-            // Nothing is held if every part was a `NoState`: no process saw a cell, and the group has no result.
+            // Nothing is held if every part was a `EndOfPart`: no process saw a cell, and the group has no result.
             if let Some(state) = self.reduction.take(group) {
                 let part = Payload::Result(self.reduction.finish(state)?);
                 rows = part.rows();
@@ -652,6 +741,10 @@ impl Operator for Merger {
         // The marks before the last are those of this process's own splits and say nothing about the other parts.
         if mark < self.end {
             return Ok(());
+        }
+        if let Some((group, pieces)) = self.pieces.iter().find(|(_, pieces)| **pieces < 0) {
+            let named = self.named();
+            return Err(Error::internal(format!("{named} lacks {} pieces of group {group}", -pieces)));
         }
         match self.left.iter().enumerate().find(|(_, left)| **left > 0) {
             None => Ok(()),

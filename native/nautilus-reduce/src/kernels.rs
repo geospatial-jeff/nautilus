@@ -29,22 +29,30 @@ pub(crate) fn above(keys: &Values<'_>, low: i64, len: u32, out: &mut Vec<u32>) -
     })
 }
 
-/// Writes into `out` the slot of each kept key, and 0 for the others. `slot_of` has one more than the slot of every key
-/// that has been found, and 0 for the rest. A key that is new gets the next slot, and `found` has the keys in the order
-/// of their slots.
-pub(crate) fn number(keys: &[u32], kept: Kept<'_>, slot_of: &mut [u32], found: &mut Vec<u32>, out: &mut Vec<u32>) {
-    let mut slot = |key: u32| {
-        let slot = &mut slot_of[key as usize];
-        if *slot == 0 {
-            found.push(key);
-            *slot = found.len() as u32;
-        }
-        *slot - 1
-    };
+/// Writes the keys into `out` as numbers of one type. Integers that differ give numbers that differ.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn widen(keys: &Values<'_>, out: &mut Vec<u64>) {
     out.clear();
-    match kept {
-        None => out.extend(keys.iter().map(|&key| slot(key))),
-        Some(kept) => out.extend(keys.iter().zip(kept).map(|(&key, &kept)| if kept != 0 { slot(key) } else { 0 })),
+    each_type!(keys, keys => out.extend(keys.iter().map(|&key| key as i64 as u64)));
+}
+
+/// What [`widen`] has made of keys of this type, as they were.
+pub(crate) fn narrow(keys: &[u64], to: ValueType) -> Values<'static> {
+    let mut narrow = Values::zeros(to, keys.len());
+    each_type!(&mut narrow, narrow => narrow.to_mut().iter_mut().zip(keys).for_each(|(to, &key)| *to = key as i64 as _));
+    narrow
+}
+
+/// The values of these slots.
+pub(crate) fn gather(values: &Values<'_>, slots: &[u32]) -> Values<'static> {
+    fn of<T: Native>(values: &[T], slots: &[u32]) -> Values<'static> {
+        T::values(slots.iter().map(|&slot| values[slot as usize]).collect::<Vec<T>>())
+    }
+    match values {
+        Values::Bool(values) => {
+            Values::Bool(slots.iter().map(|&slot| values[slot as usize]).collect::<Vec<_>>().into())
+        }
+        other => each_type!(other, values => of(values, slots)),
     }
 }
 
@@ -369,12 +377,9 @@ pub(crate) fn more_extremes<const MAX: bool>(state: &mut Values<'static>, slots:
     }
 }
 
-/// Makes room for `slots` in all, so that a state never moves while it grows.
-pub(crate) fn make_room(state: &mut Values<'static>, slots: usize) {
-    each_type!(state, state => {
-        let state = state.to_mut();
-        state.reserve_exact(slots.saturating_sub(state.len()));
-    });
+/// Takes out all slots and keeps the memory.
+pub(crate) fn clear(state: &mut Values<'static>) {
+    each_type!(state, state => state.to_mut().clear());
 }
 
 /// Sets the slots whose count is not 0, or that were seen.

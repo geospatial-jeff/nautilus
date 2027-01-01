@@ -38,7 +38,7 @@ use nautilus_store::Store;
 use crate::caller::SHUTDOWN_PATIENCE;
 use crate::connections::{Connections, GLANCE};
 use crate::figures::Figures;
-use crate::memory::Need;
+use crate::memory;
 use crate::peers::{self, Arrival, CacheLinks, Target, Use};
 use crate::planner::Outline;
 use crate::protocol::{Job, Message, VERSION};
@@ -698,9 +698,9 @@ fn plan_part(
     if let Some(halt) = halt {
         return Err(halt);
     }
-    let plan = planned?.physical;
+    let mut plan = planned?.physical;
     drop(decoded);
-    let need = Need::of(&plan, Some(&shared.kept))?;
+    let need = memory::fit(&mut plan, Some(&shared.kept), limits.memory)?;
     need.check(limits.memory)?;
     // No text of the plan: the figures of a daemon carry none, and the caller has that of the whole run.
     registry.opens(|| Ok(String::new()))?;

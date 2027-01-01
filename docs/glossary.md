@@ -151,18 +151,22 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   yet. The largest amount open at once decides how much memory a run needs at least.
 - **Key layout** — How a key that varies within an item becomes a place in the state (`KeyLayout`): the
   cell's place in its block (`Cell`), the place along one dimension (`Axis`), the label in a raster
-  (`Raster`), or the value of an integer column whose range is narrow (`Range`).
+  (`Raster`), the value of an integer column whose range is narrow (`Range`), or the
+  place of the value among those found so far (`Hashed`).
 - **Raster** — An array of integer labels in the shape of the window, such as the number of the field that
   each pixel belongs to (`nautilus.Raster`, made by `nt.raster`). It can only be a key.
 - **Owner** — The one instance of the state stage that holds the state of a block, when the result
   has a value per pixel (`HeldBy::Owners`). The scan sends it the cells.
-- **Merger** — The one instance of the state stage that adds up what the instances of the scan have folded,
-  when the state is small enough for each of them to have a copy (`HeldBy::Scan`). In a run on several
+- **Merger** — An instance of the state stage that adds up what the instances of the scan have folded, when each
+  of them folds a copy (`HeldBy::Scan`). There is one, or one for each **bucket**. In a run on several
   processes also an instance of the merge stage, which adds up the parts of the groups whose home it is
   (`MergerSpec`).
+- **Bucket** — The values of a hashed key whose hash begins alike (`KeyLayout::Hashed`). The state of such a
+  key is divided into buckets so that several threads and processes can merge it.
 - **Part** — What one process has folded of a group that the deal cut. A process closes it at its own
   mark and sends it to the home of the group. A process that found no cell of the group sends an empty
-  part, so that the home can count.
+  part, so that the home can count. Of a **bucket** a process sends its part in pieces, as the tables of the
+  scan fill up.
 - **Home (of a group)** — The process that merges a group whose splits lie in several processes. It is
   one of those processes, by a rule that all compute from the deal, so no message says which. The group is
   finished when the home has the part of each of them. A group whose splits all lie in one process is

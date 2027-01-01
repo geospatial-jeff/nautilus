@@ -27,9 +27,9 @@ use arrow::datatypes::{Field, Schema};
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use bytes::Bytes;
-use nautilus_core::physical::{KeyLayout, Labels};
+use nautilus_core::physical::{KeyLayout, Labels, Place};
 use nautilus_core::plan::Constant;
-use nautilus_core::{BlockId, Encoded, Error, ErrorKind, Lease, Payload, Result, State, To, ValueType, Values};
+use nautilus_core::{Encoded, Error, ErrorKind, Lease, Payload, Result, State, To, ValueType, Values};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::auth;
@@ -331,7 +331,7 @@ pub(crate) fn control(head: Vec<u8>, body: Vec<u8>) -> Result<Control> {
 }
 
 const STATE: u8 = 1;
-const NO_STATE: u8 = 2;
+const END_OF_PART: u8 = 2;
 const FILES: u8 = 3;
 const TABLE: u8 = 4;
 
@@ -341,7 +341,7 @@ fn cannot_cross(payload: &Payload) -> Error {
         Payload::Chunk { .. } => "a chunk",
         Payload::Result(_) => "a result that is not encoded",
         Payload::Encoded(Encoded::Written { .. }) => "a part that is written already",
-        Payload::State(_) | Payload::NoState { .. } | Payload::Encoded(_) => "this payload",
+        Payload::State(_) | Payload::EndOfPart { .. } | Payload::Encoded(_) => "this payload",
     };
     Error::internal(format!("{what} cannot be sent to another process"))
 }
@@ -350,7 +350,7 @@ fn cannot_cross(payload: &Payload) -> Error {
 /// written yet.
 pub(crate) fn check_crosses(payload: &Payload) -> Result<()> {
     match payload {
-        Payload::State(_) | Payload::NoState { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {
+        Payload::State(_) | Payload::EndOfPart { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {
             Ok(())
         }
         other => Err(cannot_cross(other)),
@@ -431,8 +431,13 @@ impl Frame {
             Payload::State(state) => {
                 head.u8(STATE);
                 head.u32(state.group);
-                head.u8(state.block.is_some() as u8);
-                head.u32(state.block.unwrap_or(0));
+                let (code, number) = match state.place {
+                    Place::Whole => (0, 0),
+                    Place::Block(block) => (1, block),
+                    Place::Bucket(bucket) => (2, bucket),
+                };
+                head.u8(code);
+                head.u32(number);
                 head.len(state.columns.len());
                 for column in &state.columns {
                     head.u8(type_code(column.value_type()));
@@ -440,9 +445,10 @@ impl Frame {
                 }
                 Body::State(state)
             }
-            Payload::NoState { group } => {
-                head.u8(NO_STATE);
+            Payload::EndOfPart { group, pieces } => {
+                head.u8(END_OF_PART);
                 head.u32(group);
+                head.u32(pieces);
                 Body::None
             }
             Payload::Encoded(Encoded::Files { name, files, cells }) => {
@@ -497,11 +503,12 @@ enum What {
     /// The type and the number of cells of every column.
     State {
         group: u32,
-        block: Option<BlockId>,
+        place: Place,
         columns: Vec<(ValueType, usize)>,
     },
-    NoState {
+    EndOfPart {
         group: u32,
+        pieces: u32,
     },
     /// The path and the size of every object.
     Files {
@@ -527,16 +534,22 @@ impl Arriving {
         let mut add = |size: Option<u64>| sizes = sizes.zip(size).and_then(|(sum, size)| sum.checked_add(size));
         let what = match head.u8()? {
             STATE => {
-                let (group, has_block, block) = (head.u32()?, head.u8()?, head.u32()?);
+                let group = head.u32()?;
+                let place = match (head.u8()?, head.u32()?) {
+                    (0, _) => Place::Whole,
+                    (1, block) => Place::Block(block),
+                    (2, bucket) => Place::Bucket(bucket),
+                    (code, _) => return Err(Error::internal(format!("no place of a state has the code {code}"))),
+                };
                 let mut columns = vec![];
                 for _ in 0..head.u64()? {
                     let (value_type, cells) = (type_of(head.u8()?)?, head.len()?);
                     add((cells as u64).checked_mul(value_type.size() as u64));
                     columns.push((value_type, cells));
                 }
-                What::State { group, block: (has_block != 0).then_some(block), columns }
+                What::State { group, place, columns }
             }
-            NO_STATE => What::NoState { group: head.u32()? },
+            END_OF_PART => What::EndOfPart { group: head.u32()?, pieces: head.u32()? },
             FILES => {
                 let (name, cells) = (head.text()?, head.u64()?);
                 let mut files = vec![];
@@ -565,16 +578,16 @@ impl Arriving {
     /// their only copy on this side.
     pub(crate) async fn read<R: AsyncRead + Unpin>(self, reader: &mut R, body: u64) -> io::Result<Arrived> {
         let body = match self.what {
-            What::State { group, block, columns } => {
+            What::State { group, place, columns } => {
                 let mut cells = Vec::with_capacity(columns.len());
                 for (value_type, len) in columns {
                     let mut column = Values::zeros(value_type, len);
                     reader.read_exact(column.as_bytes_mut()).await?;
                     cells.push(column);
                 }
-                Unchecked::State(State { group, block, columns: cells, lease: Lease::none() })
+                Unchecked::State(State { group, place, columns: cells, lease: Lease::none() })
             }
-            What::NoState { group } => Unchecked::Whole(Payload::NoState { group }),
+            What::EndOfPart { group, pieces } => Unchecked::Whole(Payload::EndOfPart { group, pieces }),
             What::Files { name, cells, files } => {
                 let mut objects = Vec::with_capacity(files.len());
                 for (path, size) in files {
@@ -776,12 +789,12 @@ mod tests {
             f64::values(vec![f64::NAN, 1e-300, f64::MAX]),
         ];
         let sent: Vec<_> = columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
-        let state = State { group: 9, block: Some(4), columns, lease: Lease::none() };
+        let state = State { group: 9, place: Place::Block(4), columns, lease: Lease::none() };
         let to = To::Instance { stage: 2, instance: 5 };
         let (got_to, output, payload) = cross(to, 3, Payload::State(state));
         assert_eq!((got_to, output), (to, 3));
         let Payload::State(state) = payload else { panic!("{payload:?} is no state") };
-        assert_eq!((state.group, state.block, state.lease.bytes()), (9, Some(4), 0));
+        assert_eq!((state.group, state.place, state.lease.bytes()), (9, Place::Block(4), 0));
         let got: Vec<_> =
             state.columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
         assert_eq!(got, sent);
@@ -789,17 +802,18 @@ mod tests {
 
     #[test]
     fn a_state_of_all_blocks_and_one_without_columns_cross() {
-        let state = State { group: 0, block: None, columns: vec![], lease: Lease::none() };
+        let state = State { group: 0, place: Place::Whole, columns: vec![], lease: Lease::none() };
         let (to, _, payload) = cross(To::Any { stage: 3 }, 0, Payload::State(state));
         assert_eq!(to, To::Any { stage: 3 });
         let Payload::State(state) = payload else { panic!("{payload:?} is no state") };
-        assert_eq!((state.block, state.columns.len()), (None, 0));
+        assert_eq!((state.place, state.columns.len()), (Place::Whole, 0));
     }
 
     #[test]
     fn the_word_that_there_is_no_state_crosses() {
-        let (_, output, payload) = cross(To::Instance { stage: 2, instance: 0 }, 1, Payload::NoState { group: 77 });
-        assert!(matches!(payload, Payload::NoState { group: 77 }), "{payload:?}");
+        let (_, output, payload) =
+            cross(To::Instance { stage: 2, instance: 0 }, 1, Payload::EndOfPart { group: 77, pieces: 5 });
+        assert!(matches!(payload, Payload::EndOfPart { group: 77, pieces: 5 }), "{payload:?}");
         assert_eq!(output, 1);
     }
 
@@ -835,12 +849,13 @@ mod tests {
         let error = Frame::payload(0, To::Any { stage: 3 }, 0, written).err().expect("a refusal");
         assert_eq!(error.kind, ErrorKind::Internal);
         assert!(error.message.contains("written already"), "{error}");
-        assert!(check_crosses(&Payload::NoState { group: 0 }).is_ok());
+        assert!(check_crosses(&Payload::EndOfPart { group: 0, pieces: 0 }).is_ok());
     }
 
     #[test]
     fn a_bool_that_is_neither_0_nor_1_is_refused() {
-        let state = State { group: 0, block: None, columns: vec![u8::values(vec![0, 2])], lease: Lease::none() };
+        let state =
+            State { group: 0, place: Place::Whole, columns: vec![u8::values(vec![0, 2])], lease: Lease::none() };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let mut bytes = frame.parts().concat();
         // The code of the column's type follows the receiver, the output, the kind, the group, the block and the
@@ -860,7 +875,8 @@ mod tests {
 
     #[test]
     fn a_head_that_does_not_fit_its_body_is_an_error_and_no_panic() {
-        let state = State { group: 1, block: None, columns: vec![u16::values(vec![1, 2, 3])], lease: Lease::none() };
+        let state =
+            State { group: 1, place: Place::Whole, columns: vec![u16::values(vec![1, 2, 3])], lease: Lease::none() };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let bytes = frame.parts().concat();
         let header = Header::decode(bytes[..HEADER].try_into().unwrap()).unwrap();

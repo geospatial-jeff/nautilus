@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, UInt64Array};
 use nautilus_cache::Cache;
-use nautilus_core::physical::StateCost;
+use nautilus_core::physical::{Place, StateCost};
 use nautilus_core::telemetry::Tier;
 use nautilus_core::*;
 use nautilus_runtime::{Graph, GraphOutput, Limits, RecorderRegistry, Snapshot, Status};
@@ -483,7 +483,7 @@ impl Node {
                 stage => To::Any { stage },
             };
             let columns = vec![u64::values(vec![id]), u64::values(values.to_vec())];
-            let state = State { group, block: None, columns, lease: lease.unwrap_or(Lease::none()) };
+            let state = State { group, place: Place::Whole, columns, lease: lease.unwrap_or(Lease::none()) };
             out.send(to, output, Payload::State(state))?;
         }
         Ok(())

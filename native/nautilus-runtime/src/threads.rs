@@ -496,6 +496,9 @@ impl Out for Call<'_> {
         self.shared.away.fetch_add(1, SeqCst);
         peers.send(process, to, output, payload, Held::new(lease, self.shared.away.clone()))
     }
+    fn owe(&self, bytes: u64) -> Lease {
+        self.shared.budget.owe(bytes)
+    }
     fn lease(&self, bytes: u64) -> Lease {
         self.shared.budget.lease(bytes).unwrap_or_else(|| {
             let stage = self.shared.stages[self.stage].name;

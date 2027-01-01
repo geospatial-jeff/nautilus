@@ -107,7 +107,7 @@ A prototype, being built. **This is all that a computation can consist of today:
 | Read | `read_geotiff`, `read_zarr` (format 3), `read_parquet` |
 | Per cell | `filter` and `select` with `+ - * /`, comparisons, `& \| ~`, `is_in`, `cast` |
 | Per group | `group_by(...).agg(...)` with `sum`, `count`, `min`, `max`, `mean` |
-| Key | a column of the table of scenes, a dimension, a raster of labels, or one integer column whose values span at most 4,194,304 |
+| Key | a column of the table of scenes, a dimension, a raster of labels, or one integer column |
 | Result | `write_zarr`, `write_parquet` or `collect`, each only after `group_by(...).agg(...)` |
 
 There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error before any data is

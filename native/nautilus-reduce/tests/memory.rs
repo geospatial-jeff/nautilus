@@ -117,10 +117,13 @@ fn no_reduction_allocates_more_than_state_bytes() {
 
         let len = (HEIGHT * WIDTH) as u32;
         let key = KeyLayout::Range { column: 2, low: 0, len, value_type: ValueType::Int64 };
-        let table = spec(vec![("key".into(), key)], types, aggregates);
-        let paid = state_bytes(&table, Place::Whole).unwrap() as i64;
-        if let Some((folding, _)) = measure(&table, Place::Whole, &columns) {
-            assert!(folding <= paid + BUFFERS, "seed {seed}: {folding} bytes for {paid}: {:?}", table.aggregates);
+        let hashed = KeyLayout::Hashed { column: 2, value_type: ValueType::Int64, buckets: 4, most: len as usize };
+        for key in [key, hashed] {
+            let table = spec(vec![("key".into(), key)], types.clone(), aggregates.clone());
+            let paid = state_bytes(&table, Place::Whole).unwrap() as i64;
+            if let Some((folding, _)) = measure(&table, Place::Whole, &columns) {
+                assert!(folding <= paid + BUFFERS, "seed {seed}: {folding} bytes for {paid}: {:?}", table.aggregates);
+            }
         }
     }
     assert!(measured > 200, "only {measured} cases fitted");

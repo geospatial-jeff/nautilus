@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 
+use crate::physical::Place;
 use crate::{BlockId, Column, Shape, Values};
 
 /// Whoever counts the bytes of a run. The runtime implements it.
@@ -57,8 +58,8 @@ impl std::fmt::Debug for Lease {
 pub struct State {
     /// The number of the group, from [`ReductionSpec::group_of_item`](crate::physical::ReductionSpec).
     pub group: u32,
-    /// The block whose cells these are, or `None` if the state covers all blocks.
-    pub block: Option<BlockId>,
+    /// The block or the bucket that it is of. [`Place::Whole`] if it is of all of them.
+    pub place: Place,
     /// Private to the reduction: only one built from the same
     /// [`ReductionSpec`](crate::physical::ReductionSpec) and place may read them.
     pub columns: Vec<Values<'static>>,

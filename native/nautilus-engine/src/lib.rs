@@ -45,7 +45,6 @@ pub use nautilus_core::telemetry;
 pub use nautilus_net::{Security, TlsFiles, is_loopback, must_have_secret};
 pub use nautilus_runtime::{EVENT_LOG_CAPACITY, Limits, RecorderRegistry, Snapshot, Status};
 
-use memory::Need;
 use planner::Planned;
 
 /// Requests that are open at one time. A distant store answers each after its delay, however many there are.
@@ -119,7 +118,8 @@ pub fn explain_with_cancel(
     let limits = options.limits()?;
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
     let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
-    let planned = plan(document, constants, &cache, limits.threads, cancel)?;
+    let mut planned = plan(document, constants, &cache, limits.threads, cancel)?;
+    memory::fit(&mut planned.physical, None, limits.memory)?;
     explain::explain(&planned.physical, planned.leader, limits, headers(recorder.as_deref()))
 }
 
@@ -178,7 +178,7 @@ fn execute(
 ) -> Result<Vec<Option<RecordBatch>>> {
     let mut plan = planned.physical;
     // Measured now, so that the headers that were read and the plan itself are in it.
-    let need = Need::of(&plan, None)?;
+    let need = memory::fit(&mut plan, None, limits.memory)?;
     need.check(limits.memory)?;
     registry.opens(|| explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref())))?;
     for output in &mut plan.outputs {

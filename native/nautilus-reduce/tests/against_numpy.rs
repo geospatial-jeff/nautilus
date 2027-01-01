@@ -28,7 +28,7 @@ fn keys(case: &Case, item: u32, place: &[usize], at: usize) -> Vec<Option<String
             let (_, _, group) = labels.runs(row, column..column + 1).next().unwrap();
             text(&labels.values, group)
         }
-        KeyLayout::Range { column, .. } => {
+        KeyLayout::Range { column, .. } | KeyLayout::Hashed { column, .. } => {
             let column = &case.columns[*column];
             let valid = column.valid.as_ref().is_none_or(|valid| valid[at] != 0);
             valid.then(|| each_type!(&column.values, values => values[at].to_string()))

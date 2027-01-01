@@ -51,7 +51,7 @@ soon as its own bytes are there, while the rest of the request still arrives, so
 ## Distributed performance
 
 Every figure on this page is of one process. What a run gains from worker daemons on other machines is in
-`benchmarks/cluster/README.md`: ten tests of a run on one to four pods of a Kubernetes cluster with one CPU each,
+`benchmarks/cluster/README.md`: tests of a run on one to four pods of a Kubernetes cluster with one CPU each,
 and their times on EKS, where every pod has a machine of its own and the input is in S3. What a run pays for being
 divided, without more cores, can be measured on one machine: `benchmarks/targets/scale_out.py` runs a target job on
 one process, and then with the same number of threads spread over that process and daemons of the same machine

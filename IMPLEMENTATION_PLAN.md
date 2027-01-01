@@ -192,7 +192,7 @@ the operators, and whether it is worth that.
 
 1. **Results without grouping:** filter and compute, and write or collect the rows. The most basic pattern of the nine.
 2. **Further steps after a `group_by`:** a filter, a computation or a second `group_by` on its result.
-3. **Wider keys and aggregates:** two integer columns together, integers of any range, text, dates; sums of decimals.
+3. **Wider keys and aggregates:** two integer columns together, text, dates; sums of decimals.
 4. **Joins** of two inputs on equal keys.
 5. **Rows without a key as a group of their own.** `group_by` leaves them out, as xarray and pandas do and `main` does
    not.
@@ -201,8 +201,7 @@ the operators, and whether it is worth that.
 8. **Numbers of different types in one calculation,** which has to be written with a `cast` today.
 9. **One row per element of a list column.**
 
-`DESIGN.md` proposes DataFusion for joins and text keys, and a hash table for integers of any range. `table/ints.rs`
-on the branch `moonshot` is a start for the latter; a probe with such a table took 2.5 thread-ns a row.
+`DESIGN.md` proposes DataFusion for joins and text keys.
 
 The first prototype, on `moonshot`, had more that is undecided: skipping what a filter rules out; Zarr format 2,
 Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window and with
