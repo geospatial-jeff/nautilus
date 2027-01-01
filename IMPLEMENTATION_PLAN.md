@@ -229,6 +229,14 @@ checks go. In this order:
 
 Checks of what comes from a file, a user or another process stay.
 
+## Open after the work on `group_by`
+
+- **Was `address-traffic` slowed down by the spill?** On 4 pods it took 2.0 s at `6b55de5` and 2.3 s at `91162f2`, and
+  `network-traffic` 0.81 and 0.89 s. The first `address-traffic` time comes from another program, so this may be no difference. Measure both
+  commits with `benchmarks/cluster/run.py`.
+- **The times in `benchmarks/cluster/README.md` are from before these changes,** and `address-traffic` has no row there.
+- **Gathering was not measured on the cluster with several threads in a pod,** which is where it should gain.
+
 ## Known costs
 
 Only what a report shows to be the largest cost is worth a change, one at a time:

@@ -47,6 +47,18 @@ starts from evidence, not a cold read.
 
 ---
 
+## 2026-12-31 — A process puts together what its threads found before it sends it: 1.3× with four threads
+
+- **Commit:** `528d1af`
+- **Change:** the keeper of a bucket that another process merges holds up to 16,384 values of it and sends each once
+  (`nautilus-operators`), in place of sending on what every table of the scan has.
+- **Impact (20M rows, three processes on one Mac, medians of 5):** with four threads each, 300,000 keys 0.27 → 0.20 s and
+  a million 0.35 → 0.27 s. The processes send 26 MB in place of 334 MB, and 189 in place of 421. With one thread the time stays as it was, also
+  for `network-traffic` and `address-traffic` on the EKS cluster.
+- **Correctness:** both cluster tests gave the expected result, and the tests of the operators and the engine passed.
+
+---
+
 ## 2026-12-31 — Long runs of a hashed key are added up as runs: up to 2.8× on sorted input
 
 - **Commit:** `45f4464`
