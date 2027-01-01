@@ -42,6 +42,11 @@ use table::{MOST_BUCKETS, Table, bucket};
 /// to 1.8 times as long, and twice of it gained nothing on 8 threads.
 pub const SCAN_KEYS: usize = 1 << 17;
 
+/// The mean length from which on the runs of a hashed key are folded as runs, which adds up many cells at a time. Three
+/// aggregates of 20 million rows with 90,000 keys took 1.2 times as long that way with runs of 2, the same with 4, and 0.9,
+/// 0.8 and 0.3 times as long with 6, 8 and 1000. DuckDB begins at 6.
+const LONG_RUN: usize = 4;
+
 /// The type of an aggregate without a cast. `value` is the type of its column, and `None` for a count of rows; the
 /// other functions need a column.
 ///
@@ -306,12 +311,13 @@ impl Group {
         self.table.as_ref().map_or(0, Table::len)
     }
 
-    /// Writes the slots of these keys into `slots`, for a hashed layout. New ones get a slot in every part.
-    fn number(&mut self, keys: &[u64], kept: Kept<'_>, layout: &Layout, slots: &mut Vec<u32>) -> Result<()> {
+    /// Writes the slots of these keys into `slots`, for a hashed layout. New ones get a slot in every part. Returns what
+    /// [`Table::number`] does.
+    fn number(&mut self, keys: &[u64], kept: Kept<'_>, layout: &Layout, slots: &mut Vec<u32>) -> Result<usize> {
         let table = self.table.as_mut().ok_or_else(|| Error::internal("a hashed key without a table"))?;
-        table.number(keys, kept, slots);
+        let runs = table.number(keys, kept, slots);
         layout.parts.iter().zip(&mut self.parts).for_each(|(part, state)| part.lengthen(state, table.len()));
-        Ok(())
+        Ok(runs)
     }
 
     /// Takes out what it holds as one state per bucket that has any, and keeps its memory.
@@ -401,6 +407,7 @@ struct Buffers {
     /// The keys of a hashed layout, and their slots.
     keys: Vec<u64>,
     numbered: Vec<u32>,
+    runs: Vec<Run>,
     /// Per column of the strip, the rows that have a value in it. Out of date for a column without a mask.
     masks: Vec<Vec<u8>>,
 }
@@ -632,7 +639,7 @@ impl Reduction for Fold {
         if strip.columns.iter().zip(&self.spec.missing).any(|(column, missing)| column.valid.is_some() && !missing) {
             return Err(Error::internal("a strip with a mask for a column that is never missing"));
         }
-        let Buffers { slots, keys, numbered, masks } = &mut self.buffers;
+        let Buffers { slots, keys, numbered, runs, masks } = &mut self.buffers;
         let (slots, rows) = match self.layout.hashed {
             None => match find(&self.spec, &self.layout, slots, strip)? {
                 Some((slots, rows)) => (Some(slots), rows),
@@ -667,13 +674,23 @@ impl Reduction for Fold {
             Some(slots) => slots,
             None => {
                 let before = state.found();
-                state.number(keys, rows, &self.layout, numbered)?;
+                let found_runs = state.number(keys, rows, &self.layout, numbered)?;
                 self.found += (state.found() - before) as u64;
                 if state.found() == 0 {
                     // The filter has dropped every row so far, and the kernels look at the slots of those too.
                     return Ok(());
                 }
-                Slots::Index(numbered)
+                if found_runs * LONG_RUN <= numbered.len() {
+                    let mut at = 0;
+                    runs.clear();
+                    runs.extend(numbered.chunk_by(|one, two| one == two).map(|run| {
+                        at += run.len() as u32;
+                        (at - run.len() as u32, at, run[0])
+                    }));
+                    Slots::Runs(runs)
+                } else {
+                    Slots::Index(numbered)
+                }
             }
         };
         let mut parts = self.layout.parts.iter().zip(&mut state.parts).enumerate().peekable();

@@ -65,16 +65,20 @@ impl Table {
         (hash(key) << BUCKET_BITS >> (64 - self.places.len().ilog2())) as usize
     }
 
-    /// Writes into `out` the slot of each kept key, and 0 for the others. A key that is new gets the next slot.
+    /// Writes into `out` the slot of each kept key. A key that is new gets the next slot. One that is not kept has the slot
+    /// of the key before it, so that it does not end a run, and the first ones have 0. Returns the number of runs of one
+    /// key.
     ///
     /// A key that follows itself is not looked up again, as in ClickHouse: in logs and other records that arrive in
     /// some order most do. In the page views of `benchmarks/cluster/` it is 82 to 92 of 100 addresses.
-    pub(crate) fn number(&mut self, keys: &[u64], kept: Kept<'_>, out: &mut Vec<u32>) {
+    pub(crate) fn number(&mut self, keys: &[u64], kept: Kept<'_>, out: &mut Vec<u32>) -> usize {
         out.clear();
-        let mut last = None;
-        let mut slot = |table: &mut Table, key: u64| match last {
-            Some((before, slot)) if before == key => slot,
+        let (mut runs, mut last) = (0, None);
+        let mut slot = |table: &mut Table, key: u64, kept: bool| match last {
+            Some((before, slot)) if !kept || before == key => slot,
+            None if !kept => 0,
             _ => {
+                runs += 1;
                 let slot = table.slot(key);
                 last = Some((key, slot));
                 slot
@@ -84,13 +88,14 @@ impl Table {
         for (at, piece) in keys.chunks(PIECE).enumerate() {
             self.make_room(piece.len());
             match kept {
-                None => out.extend(piece.iter().map(|&key| slot(self, key))),
+                None => out.extend(piece.iter().map(|&key| slot(self, key, true))),
                 Some(kept) => {
                     let kept = &kept[at * PIECE..];
-                    out.extend(piece.iter().zip(kept).map(|(&key, &kept)| if kept != 0 { slot(self, key) } else { 0 }));
+                    out.extend(piece.iter().zip(kept).map(|(&key, &kept)| slot(self, key, kept != 0)));
                 }
             }
         }
+        runs
     }
 
     fn slot(&mut self, key: u64) -> u32 {
@@ -158,6 +163,13 @@ mod tests {
             table.number(&keys[..4], Some(&[0, 1, 0, 1]), &mut slots);
             assert_eq!((slots, table.into_keys()), (vec![0, 0, 0, 1], vec![keys[1], keys[3]]));
         }
+    }
+
+    #[test]
+    fn a_dropped_key_has_no_slot_and_ends_no_run() {
+        let (mut table, mut slots) = (Table::with_capacity(0), vec![]);
+        let runs = table.number(&[9, 5, 7, 5, 5, 8, 6], Some(&[0, 1, 0, 1, 1, 0, 1]), &mut slots);
+        assert_eq!((runs, slots, table.into_keys()), (2, vec![0, 0, 0, 0, 0, 0, 1], vec![5, 6]));
     }
 
     #[test]

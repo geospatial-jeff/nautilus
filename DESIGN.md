@@ -103,7 +103,9 @@ by block, and each block has one instance that owns it. Small state, such as sum
 scan, where each instance has its own copy, and merged when its group closes. A hashed key can have as many values as
 the input has rows, so there a copy has a largest size. An instance whose table is full sends it on and starts anew,
 and a hash of the value divides what it sends into buckets, each merged by one instance. So no thread and no process
-has to merge everything. DuckDB and ClickHouse divide a `group_by` in the same way. So state needs no locks, and a window
+has to merge everything. DuckDB and ClickHouse divide a `group_by` in the same way. They, Trino and DataFusion also stop
+looking keys up in the first table when nearly all of them are new. Here that gained nothing: with a key that is different
+in almost every row a run took 2% longer, because a table of that size stays in the cache of a core. So state needs no locks, and a window
 of one tile still uses every core. The obvious alternative, the owner of a block also decoding it, saves passing
 decoded pixels between threads, but allows no more threads than the window has blocks. Measured on the season: a
 one-tile window took 0.38 s with free decoding and 0.78 s with owners decoding. On the whole window both took 3.8 to
