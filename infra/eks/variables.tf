@@ -69,7 +69,7 @@ variable "monitoring_instance_type" {
 
 variable "tests_namespace" {
   description = <<-EOT
-    The namespace whose pods may read and write the bucket. `benchmarks/cluster/run.py` makes its pods in
+    The namespace whose pods may read and write the bucket. `benchmarks/run.py` makes its pods in
     `nautilus-tests`.
   EOT
   type        = string

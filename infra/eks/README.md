@@ -1,6 +1,6 @@
 # The EKS environment
 
-Terraform for a Kubernetes cluster on AWS that the cluster tests of `benchmarks/cluster/` run on, and a Makefile
+Terraform for a Kubernetes cluster on AWS that the cluster tests of `benchmarks/` run on, and a Makefile
 for the cycle of a change to the engine: build the image, push it, run the tests on it. Each pod of the tests has a
 machine of its own, and their input is in S3.
 
@@ -41,16 +41,16 @@ which took three.
 ```sh
 make                                              # ship, then test
 make ship                                         # build the image and push it
-make test                                         # the tests of benchmarks/cluster/
+make test                                         # the tests of benchmarks/
 make test ARGS="--tests zone-revenue --runs 1"    # any argument of run.py
 make compare                                      # the times of the last test beside those of the one before
 ```
 
-`make ship` builds the nautilus image and on it the image of the tests, `benchmarks/cluster/Dockerfile`, for the
+`make ship` builds the nautilus image and on it the image of the tests, `benchmarks/Dockerfile`, for the
 architecture of the nodes, and pushes the latter under a tag that is the start of
-its digest. `make test` calls `benchmarks/cluster/run.py` with that image and with the bucket as `--store`: the
+its digest. `make test` calls `benchmarks/run.py` with that image and with the bucket as `--store`: the
 pods take the image, the tests run, the table of times is printed, and a new file in `results/`, named by the
-time, has what `run.py` printed (`benchmarks/cluster/README.md` says how to read it). Every line of such a file
+time, has what `run.py` printed (`benchmarks/README.md` says how to read it). Every line of such a file
 names its image, so the files are the record of which image took how long. `make compare` puts two of them side
 by side and marks the differences that are larger than those between two calls on one image;
 `BEFORE=` and `AFTER=` name other files than the two newest.
@@ -62,13 +62,13 @@ on four pods took 16 seconds, in which the pods also took the new image. The fou
 - The image build keeps what cargo compiled, so a change compiles the crates it touches.
 - The input and the expected results stay in the bucket, also when the nodes go.
 
-A change to a program that runs in the pods, such as `benchmarks/cluster/job.py`, needs `make ship` too, which then
+A change to a program that runs in the pods, such as `benchmarks/job.py`, needs `make ship` too, which then
 builds only the last layer of the image. One to `run.py` or `pods.yaml` does not.
 
 ## What the cluster records
 
 What a pod did in a run is in the line that `run.py` prints for it: what nautilus recorded in that pod, when the
-steps of the run ended, and what the pod's sockets counted (`benchmarks/cluster/README.md`). Prometheus has what
+steps of the run ended, and what the pod's sockets counted (`benchmarks/README.md`). Prometheus has what
 no process of a run can count, because it happens in another pod or on the node:
 
 ```sh

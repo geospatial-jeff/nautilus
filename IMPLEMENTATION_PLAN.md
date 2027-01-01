@@ -5,7 +5,7 @@ tickets, state and memory.
 
 ## Where this stands
 
-The native engine runs the three jobs of `benchmarks/targets/` from Python, inside its memory limit and faster than the
+The native engine runs the three target jobs of `DESIGN.md` from Python, inside its memory limit and faster than the
 short programs that a user could write instead. The features around the engine that `main` has, such as monitoring, the
 dashboard, security and benchmark tools, come back in step 3. The owner's rule decides what does: query patterns that
 the new engine makes impossible may go, and nothing else.
@@ -25,11 +25,11 @@ Parquet and 1,325M cells/s for Zarr. Its peak RSS on the season was at most 0.64
 and 4 GB.
 
 A run can also go across several processes, each of which may be on another machine (step 4, item 6). On 2026-12-30
-each of the three jobs gave the same result on two and on three processes of one machine as on one, in one run each
-with `benchmarks/targets/scale_out.py`; a run with a cluster secret and certificates did too. Not run since: the test
+each of the three jobs gave the same result on two and on three processes of one machine as on one, in one run each;
+a run with a cluster secret and certificates did too. Not run since: the test
 of the image on three containers (`tests/integration/test_compose.py`), because that machine had no Docker, and the
 Kubernetes manifests, which were only rendered. What more machines gain is in
-`benchmarks/cluster/README.md`, "Times on EKS".
+`benchmarks/README.md`, "Times on EKS".
 
 ## Step 1: the skeleton · done
 
@@ -97,7 +97,7 @@ and reading. Today values of two versions can be mixed.
 
 `main` was decentralized and entirely streaming, and this engine is not yet. Items 3, 4 and 6 bring that back.
 In this order; `DESIGN.md`, "What attaches later", says where each attaches. The owner decided on 2026-12-28 to leave
-this step for a later session, and on 2026-12-30 took up item 6 and, for the tests of `benchmarks/cluster/`, the
+this step for a later session, and on 2026-12-30 took up item 6 and, for the tests of `benchmarks/`, the
 reading half of item 2. Nobody builds the others now.
 
 1. **State that survives a failure.** `save` and `load` for every operator, reduction and sink, which return "cannot

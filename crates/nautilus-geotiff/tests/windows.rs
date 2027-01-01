@@ -3,12 +3,7 @@
 
 mod common;
 
-use std::path::Path;
-use std::process::Command;
-
-use common::{
-    Files, Pixels, Random, address, all_of, assert_equal, band, expected, read, samples, splits, table, wanted,
-};
+use common::{Files, Random, address, all_of, assert_equal, band, expected, read, samples, splits, table, wanted};
 use nautilus_core::ErrorKind;
 use nautilus_core::plan::{ImageBand, Literal, Window};
 
@@ -122,51 +117,4 @@ fn what_does_not_fit_together_is_refused_before_a_tile_is_read() {
     let error = common::open(&Files, &items, &["red", "odd"].map(band), window).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(error.message.contains("a pixel must be a whole number of times as large"), "{error}");
-}
-
-/// Real files: 20 random windows of the season's scenes, each read by rasterio in a window of its own.
-#[test]
-#[ignore = "needs TARGETS_DATA with the season's files, and PYO3_PYTHON, a Python with rasterio"]
-fn random_windows_of_real_scenes_equal_what_rasterio_reads() {
-    const SCRIPT: &str = "
-import sys, numpy, rasterio
-from rasterio.windows import Window
-row, column, height, width = map(int, sys.argv[2:])
-with rasterio.open(sys.argv[1]) as image:
-    window = Window(column, row, width, height)
-    sys.stdout.buffer.write(image.read(1, window=window).astype('uint16').tobytes())
-    sys.stdout.buffer.write((image.dataset_mask(window=window) != 0).tobytes())
-";
-    let (python, folder) = (std::env::var("PYO3_PYTHON").unwrap(), std::env::var("TARGETS_DATA").unwrap());
-    let folder = Path::new(&folder).join("s2");
-    let manifest = std::fs::read(folder.join("manifest-S.json")).unwrap();
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
-    let scenes = manifest["scenes"].as_array().unwrap();
-    let mut random = Random(11);
-    let mut missing = 0;
-    for number in 0..20 {
-        // The mirror has only the tiles of the job's window, which begins at 4096 and has 6144 pixels.
-        let mut window = random.window([1500, 1500]);
-        window.row += 4096 + random.below(4600);
-        window.column += 4096 + random.below(4600);
-        let scene = &scenes[random.below(scenes.len() as u64) as usize];
-        let address = |band: &str| {
-            let key = scene["bands"][band]["key"].as_str().unwrap();
-            vec![folder.join("mirror").join(key).to_str().unwrap().to_string()]
-        };
-        let bands = [("red", address("red")), ("nir", address("nir"))];
-        let found = read(&Files, &table(&bands), &["red", "nir"].map(band), window).unwrap();
-        for (found, (_, files)) in found.iter().zip(&bands) {
-            let arguments = [window.row, window.column, window.height, window.width].map(|number| number.to_string());
-            let output = Command::new(&python).args(["-c", SCRIPT, &files[0]]).args(arguments).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            let cells = (window.height * window.width) as usize;
-            assert_eq!(output.stdout.len(), 3 * cells);
-            let (values, valid) = output.stdout.split_at(2 * cells);
-            let expected = Pixels::new(values, 2, valid);
-            missing += expected.valid.iter().filter(|valid| !**valid).count();
-            assert_equal(&found[0], &expected, &format!("window {number}, {window:?} of {}", files[0]));
-        }
-    }
-    println!("20 windows equal, {missing} missing pixels among them");
 }

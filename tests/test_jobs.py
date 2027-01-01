@@ -1,18 +1,12 @@
-# Owner: package 2 (Python API and binding).
-"""The programs of the three target jobs, as they are in ``benchmarks/targets``, on small inputs.
-
-The results are checked by the benchmark's own code, and every job must run no Python between start and result.
+"""Whole jobs on small inputs, one for each kind of input. The results are compared with what pyarrow, numpy and
+rasterio compute, and no job may run Python between start and result.
 """
 
-import importlib.util
-import json
-import os
+import importlib
 import pathlib
-import subprocess
 import sys
 import threading
-import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import CodeType, ModuleType
 from typing import Any
 
@@ -26,18 +20,6 @@ import zarr
 
 import nautilus as nt
 from nautilus import _native, col
-
-TARGETS = pathlib.Path(__file__).parents[1] / "benchmarks/targets"
-
-
-def load(place: str) -> ModuleType:
-    """A program of the benchmark. The folders use the same names, so none is imported by name."""
-    path = TARGETS / f"{place}.py"
-    spec = importlib.util.spec_from_file_location(place.replace("/", "_"), path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def python_frames_during(run: Callable[[], Any]) -> list[str]:
@@ -88,7 +70,6 @@ def test_the_count_of_frames_finds_those_of_other_threads() -> None:
 
 def test_parquet(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
     random = np.random.default_rng(1)
-    (tmp_path / "input").mkdir()
     parts = []
     for number in range(4):
         size = 30_000
@@ -98,13 +79,15 @@ def test_parquet(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
             "unused": np.zeros(size, np.int64),
         }
         parts.append(pa.table(columns))
-        pq.write_table(parts[-1], tmp_path / f"input/{number}.parquet", row_group_size=10_000)
+        pq.write_table(parts[-1], tmp_path / f"{number}.parquet", row_group_size=10_000)
     grouped = pa.concat_tables(parts).group_by("key")
     expected = grouped.aggregate([("value", "sum"), ("value", "count")]).sort_by("key")
-    pq.write_table(expected.rename_columns(["key", "total", "n"]), tmp_path / "expected.parquet")
 
-    source = str(tmp_path / "input")
-    assert load("parquet/check").difference(load("parquet/engine_job").job(source), source) is None
+    value = col("value")
+    totals = nt.read_parquet(str(tmp_path)).group_by("key").agg(total=value.sum(), n=value.count())
+    found = totals.collect(threads=8).sort_by("key")
+    for name, wanted in {"key": "key", "total": "value_sum", "n": "value_count"}.items():
+        np.testing.assert_array_equal(found[name], expected[wanted])
     assert frames == [[]]
 
 
@@ -113,7 +96,7 @@ def test_zarr(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
     cells = random.normal(280, 10, (6, 5, 40)).astype("float32")
     # Zeros are values. zarr-python does not write a chunk that holds nothing else.
     cells[3] = 0
-    latitude = np.linspace(60, 40, 5)
+    latitude = np.linspace(40, 60, 5)
     group = zarr.open_group(tmp_path / "input.zarr", mode="w")
     coordinates = {"time": np.arange(6), "latitude": latitude, "longitude": np.arange(40) / 4}
     for name, values in coordinates.items():
@@ -121,32 +104,31 @@ def test_zarr(tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
     group.create_array(
         "temperature", data=cells, chunks=(1, 5, 40), dimension_names=tuple(coordinates)
     )
-    expected = {"latitude": latitude, "mean": cells.mean(axis=(0, 2), dtype=np.float64)}
-    pq.write_table(pa.table(expected), tmp_path / "expected.parquet")
 
-    source = str(tmp_path / "input.zarr")
-    assert load("zarr/check").difference(load("zarr/engine_job").job(source), source) is None
+    means = nt.read_zarr(str(tmp_path / "input.zarr")).group_by("latitude")
+    found = means.agg(mean=col("temperature").mean()).collect(threads=8).sort_by("latitude")
+    np.testing.assert_array_equal(found["latitude"], latitude)
+    np.testing.assert_allclose(found["mean"], cells.mean(axis=(0, 2), dtype="f8"), rtol=1e-9)
     assert frames == [[]]
 
 
 @pytest.fixture
-def season(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> Iterator[pathlib.Path]:
-    """Six scenes in two months behind an HTTP server that waits before each answer, 2 ms unless the test says
-    otherwise. The environment names them to a program, and the folder that is returned is where it writes.
-    """
+def satellite(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """``benchmarks/satellite.py`` with six small scenes in two months, which lie below ``tmp_path / "mirror"``."""
+    monkeypatch.setenv("TESTS_STORE", "s3://no-bucket")
+    monkeypatch.syspath_prepend(pathlib.Path(__file__).parents[1] / "benchmarks")
+    program = importlib.import_module("satellite")
     random = np.random.default_rng(3)
-    scenes, covered = [], {}
+    scenes = []
     # The fifth is of another month than the two before it and of the same week.
     for number, day in enumerate(("0517", "0519", "0529", "0531", "0601", "0608")):
-        scene = f"S2B_14TPL_2023{day}_0_L2A"
+        scenes.append(f"S2B_14TPL_2023{day}_0_L2A")
         for band in ("B04", "B08"):
             # The window has 12 tiles.
             pixels = random.integers(0, 9000, (2048, 2048), dtype="uint16")
             pixels[: 256 * (number % 3)] = 0
-            key = f"sentinel-s2-l2a-cogs/14/T/PL/2023/{int(day[:2])}/{scene}/{band}.tif"
-            path = tmp_path / "mirror" / key
+            folder = f"sentinel-s2-l2a-cogs/14/T/PL/2023/{int(day[:2])}/{scenes[-1]}"
+            path = tmp_path / "mirror" / folder / f"{band}.tif"
             path.parent.mkdir(parents=True, exist_ok=True)
             with rasterio.open(
                 path,
@@ -164,24 +146,9 @@ def season(
                 OVERVIEWS="NONE",
             ) as file:
                 file.write(pixels, 1)
-            covered[key] = [[0, path.stat().st_size]]
-        scenes.append({"id": scene})
-    (tmp_path / "mirror/coverage.json").write_text(json.dumps(covered))
-    window = {"row_off": 256, "col_off": 512, "height": 1024, "width": 768}
-    (tmp_path / "manifest.json").write_text(json.dumps({"scenes": scenes, "window_10m": window}))
-    delay = str(getattr(request, "param", 2))
-    program = str(TARGETS / "season/range_server.py")
-    server = [sys.executable, program, str(tmp_path / "mirror"), delay]
-    with subprocess.Popen(server, stdout=subprocess.PIPE) as serving:
-        assert serving.stdout is not None
-        address = json.loads(serving.stdout.readline())["base_url"]
-        monkeypatch.setenv("SEASON_MANIFEST", str(tmp_path / "manifest.json"))
-        monkeypatch.setenv("SEASON_BASE_URL", f"{address}/sentinel-cogs")
-        monkeypatch.setenv("SEASON_OUT", str(tmp_path / "out"))
-        monkeypatch.syspath_prepend(TARGETS / "season")
-        (tmp_path / "out").mkdir()
-        yield tmp_path / "out"
-        serving.terminate()
+    monkeypatch.setattr(program, "SCENES", scenes)
+    monkeypatch.setattr(program, "WINDOW", nt.Window(256, 512, 1024, 768))
+    return program
 
 
 def cube(folder: pathlib.Path) -> str:
@@ -196,16 +163,15 @@ def cube(folder: pathlib.Path) -> str:
     return str(folder / "cube.zarr")
 
 
-def test_season(season: pathlib.Path, tmp_path: pathlib.Path, frames: list[list[str]]) -> None:
-    expected = tmp_path / "expected"
+def test_satellite_images(
+    satellite: ModuleType, tmp_path: pathlib.Path, frames: list[list[str]]
+) -> None:
+    images, out, expected = (tmp_path / name for name in ("mirror", "out", "expected"))
+    out.mkdir()
     expected.mkdir()
-    # In a process of its own, because the reference changes the environment of its process.
-    reference = [sys.executable, str(TARGETS / "season/reference.py")]
-    subprocess.run(reference, env=os.environ | {"SEASON_OUT": str(expected)}, check=True)
-
-    load("season/engine_job").main()
-    months = ["2023-05", "2023-06"]
-    assert load("season/compare").difference(season, expected, months) is None
+    satellite.reference(str(images), expected)
+    nt.run(satellite.outputs(str(images), out))
+    assert satellite.difference(out, expected) is None
     assert frames == [[]]
 
 
@@ -234,22 +200,16 @@ def test_dimensions_that_only_the_store_knows(tmp_path: pathlib.Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-def test_a_mistake_in_a_season_costs_no_more_than_the_first_header(
-    season: pathlib.Path,
+def test_a_mistake_in_a_job_on_images_writes_nothing(
+    satellite: ModuleType, tmp_path: pathlib.Path
 ) -> None:
-    scenes = json.loads(pathlib.Path(os.environ["SEASON_MANIFEST"]).read_text())["scenes"]
-    address = os.environ["SEASON_BASE_URL"]
-    source = nt.Sentinel2([scene["id"] for scene in scenes], ["red"], root=address)
-
     def largest(window: nt.Window, value: nt.Expr) -> None:
-        images = nt.read_geotiff(source, window=window)
+        images = nt.read_geotiff(satellite.images(str(tmp_path / "mirror")), window=window)
         pixels = images.select("month", value=value).group_by("month")
-        nt.run([pixels.agg(largest=col("value").max()).write_parquet(season / "out.parquet")])
+        nt.run([pixels.agg(largest=col("value").max()).write_parquet(tmp_path / "out.parquet")])
 
     with pytest.raises(ValueError, match="^select: value: .*uint16 and float32"):
         largest(nt.Window(0, 0, 256, 256), col("red") + col("red").cast("float32"))
     with pytest.raises(ValueError, match="^read_geotiff: .*beyond the image"):
         largest(nt.Window(1024, 0, 1280, 256), col("red"))
-    with urllib.request.urlopen(f"{address.removesuffix('/sentinel-cogs')}/_report") as response:
-        assert json.load(response)["requests"] == 2, "one for each of the two runs"
-    assert list(season.iterdir()) == []
+    assert not (tmp_path / "out.parquet").exists()

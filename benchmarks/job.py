@@ -11,11 +11,8 @@ difference otherwise. ``telemetry`` is what nautilus recorded of each process (:
 
 from __future__ import annotations
 
-import contextlib
 import importlib
-import io
 import json
-import os
 import pathlib
 import shutil
 import sys
@@ -29,7 +26,7 @@ import nautilus as nt
 #: Of the process that calls. The daemons get theirs from their ``args`` in ``pods.yaml``, and a pod with more
 #: threads is dealt more of a run: keep the two the same.
 THREADS, MEMORY = 1, "1500MB"
-#: The test whose job is the program of ``benchmarks/targets/season``.
+#: The test that writes two outputs and is no ``Test``.
 SATELLITE = "satellite-images"
 
 #: The counters of a report that a record keeps for each process, the name it has there, and what divides it.
@@ -93,10 +90,7 @@ def table(
     module = importlib.import_module(program.removesuffix(".py"))
     job = module.TESTS[test]
     registry = nt.RecorderRegistry()
-    options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
-    if daemons:
-        named = (daemon.rpartition(":") for daemon in daemons)
-        options["daemons"] = [(host, int(port)) for host, _, port in named]
+    options = options_of(daemons, registry)
     out = pathlib.Path(folder) / f"{test}.{job.output}"
     # What a run that was broken off has left.
     remove(out)
@@ -132,35 +126,30 @@ def remove(output: pathlib.Path) -> None:
 def satellite(
     folder: str, test: str, daemons: list[str]
 ) -> tuple[float, float, str | None, dict[str, Any]]:
-    """The job of ``benchmarks/targets/season`` on the images in the bucket, as ``satellite.py`` prepared it. Returns
-    what :func:`table` does, where the seconds are those of the program's ``main``, which makes the raster of
-    the fields, plans, runs and writes both outputs."""
-    from satellite import ADDRESS, PROGRAMS, folders, months, variables
+    """The job of ``satellite.py``. Returns what :func:`table` does, where the seconds also have the making of the raster
+    of the fields and both outputs."""
+    from satellite import ADDRESS, difference, folders, outputs
 
     expected, out = folders(folder)
-    shutil.rmtree(out, ignore_errors=True)
+    remove(out)
     out.mkdir()
-    os.environ |= variables(ADDRESS, out) | {
-        "SEASON_THREADS": str(THREADS),
-        # MEMORY in bytes, which is how the program takes it.
-        "SEASON_MEMORY_LIMIT": "1500000000",
-        "SEASON_REPORT": "1",
-    }
-    if daemons:
-        os.environ["SEASON_DAEMONS"] = ",".join(daemons)
-    # First, because the program has a module `job` of its own.
-    sys.path.insert(0, str(PROGRAMS))
-    import compare
-    import engine_job
-
-    printed = io.StringIO()
+    registry = nt.RecorderRegistry()
+    options = options_of(daemons, registry)
     began, start = time.time(), time.perf_counter()
-    with contextlib.redirect_stdout(printed):
-        engine_job.main()
+    nt.run(outputs(ADDRESS, out), **options)
     seconds = time.perf_counter() - start
-    differs = compare.difference(out, expected, months())
-    shutil.rmtree(out)
-    return began, seconds, differs, json.loads(printed.getvalue())
+    differs = difference(out, expected)
+    remove(out)
+    return began, seconds, differs, registry.report().to_dict()
+
+
+def options_of(daemons: list[str], registry: nt.RecorderRegistry) -> dict[str, Any]:
+    """The arguments of a run that this pod divides among itself and the daemons."""
+    options: dict[str, Any] = {"threads": THREADS, "memory": MEMORY, "registry": registry}
+    if daemons:
+        named = (daemon.rpartition(":") for daemon in daemons)
+        options["daemons"] = [(host, int(port)) for host, _, port in named]
+    return options
 
 
 def timeline(report: dict[str, Any], began: float, seconds: float) -> dict[str, float]:

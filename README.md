@@ -114,9 +114,8 @@ There are no joins, no sorts and no functions of your own. A plan that cannot ru
 read, and `nt.explain(outputs)` shows what the engine would do with one that can. The
 [DSL reference](docs/dsl-reference.md) has every verb and its rules.
 
-On an Apple M2 Pro the three jobs are faster than the short programs a user could write instead, such as DuckDB or a
-numpy loop. What a second machine adds has not been measured. [`benchmarks/targets/`](benchmarks/targets/README.md) has
-the jobs and the programs, and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) the figures and what is built next.
+[`benchmarks/`](benchmarks/README.md) has ten jobs that run on one to four pods of a Kubernetes cluster, with their times,
+and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) says what is built next.
 [`DESIGN.md`](DESIGN.md) says why the engine is built the way it is. The earlier engine, written in Python, is on the
 branch `main`, and the published documentation describes that one until this branch is merged.
 

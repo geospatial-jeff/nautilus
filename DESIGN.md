@@ -12,7 +12,9 @@ built, "What attaches later" where the rest fits, and `IMPLEMENTATION_PLAN.md` w
 
 This document says why the engine is built this way, so that a change to one part does not break what another part
 relies on. Figures are measurements of 2026-12-28 on an Apple M2 Pro (8 fast and 4 slow cores). Where nothing else is
-said they come from probes, which did the three jobs of `benchmarks/targets/` before the engine existed.
+said they come from probes, which did three jobs before the engine existed: a sum and a count per key of a Parquet file,
+the mean per latitude of a Zarr array, and, called the season, the largest NDVI per pixel and month and the mean per field
+and week of 64 Sentinel-2 scenes. They are the target jobs in what follows.
 
 ## Why the engine is native, and Python only describes
 
@@ -190,7 +192,7 @@ believes it uses.
    - **During a run** a block of up to 64 MiB waits as long as the blocks in use and the waiting ones fit together
      into what the limit has for splits and state (rules 2 and 3). Those are bytes that the run may use and does not
      use at that moment, so the process is no larger for them than the limit allows. When every freed block of 1 MiB
-     or more went back at once, the test `satellite-images` of `benchmarks/cluster/` had 906,000 page faults on one
+     or more went back at once, the test `satellite-images` of `benchmarks/` had 906,000 page faults on one
      pod with one CPU and spent 2.0 of its 9.1 CPU seconds in the kernel. Letting all of them wait, whatever the
      limit, left 299,000 faults and 1.2 seconds, but 1,226 MB were resident where 840 had been. Within the limit, and
      with threads taking the last stage first, it is 210,000 faults, 1.0 seconds and 811 MB, and the test takes 7.6 s

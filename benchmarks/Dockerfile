@@ -7,7 +7,5 @@ FROM ${NAUTILUS}
 # For the inputs and the comparisons of the tests, and the job of `satellite-images`.
 RUN pip install --no-cache-dir numpy==2.5.0 zarr==3.5.0
 
-# The folders lie as in the repository, because the programs find each other by it.
 WORKDIR /tests
-COPY cluster/*.py cluster/*.json cluster/
-COPY targets/season/engine_job.py targets/season/job.py targets/season/user_code.py targets/season/compare.py targets/season/
+COPY *.py archive.json scenes.json ./

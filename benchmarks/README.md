@@ -69,7 +69,7 @@ The expected results are what numpy computes from the numbers as they were publi
 
 ## The test on satellite images
 
-`satellite-images` is the job of `benchmarks/targets/season/` at its scale S: the largest NDVI of every pixel in
+`satellite-images` is the largest NDVI of every pixel in
 each month and the mean NDVI of every field in each week, from 13 Sentinel-2 scenes, of which it reads a window of
 6,144 x 6,144 pixels. `scenes.json` names the scenes. Of each the job needs two images, red and near infrared, which
 makes 26 files and 4.4 GB in the public bucket `sentinel-cogs`. The calling pod writes both outputs, so what the other
@@ -102,14 +102,14 @@ make -C infra/eks expected  # once: the expected results of the tests on images,
 make -C infra/eks           # build, push and run the tests
 ```
 
-On another cluster, build the nautilus image and on it the one of the tests, `benchmarks/cluster/Dockerfile`, as `ship`
+On another cluster, build the nautilus image and on it the one of the tests, `benchmarks/Dockerfile`, as `ship`
 in that Makefile does, push it to a registry that the nodes pull from, and name it and the bucket:
 
 ```sh
-TESTS_STORE=s3://BUCKET python benchmarks/cluster/satellite.py expected   # once
-TESTS_STORE=s3://BUCKET python benchmarks/cluster/moisture.py expected    # once
-TESTS_STORE=s3://BUCKET python benchmarks/cluster/monthly.py expected     # once
-python benchmarks/cluster/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
+TESTS_STORE=s3://BUCKET python benchmarks/satellite.py expected   # once
+TESTS_STORE=s3://BUCKET python benchmarks/moisture.py expected    # once
+TESTS_STORE=s3://BUCKET python benchmarks/monthly.py expected     # once
+python benchmarks/run.py --context NAME --image IMAGE --store s3://BUCKET > results.jsonl
 ```
 
 The cluster must let the pods of the namespace `nautilus-tests` read and write the bucket, and have room for four pods

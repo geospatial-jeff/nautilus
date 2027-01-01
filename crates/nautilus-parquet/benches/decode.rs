@@ -2,7 +2,7 @@
 //! group and two columns at a time. `cargo bench -p nautilus-parquet` fails if the decoder takes more than 1.1 times
 //! the thread time.
 //!
-//! The file is like those of `benchmarks/targets/parquet`: 1,000 keys, values in quarters, a column that is not used.
+//! The file has 1,000 keys, values in quarters, a column that is not used.
 
 #[path = "../../nautilus-zarr/benches/common/mod.rs"]
 mod common;

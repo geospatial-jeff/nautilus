@@ -23,7 +23,7 @@ from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
 #: The volume of the calling pod, and where the image has the programs of this folder.
-DATA, PROGRAMS = "/data", "/tests/cluster"
+DATA, PROGRAMS = "/data", "/tests"
 #: Per call that puts the input of some tests in the store, the tests it does so for.
 PREPARE = {
     ("trips.py", "prepare"): [

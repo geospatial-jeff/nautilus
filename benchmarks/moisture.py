@@ -13,20 +13,16 @@ The expected result is what rasterio and numpy compute from the public files.
 from __future__ import annotations
 
 import concurrent.futures
-import json
 import sys
 from collections.abc import Mapping
 
 import numpy as np
 import pyarrow as pa
 from common import Test, command, copy_all, store, write_expected
-from satellite import ADDRESS, PROGRAMS, SCENES, SOURCE
+from satellite import ADDRESS, SCENES, SOURCE, WINDOW, field_raster
 
 import nautilus as nt
 from nautilus import col
-
-sys.path.append(str(PROGRAMS))
-from user_code import field_raster  # noqa: E402
 
 TEST = "crop-moisture"
 #: The files of a scene that the job reads.
@@ -35,10 +31,6 @@ FILES = {"picture": "TCI", "nir": "B8A", "swir": "B11"}
 SCALE = 0.0001
 #: A pixel is taken for cloud if red, green and blue are all above it, and for water if both infrareds are below theirs.
 WHITE, WATER_NIR, WATER_SWIR = 220, 0.15, 0.1
-_JOB = json.loads(SCENES.read_text())
-WINDOW = nt.Window(
-    *(_JOB["window_10m"][side] for side in ("row_off", "col_off", "height", "width"))
-)
 
 
 class Scenes:
@@ -48,9 +40,8 @@ class Scenes:
         self._root = root
 
     def items(self) -> pa.Table:
-        ids = [scene["id"] for scene in _JOB["scenes"]]
         # The scenes have more bands than the job takes; any one tells their folders and months.
-        known = nt.Sentinel2(ids, ["nir08"], root=self._root).items()
+        known = nt.Sentinel2(SCENES, ["nir08"], root=self._root).items()
         folders = [address.rpartition("/")[0] for address in known["nir08"].to_pylist()]
         images = {
             name: [f"{folder}/{file}.tif" for folder in folders] for name, file in FILES.items()

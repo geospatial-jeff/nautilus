@@ -1464,10 +1464,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
- "libc",
  "libdeflater",
  "nautilus-core",
- "serde_json",
 ]
 
 [[package]]
@@ -1496,17 +1494,10 @@ version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
- "libc",
- "nautilus-cache",
  "nautilus-core",
- "nautilus-engine",
  "nautilus-expr",
  "nautilus-reduce",
- "nautilus-runtime",
- "nautilus-store",
  "proptest",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ TF       ?= tofu
 NODES    ?= 6
 # The name that `up` gives the cluster in the kubeconfig.
 CONTEXT  ?= nautilus-eks
-# More arguments of benchmarks/cluster/run.py, as `ARGS="--tests zone-revenue --runs 1"`.
+# More arguments of benchmarks/run.py, as `ARGS="--tests zone-revenue --runs 1"`.
 ARGS     ?=
 # What `make test` writes. A file for each call, named by the time it began, so that the times of an image stay
 # to compare the next one with.
@@ -50,7 +50,7 @@ destroy:
 ship:
 	docker build --platform $(call output,platform) --tag nautilus:eks $(ROOT)
 	docker build --platform $(call output,platform) --tag nautilus:eks-tests --build-arg NAUTILUS=nautilus:eks \
-	  --file $(ROOT)/benchmarks/cluster/Dockerfile $(ROOT)/benchmarks
+	  --file $(ROOT)/benchmarks/Dockerfile $(ROOT)/benchmarks
 	@set -e; \
 	repository=$(call output,repository); \
 	image=$$repository:$$(docker image inspect --format '{{.Id}}' nautilus:eks-tests | cut -c8-19); \
@@ -65,18 +65,18 @@ ship:
 expected:
 	AWS_PROFILE=$(call output,aws_profile) AWS_REGION=$(call output,region) TESTS_STORE=s3://$(call output,bucket) \
 	  sh -c 'for test in satellite moisture monthly; do \
-	    $(ROOT)/.venv/bin/python $(ROOT)/benchmarks/cluster/$$test.py expected || exit 1; done'
+	    $(ROOT)/.venv/bin/python $(ROOT)/benchmarks/$$test.py expected || exit 1; done'
 
 # `run.py` has the pods take the image that `ship` named, and then runs the tests on them.
 test:
 	@mkdir -p $(dir $(RESULTS))
-	python3 $(ROOT)/benchmarks/cluster/run.py --context $(CONTEXT) --image $$(cat .image) \
+	python3 $(ROOT)/benchmarks/run.py --context $(CONTEXT) --image $$(cat .image) \
 	  --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
 	@echo "results: $(RESULTS)"
 
 # The names of the files are times, so the last two in the order of their names are the two newest.
 compare:
-	@python3 $(ROOT)/benchmarks/cluster/compare.py \
+	@python3 $(ROOT)/benchmarks/compare.py \
 	  $(or $(BEFORE),$$(ls results/*.jsonl | tail -2 | head -1)) $(or $(AFTER),$$(ls results/*.jsonl | tail -1))
 
 # Prometheus listens only inside the cluster, so the query goes through the API server. The answer is the JSON of

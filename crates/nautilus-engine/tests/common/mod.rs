@@ -189,7 +189,7 @@ pub fn plans(
     (deal, plans)
 }
 
-/// The season as `benchmarks/targets/season` has it, but of invented tile sizes: images of 10,980 x 10,980 pixels of
+/// The satellite job with invented tile sizes: images of 10,980 x 10,980 pixels of
 /// which only the headers exist. `when` has the place of each scene in time: 13 follow each other in a month, 3 in a
 /// week, so that weeks reach over the ends of months.
 pub fn season(when: &[i64], files: &mut Files) -> Vec<Constant> {

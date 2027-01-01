@@ -2,8 +2,7 @@
 //! decompress it into one buffer. `cargo bench -p nautilus-zarr` fails if the decoder takes more than 1.1 times the
 //! thread time.
 //!
-//! The array is the one of `benchmarks/targets/zarr`: hourly temperatures, a gradient over latitude plus noise in
-//! hundredths.
+//! The array has hourly temperatures, a gradient over latitude plus noise in hundredths.
 
 mod common;
 
