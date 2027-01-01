@@ -69,7 +69,7 @@ nt.read_zarr("temperature.zarr").group_by("latitude").agg(mean=col("temperature"
 
 [`examples/sentinel2_ndvi.py`](https://github.com/geospatial-jeff/nautilus/blob/main/examples/sentinel2_ndvi.py) is a
 complete program: the names of Sentinel-2 scenes in, the mean vegetation index (NDVI) of each scene out, read from the
-public archive. `Sentinel2` finds the images by the names of the scenes. In a checkout:
+public archive using a `Sentinel2` `ImageSource` defined in that script. In a checkout:
 
 ```bash
 python examples/sentinel2_ndvi.py S2B_2VMJ_20260629_0_L2A            # all 121 million pixels

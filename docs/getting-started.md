@@ -132,14 +132,12 @@ stages in the order of the data
 
 The `sink` did most of the work: creating a file takes longer than averaging six rows. The `scan` turned 6 rows
 into 3 partial results, one per station. With a million rows the scan does most of the work, because it decodes the
-input and adds it up. Reading telemetry like this is how you tune a pipeline; the
-[telemetry reference](telemetry-reference.md) lists every metric.
+input and adds it up. Reading telemetry like this is how you tune a pipeline.
 
-From the command line, `nautilus run jobs:means --show markdown` runs the function `means` of `jobs.py` and prints
-a digest of all of this; the [CLI reference](cli-reference.md) has every command. In Python the digest is
-`report.to_markdown()`, which is meant for a coding agent, and `report.to_json()` is the full report, with the
-meaning of every metric in it. For the rows and the report of one run call `means.run()` in place of
-`means.collect()`. An output never replaces a file, so delete `means.parquet` before you run this again.
+From the command line, `nautilus run jobs:means --show json` runs the function `means` of `jobs.py` and prints the
+JSON report; the [CLI reference](cli-reference.md) has every command. In Python `report.to_json()` serializes the full
+report. For the rows and the report of one run call `means.run()` in place of `means.collect()`. An output never
+replaces a file, so delete `means.parquet` before you run this again.
 
 ## Next
 

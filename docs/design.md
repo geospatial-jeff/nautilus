@@ -112,8 +112,7 @@ memory is free. A month of scenes can close like this while the next is still be
 Every run records measurements about itself — rows in and out, time spent per stage, bytes read, how long
 reading waited for memory, and how much memory was used at most — and returns them alongside your results
 (`result.telemetry`), for every process that took part. Reading them shows where a pipeline spends its time and where it stalls: the stage with the highest busy time is where the
-work is, and if one of its instances was busy for nearly the whole run, more threads can't make it faster. The
-[telemetry reference](telemetry-reference.md) lists every metric. `nt.explain` shows the other half, what the
+work is, and if one of its instances was busy for nearly the whole run, more threads can't make it faster. `nt.explain` shows the other half, what the
 planner decided, before the run.
 
 ## Advanced

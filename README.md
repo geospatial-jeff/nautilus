@@ -20,7 +20,6 @@ field and week. Both results come from one pass over the images:
 import nautilus as nt
 from nautilus import col
 
-scenes = nt.Sentinel2(["S2B_14TPL_20230517_0_L2A", "S2A_14TPL_20230601_0_L2A"], bands=["red", "nir"])
 images = nt.read_geotiff(scenes, window=nt.Window(4096, 4096, 6144, 6144))
 red, nir = col("red").cast("float32"), col("nir").cast("float32")
 ndvi = images.select(
@@ -33,8 +32,9 @@ weekly = ndvi.group_by("iso_week", "field").agg(mean=col("ndvi").mean(), pixels=
 nt.run([monthly.write_zarr("monthly.zarr"), weekly.write_parquet("weekly.parquet")], memory="2GB")
 ```
 
-`Sentinel2` knows where the public archive has the images. For another archive you write a class with two methods that
-says where its images are: [how to](docs/examples.md#read-images-of-another-archive).
+`scenes` is an `ImageSource` — a class with two methods that says where an archive's images are
+([examples](docs/examples.md#read-images-of-another-archive), including
+[`examples/sentinel2_ndvi.py`](examples/sentinel2_ndvi.py)).
 
 Tables and arrays are described in the same way, and a small result can come back as a `pyarrow.Table`:
 
@@ -45,8 +45,8 @@ nt.read_zarr("weather.zarr").group_by("latitude").agg(mean=col("temperature").me
 
 ## CLI
 
-`nautilus run` takes a built-in example, which `nautilus examples` lists, or a function of yours, as
-`module:function`, that returns a dataset or a list of outputs. With this as `jobs.py`:
+`nautilus run` takes a zero-argument function as `module:function` that returns a dataset or a list of outputs. With
+this as `jobs.py`:
 
 ```python
 def totals():
@@ -56,16 +56,9 @@ def totals():
 ```bash
 nautilus run jobs:totals                    # run it; prints its first rows and a telemetry summary
 nautilus run jobs:totals --threads 4 --memory 2GB
-nautilus run jobs:totals --show markdown    # the telemetry digest formatted for an AI agent
+nautilus run jobs:totals --show json        # emit the full JSON telemetry report on stdout
 nautilus run jobs:totals --save report.json
 nautilus explain jobs:totals                # what a run would do, without running it
-nautilus dashboard jobs:totals --open       # watch the run in a browser
-nautilus bench jobs:totals                  # its throughput: the median of repeated runs, with their spread
-nautilus catalog                            # every metric nautilus records, with its meaning
-
-# Print a ready-to-paste prompt for an AI coding agent: your task plus the run's
-# telemetry, what each metric means, and the relevant source files.
-nautilus task "make this pipeline faster" --on jobs:totals
 ```
 
 Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).

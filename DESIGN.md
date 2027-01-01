@@ -408,7 +408,7 @@ such a window into a table is no problem.
 Nothing. The engine reads GeoTIFFs whose addresses stand in a table, with a row per item, and `read_geotiff` gets that
 table from an `ImageSource`. How an archive names its files, which band is which, what the fill value is and what the
 date of a scene is are facts of the archive and not of the format, so they are Python that whoever knows the archive
-writes. `Sentinel2` is such a source and has no way into the engine that another one lacks. It is asked once, before the
+writes. Any archive adapter is such a source and has no special way into the engine. It is asked once, before the
 plan is made, so no Python runs during a run and none is needed on a daemon.
 
 ## Outputs appear complete or not at all
@@ -448,25 +448,17 @@ engine kept a few totals, and 30 to 31 with all of this.
 thread before, during and after a run, also after one that failed. So the report at the end, progress during the run and
 the account of an error are one mechanism. The compute threads do not wait for a reader, so in the middle of a run two
 numbers of a snapshot can be a frame apart. Halting the threads to make them fit would slow the run for figures that
-are out of date a moment later. The hardware figures come from a Python thread that reads them twice a second beside the
-run and sees no data. In a run on several processes each daemon sends its snapshot to the calling process at most
-twice a second and once more at the end, so the report there has the rows of every process, each with the name of its process,
-and whoever asks for it still waits for nobody.
-
-**The live dashboard is one more reader,** in the process of the run. It serves the report of the moment as JSON, and the
-page draws only that, so a script can have every number that the page shows, and a saved report opens in the same page.
+are out of date a moment later. In a run on several processes each daemon sends its snapshot to the calling process at
+most twice a second and once more at the end, so the report there has the rows of every process, each with the name of
+its process, and whoever asks for it still waits for nobody.
 
 **What listens beyond the local machine refuses to start without a secret,** so that nobody gets an open port by leaving
 something out. The address it listens on cannot be the protection: in a container a server has to listen on all
-interfaces, because it does not know the address at which others reach it. Two things listen: the dashboard and a
-worker daemon.
+interfaces, because it does not know the address at which others reach it.
 
 **What happens at one moment is an event,** such as a group that closes or a request that is sent again. The log of
 events has a fixed size and counts what it drops, because a run can have more groups than anybody reads, and its record
 must not grow with them. An event for every frame, from which a trace could be drawn, was left out for the same reason.
-
-**Every metric is declared once,** in Python, with its unit and meaning. The report and the reference page take both
-from there, and a test fails on a metric that the engine records and nobody has declared.
 
 ## What is ours and what is borrowed
 

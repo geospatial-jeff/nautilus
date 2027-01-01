@@ -29,7 +29,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   their columns, blocks and splits. It does not read cells itself; the runtime fetches the bytes that a
   split names, and a `Decoder` turns them into cells (`Source`; e.g. `Files` for Parquet).
 - **Image source** — What says which images `read_geotiff` reads: an object with a method for the table of
-  items and one for the bands (`nautilus.ImageSource`; e.g. `Sentinel2`). It is Python code and is asked before
+  items and one for the bands (`nautilus.ImageSource`). It is Python code and is asked before
   the plan is made; a source is a part of the engine.
 - **Item** — What an input is a list of: a row of the table of an image source, such as a scene or a flight, one
   chunk's worth of steps along the first dimension of a Zarr array, a row group of a Parquet file. A column that is
@@ -252,21 +252,19 @@ decodes what it reads.
 
 ## Telemetry
 
-Every run emits telemetry — metrics and events about what it did. The terms below are summarized here;
-the full catalog of metrics is in [`telemetry-reference.md`](telemetry-reference.md).
+Every run emits telemetry — metrics and events about what it did.
 
 - **Recorder registry** — What the engine writes the metrics and events of one run to
   (`nautilus.RecorderRegistry`). Pass one to `nt.run` as `registry` and another thread can ask it for the
   report while the run is under way, or end the run.
 - **Metric** — A measured number: a counter (running total), gauge (latest value), or histogram
-  (bucketed distribution). Each metric is described in the catalog with its unit, labels, and
-  meaning.
+  (bucketed distribution).
 - **Tier** — How much telemetry is collected: `OFF`, `COUNTERS`, `COUNTERS_PLUS_EVENTS`, or `FULL`
   (the byte-accounting metrics and an event per split are `FULL`-only). `nautilus.TelemetryConfig` sets it.
 - **RunResult** — What a run returns: the rows of a collected dataset plus the run's telemetry report
   (`nautilus.RunResult`; `result.telemetry`).
-- **RunReport** — The structured telemetry a run produces, with a JSON form and a markdown digest
-  meant to be read by a coding agent (`result.telemetry`). The exception of a run that failed has one too.
+- **RunReport** — The structured telemetry a run produces, with a JSON form (`result.telemetry.to_json()`).
+  The exception of a run that failed has one too.
 - **`node` (of a report)** — The process that a row, an event or an error of a report comes from: `local`
   for the calling process, `worker-<i>@<host>` for a worker daemon. It is not a **Node** of the plan
   document.

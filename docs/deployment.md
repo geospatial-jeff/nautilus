@@ -113,7 +113,7 @@ nautilus run jobs:write --daemons worker-0:9000,worker-1:9000 --memory 3GB
 ```
 
 `nautilus explain` with the same `--daemons` asks the daemons for their threads and memory and prints the share of each
-process, without a run. `nautilus dashboard` with it shows all processes in one page. The
+process, without a run. The
 [CLI reference](cli-reference.md#worker) has the options of `nautilus worker`.
 
 What has to be in place:

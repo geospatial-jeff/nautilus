@@ -35,11 +35,6 @@ The public Python API, generated from source docstrings. In the examples `nt` is
       heading_level: 2
       show_root_heading: true
 
-::: nautilus.Sentinel2
-    options:
-      heading_level: 2
-      show_root_heading: true
-
 ::: nautilus.raster
     options:
       heading_level: 2
@@ -123,7 +118,7 @@ Every combinator returns a new `Dataset`, so a value is reusable and side-effect
 
 ## `RunReport`
 
-What `result.telemetry` is. The [telemetry reference](telemetry-reference.md) has the meaning of every metric in it.
+What `result.telemetry` is.
 
 ::: nautilus.telemetry.report.RunReport
     options:
@@ -141,11 +136,6 @@ What `result.telemetry` is. The [telemetry reference](telemetry-reference.md) ha
       show_root_heading: true
 
 ::: nautilus.RecorderRegistry
-    options:
-      heading_level: 2
-      show_root_heading: true
-
-::: nautilus.telemetry.report.Sink
     options:
       heading_level: 2
       show_root_heading: true
@@ -170,10 +160,3 @@ What a program needs for a run on several processes besides `daemons` of `nautil
 `nautilus.cluster.WorkerCrashed` is the `RuntimeError` that a run raises when it cannot have a worker daemon: the
 daemon, or the connection to it, is lost during the run, the daemon does not answer in time, or it is busy with another
 run. The compiled engine defines it, so it has no entry of its own here.
-
-## `nautilus.testing`
-
-::: nautilus.testing
-    options:
-      members_order: source
-      show_root_heading: false

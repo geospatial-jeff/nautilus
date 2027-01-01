@@ -54,43 +54,18 @@ What is known about the limits of this step:
 - One season run of many stood still for 17.7 s and then gave the right result. It was not seen in 850 runs since, and
   the cause is not known.
 
-## Step 3: what has nothing to do with how the engine computes
+## Step 3: CLI, telemetry, deployment, and Python API
 
-A feature that comes back starts from its file on `main`: names, options, messages and the form of its page stay, unless
-the engine forces a change. Its page returns with it.
+Built and kept lean around the engine:
 
-**Back,** built and tested on 2026-12-28:
-
-| Package | What comes back |
-|---|---|
-| What the engine records | Rows, batches, time and state per instance; frames that wait, waits for memory and for requests; distributions of these times; events and errors with their place. All readable while a run is under way |
-| The report | `RunResult` and `RunReport` with the questions to ask of it, as JSON and as text for an agent; the metric catalog and the reference page made from it; levels, hardware figures, facts about the run; a receiver of your own; the report of a failed run |
-| The `nautilus` command | `run` on a function of yours, with a summary and the first rows; `explain`, `catalog`, `task`, `reference`, `version` |
-| What step 2 still owed | The four inputs with wrong values; an empty Parquet file among others; the performance changelog; the pages for the API and the DSL; this file and `DESIGN.md` |
-
-**Also back,** each with what it still lacks:
-
-1. **Dashboard:** the commands `dashboard` and `serve`, `live.py`, which serves a run or a
-   saved report, its page with progress and the plan, and `RecorderRegistry.cancel`, which ends a run from another
-   thread. Left: a new picture of the page for `docs/dashboard.md`; the one in `docs/img` shows the page of `main`.
-2. **Security of the dashboard:** its token, and the refusal to listen beyond the local machine
-   without one. The token has a setting of its own. On `main` it was the cluster secret if none was set, and showed it.
-3. **Deployment:** the Docker image with a compose file and its test, a Kubernetes Job, the
-   deployment guide, and `wheels.yml`, which builds and tests the wheels and attaches them to a release when a tag is
-   pushed. Left: without `memory=` the engine takes half of the machine's memory also in a container that has less; and
-   CI has to cover the versions of Python and of the dependencies that are allowed.
-4. **Examples and guides:** the pipelines built into the command are `readings`,
-   `sentinel2-ndvi` and six synthetic benchmarks. Those of `main` that are missing need text, joins, a Python function
-   or results without grouping. Left: a table of what is raised when a run fails, and the comparison with xarray and SQL
-   on climate data. Of `main`'s example programs `sentinel2_ndvi.py` and `two_worker.py` are back. The others need text
-   keys, images as cells or a Python function.
-5. **Benchmark tools:** `nautilus bench` and `bench-check`, a digest of the result that ignores
-   row order and rounding, and the synthetic benchmarks. Left: `.claude/skills/perf-loop` still describes the engine of
-   `main`.
-6. **The Python API:** `drop`, `rename`, `with_column` and `count_by`; `plan`, the plan as
-   data; `run_async`; `nautilus.testing`, the helpers for testing a pipeline. Left: a `pyarrow` table as input.
-**Left in this step:** an error when a file on a local path, or in a store that sends no `ETag`, changes between planning
-and reading. Today values of two versions can be mixed.
+- **Telemetry & report:** `RecorderRegistry` snapshots (rows, batches, time, state, memory waits, store requests,
+  events, and errors) readable before, during, and after a run; `RunResult` and `RunReport` with JSON serialization.
+- **CLI (`src/nautilus/cli.py`):** stdlib `argparse` CLI with `worker`, `run`, `explain`, and `version` (no extra
+  runtime CLI/dashboard/benchmark frameworks shipped in the package).
+- **Deployment:** `Dockerfile`, `docker-compose.yml`, Kubernetes manifests, and `wheels.yml`.
+- **Python API:** `drop`, `rename`, `with_column`, `count_by`, `plan`, and `run_async`.
+- **Left in this step:** an error when a file on a local path, or in a store that sends no `ETag`, changes between
+  planning and reading. Today values of two versions can be mixed.
 
 ## Step 4: what has to be built anew on this engine
 
@@ -99,10 +74,9 @@ In this order; `DESIGN.md`, "What attaches later", says where each attaches. The
 this step for a later session, and on 2026-12-30 took up item 6 and, for the tests of `benchmarks/`, the
 reading half of item 2. Nobody builds the others now.
 
-1. **State that survives a failure.** `save` and `load` for every operator, reduction and sink, which return "cannot
-   save" today. The runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from
-   it. Accepted when the season, killed at 100 random moments, always ends EQUAL and never reads a finished month
-   again.
+1. **State that survives a failure.** Checkpointing (`save` and `load`) for every operator, reduction and sink. The
+   runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from it. Accepted when
+   the season, killed at 100 random moments, always ends EQUAL and never reads a finished month again.
 2. **Private and cloud storage.** Built: reading Parquet, images and Zarr arrays from an S3 bucket, with the
    credentials of the process's environment. Left: writing to a bucket; `gs://`; Parquet from lists of paths, globs and
    nested folders, also with columns that differ.
@@ -118,7 +92,7 @@ reading half of item 2. Nobody builds the others now.
 
    Back with it, under the names of `main`: `nautilus worker` and the roster of daemons (`--daemons`,
    `NAUTILUS_DAEMONS`, `run(daemons=...)`); `WorkerCrashed` for a worker that is lost; the stop in two steps; the
-   cluster secret and mutual TLS, with the test vectors of the handshake; one dashboard and one report for all
+   cluster secret and mutual TLS, with the test vectors of the handshake; one report for all
    processes; the figures of the traffic between processes.
 
    Not back, because the engine decides these itself or has nothing of the kind: the options `--workers`,

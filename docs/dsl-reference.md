@@ -26,8 +26,7 @@ signatures and types, see the [API reference](api.md).
 | `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr group (format 3), with its coordinates. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
 | `read_geotiff(source, window=…)` | The pixels of GeoTIFFs that show the same ground, a row per item and pixel. `window` is a `Window(row, column, height, width)` in pixels of the finest band, and a coarser band is repeated onto that grid. |
 
-The `source` of `read_geotiff` says which images there are. `Sentinel2(scenes, bands)` is one: it finds the scenes of the
-public archive by their names. For any other images, write an `ImageSource`, a class with two methods:
+The `source` of `read_geotiff` says which images there are. Write an `ImageSource`, a class with two methods:
 
 | Method | What it returns |
 |---|---|
@@ -157,8 +156,8 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 | Method | What it does |
 |---|---|
 | `.collect()` | Run and return the rows as a `pyarrow.Table`; `.to_pylist()` on it gives `{column: value}` dicts. Takes the options of `nt.run`. |
-| `.run()` | The same, with the report beside the rows: returns a `RunResult`, whose `.to_table()` gives the rows and whose `.telemetry` is the [report](telemetry-reference.md). |
-| `nt.run([outputs], threads=None, memory=None, telemetry=None, sink=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
+| `.run()` | The same, with the report beside the rows: returns a `RunResult`, whose `.to_table()` gives the rows and whose `.telemetry` is the `RunReport`. |
+| `nt.run([outputs], threads=None, memory=None, telemetry=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
 | `await .run_async()`, `await nt.run_async([outputs])` | The same in a program with an event loop, which stays free during the run. Cancelling the task ends the run. |
 | `.write_parquet(path)` | An output for `nt.run`: one Parquet file with a row per group. |
 | `.write_zarr(path)` | An output for `nt.run`: a Zarr group with an array per aggregate, for a result with one value per cell. |
@@ -170,33 +169,6 @@ of a run must read the same input. An output that exists already is refused and 
 
 There is no whole-dataset `count`, `sort`, or `limit` combinator. Get the rows with `.collect()`, then count,
 sort, or slice the `pyarrow.Table`.
-
-## Testing a pipeline
-
-`nautilus.testing` writes small inputs and compares results. It needs no numpy, `zarr` or `rasterio`.
-
-| Function | What it does |
-|---|---|
-| `batch(**columns)` | A `pyarrow.RecordBatch` from a list per column. |
-| `from_batches(path, *batches)` | Writes a Parquet file, a row group per batch, and returns its dataset. |
-| `from_arrays(path, arrays, dimensions=…, coordinates=None, chunks=None, missing=None)` | The same for a Zarr group, from numpy arrays or anything else with the buffer protocol. |
-| `from_images(folder, items, bands=…, missing=None)` | The same for images: `items` is the table that an `ImageSource` returns, with arrays in place of addresses. |
-| `assert_same_values(actual, expected, rel_tol=1e-12)` | Fails, and says what differs, unless both hold the same rows in any order. `rel_tol` is for floats, whose last bits depend on the order in which threads add them. |
-| `value_digest(rows)` | A digest of the rows that ignores their order, to store and compare later. |
-| `multiset(result)` | The rows with how often each occurs, to see which ones differ. |
-| `op_counter(report, operator_id, name)` | A counter of the telemetry, summed over all instances of a stage. |
-
-```python
-from nautilus.testing import assert_same_values, batch, from_batches
-
-
-def mean_per_station(readings):
-    return readings.group_by("station").agg(mean=col("temperature").mean())
-
-
-made_up = from_batches("made_up.parquet", batch(station=[1, 1], temperature=[4.0, 6.0]), batch(station=[2], temperature=[9.0]))
-assert_same_values(mean_per_station(made_up).run(), [batch(station=[2, 1], mean=[9.0, 5.0])])
-```
 
 ## When to use what
 
