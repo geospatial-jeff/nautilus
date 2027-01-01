@@ -163,7 +163,9 @@ impl Sink for GroupWriter {
     fn add(&mut self, part: Encoded) -> Result<()> {
         match part {
             Encoded::Written { .. } => Ok(()),
-            Encoded::Table(_) => Err(Error::unsupported("writing a table as Zarr; write it as Parquet")),
+            Encoded::Table(_) | Encoded::Rows { .. } => {
+                Err(Error::unsupported("writing a table as Zarr; write it as Parquet"))
+            }
             // Taking it in here would commit an output without these chunks: only `Encoder::store` writes them.
             Encoded::Files { name, .. } => Err(Error::internal(format!(
                 "{}: the chunks of block {name} came from another process and were not stored",

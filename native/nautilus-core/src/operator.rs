@@ -126,9 +126,9 @@ pub trait Sink: Debug + Send {
     fn add(&mut self, part: Encoded) -> Result<()>;
     /// Makes the output visible, in one step. Returns the table if the output is one that `collect` returns.
     ///
-    /// If the result is a table, [`Sink::add`] has been called at least once: a result without rows arrives as a table
-    /// that has the columns and no rows. If it is one value per cell, the chunks of a group and a block without a split
-    /// have never arrived, and a reader must find their cells missing.
+    /// What has no rows may never have arrived. A table of which nothing did has its columns and no rows, so the sink must
+    /// know them from the start. If the result is one value per cell, a reader must find the cells of a group and a block
+    /// without a split missing.
     fn commit(&mut self) -> Result<Option<RecordBatch>>;
     /// Bytes that this sink itself has written to files so far, for telemetry. What an encoder has written, it says in
     /// [`Encoded::Written`].
@@ -152,7 +152,7 @@ pub trait Encoder: Send {
     fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
     /// Takes in a part that an encoder of another process has made ([`Sink::encoder_elsewhere`]), and returns what
     /// [`Encoder::encode`] would have returned here: it writes [`Encoded::Files`] and returns
-    /// [`Encoded::Written`]. A table is returned as it is, which is what the default does.
+    /// [`Encoded::Written`]. Rows are returned as they are, which is what the default does.
     fn store(&mut self, part: Encoded) -> Result<Encoded> {
         Ok(part)
     }
@@ -202,6 +202,7 @@ impl Payload {
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
             Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
             Payload::Encoded(Encoded::Written { cells, .. } | Encoded::Files { cells, .. }) => *cells,
+            Payload::Encoded(Encoded::Rows { rows, .. }) => *rows,
             Payload::Result(ResultPart { data: ResultData::Table(table), .. })
             | Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
         }
@@ -223,6 +224,7 @@ impl Payload {
                 columns.iter().map(of_column).sum()
             }
             Payload::Encoded(Encoded::Written { bytes, .. }) => *bytes,
+            Payload::Encoded(Encoded::Rows { bytes, .. }) => bytes.len() as u64,
             Payload::Encoded(Encoded::Files { files, .. }) => files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
             Payload::Result(ResultPart { data: ResultData::Table(table), .. })
             | Payload::Encoded(Encoded::Table(table)) => table.get_array_memory_size() as u64,

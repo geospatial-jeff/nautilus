@@ -470,7 +470,8 @@ impl Planner<'_> {
             grid,
         };
         let names = |keys: &[(String, KeyLayout)]| keys.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-        let has_cells = reduction.table_schema().is_none();
+        let schema = reduction.table_schema();
+        let has_cells = schema.is_none();
         let place = if has_cells { Place::Block(0) } else { Place::Whole };
         nautilus_reduce::state_bytes(&reduction, place)
             .map_err(|e| e.at(format!("group_by {}", names(&reduction.keys).join(", "))))?;
@@ -480,12 +481,14 @@ impl Planner<'_> {
             let keys = names(&reduction.keys).join(", ");
             Err(Error::unsupported(format!("{verb}: the result has one value per {keys}; use write_zarr")))
         };
-        let (name, sink): (_, Box<dyn Sink>) = match &output.sink {
-            SinkCall::Collect if has_cells => return per_cell("collect"),
-            SinkCall::WriteParquet { .. } if has_cells => return per_cell("write_parquet"),
-            SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
-            SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(Path::new(path)))),
-            SinkCall::WriteZarr { path } => {
+        let (name, sink): (_, Box<dyn Sink>) = match (&output.sink, schema) {
+            (SinkCall::Collect, None) => return per_cell("collect"),
+            (SinkCall::WriteParquet { .. }, None) => return per_cell("write_parquet"),
+            (SinkCall::Collect, Some(schema)) => ("collect".to_string(), Box::new(Collect::new(schema))),
+            (SinkCall::WriteParquet { path }, Some(schema)) => {
+                (path.clone(), Box::new(FileWriter::new(Path::new(path), schema)))
+            }
+            (SinkCall::WriteZarr { path }, _) => {
                 let mut dimensions = self.source.schema().dimensions.clone();
                 if !has_cells {
                     return Err(Error::invalid(format!(

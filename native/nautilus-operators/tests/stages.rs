@@ -325,12 +325,7 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
     let found: Vec<_> = kept.iter().map(|kept| world.found(kept)).collect();
     for (at, name) in names.iter().enumerate() {
         assert_eq!(found[at], expected[at], "{name}");
-        let least = schemas[at].is_some() as usize;
-        assert_eq!(
-            kept[at].added,
-            kept[at].parts.len().max(least),
-            "{name}: a table without rows only if nothing came"
-        );
+        assert_eq!(kept[at].added, kept[at].parts.len(), "{name}");
         for part in &kept[at].parts {
             match part {
                 ResultData::Table(table) => assert_eq!(Some(table.schema()), schemas[at], "{name}"),
@@ -466,7 +461,7 @@ fn an_input_without_splits_gives_a_table_without_rows() {
     for count in 1..=3 {
         let part = |_: usize| {
             let mut output = world.output(&design, &[], Keep::default());
-            output.sink = Box::new(nautilus_operators::Collect::default());
+            output.sink = Box::new(nautilus_operators::Collect::new(schema.clone()));
             Part { splits: vec![], outputs: vec![output], instances: 3 }
         };
         let mut processes = common::processes(&world.source, (0..count).map(part).collect(), false);

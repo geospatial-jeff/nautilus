@@ -7,23 +7,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+use arrow::array::{Int64Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use common::{Disk, Random, killed_after, read_all, step, target_of_child};
 use nautilus_core::{Encoded, Result, Sink, Source, Values};
 use nautilus_parquet::{FileWriter, Files};
 
 const PARTS: i64 = 60;
-/// Together more than the writer keeps for one row group, so that it writes before the end.
+/// Two parts are more than the writer puts together, so that it writes before the end.
 const ROWS: i64 = 40_000;
 
 /// Writes the numbers from 0 on.
 fn write(target: &Path, step: fn()) -> Result<()> {
-    let mut writer = FileWriter::new(target);
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let mut writer = FileWriter::new(target, schema.clone());
     writer.open()?;
     step();
     for part in 0..PARTS {
-        let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(part * ROWS..(part + 1) * ROWS));
-        writer.add(Encoded::Table(RecordBatch::try_from_iter([("n", numbers)])?))?;
+        let numbers = Int64Array::from_iter_values(part * ROWS..(part + 1) * ROWS);
+        writer.add(Encoded::Table(RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers)])?))?;
         step();
     }
     writer.commit()?;

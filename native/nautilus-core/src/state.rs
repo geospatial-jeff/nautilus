@@ -108,6 +108,13 @@ pub enum Encoded {
     },
     /// Rows for the sink to write or to return.
     Table(RecordBatch),
+    /// Rows that are compressed for an output that is one object, into which only the sink can write.
+    Rows {
+        /// How many there are.
+        rows: u64,
+        /// In a form that the sink and its encoders agree on.
+        bytes: Bytes,
+    },
     /// The part is compressed and not written, because its sink is in another process, to which it is sent. An
     /// encoder there writes it ([`Encoder::store`](crate::Encoder::store)) and reports [`Encoded::Written`].
     Files {

@@ -270,7 +270,7 @@ fn part_bytes(output: &PhysicalOutput) -> u64 {
         // One object per aggregate, and an encoder compresses each into the buffer that it keeps.
         return spec.aggregates.len() as u64 * output.sink.encoder_bytes();
     }
-    // A table goes as it is: at most a row for each value of the key that varies within a split.
+    // A table takes the most if it goes as it is: a row for each value of the key that varies within a split.
     let rows: usize = spec.keys.iter().map(|(_, key)| key.group_count().unwrap_or(1)).product();
     let keys = spec.keys.iter().map(|(_, key)| match key {
         KeyLayout::Axis { values, .. } => widest(values),

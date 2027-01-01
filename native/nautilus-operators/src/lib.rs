@@ -27,7 +27,7 @@ mod collect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::ArrayRef;
 use arrow::util::display::array_value_to_string;
 use nautilus_core::physical::{
     HeldBy, MergerSpec, NEVER, PhysicalOutput, Place, ReductionSpec, Route, Share, StateCost,
@@ -216,8 +216,7 @@ pub fn stages(
     if has_sinks {
         let sinks = outputs.into_iter().enumerate();
         let sinks = sinks.map(|(output, planned)| {
-            let no_rows = planned.reduction.table_schema().map(RecordBatch::new_empty);
-            Box::new(Write { output, name: planned.name, sink: planned.sink, no_rows, end, rows: 0, bytes: 0 }) as _
+            Box::new(Write { output, name: planned.name, sink: planned.sink, end, rows: 0, bytes: 0, by_sink: 0 }) as _
         });
         stages.push(stage("sink", "Write", true, sinks.collect()));
     }
@@ -804,16 +803,17 @@ struct Write {
     output: usize,
     name: String,
     sink: Box<dyn Sink>,
-    /// For a table until its first part arrives. It carries the columns of a result without rows to the sink.
-    no_rows: Option<RecordBatch>,
     end: Rank,
     /// What the encoders and the sink have written so far.
     rows: u64,
     bytes: u64,
+    /// The part of `bytes` that the sink itself has written.
+    by_sink: u64,
 }
 
 impl Write {
-    /// Adds a part and what it brings, and what the sink has written because of `work`.
+    /// Does `work`, and adds what it brings: these rows, the bytes that an encoder has written, and those that the sink has
+    /// written since the last call, or since it was opened.
     fn count(
         &mut self,
         rows: u64,
@@ -821,9 +821,9 @@ impl Write {
         out: &dyn Out,
         work: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let before = self.sink.bytes_written();
         work(self)?;
-        let bytes = encoded + self.sink.bytes_written() - before;
+        let before = std::mem::replace(&mut self.by_sink, self.sink.bytes_written());
+        let bytes = encoded + self.by_sink - before;
         self.rows += rows;
         self.bytes += bytes;
         if let Some(recorder) = out.recorder() {
@@ -838,7 +838,6 @@ impl Operator for Write {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
         let rows = payload.rows();
         let Payload::Encoded(part) = payload else { return Err(unexpected("sink")) };
-        self.no_rows = None;
         let encoded = if let Encoded::Written { bytes, .. } = &part { *bytes } else { 0 };
         self.count(rows, encoded, out, |of| of.sink.add(part))
     }
@@ -848,9 +847,6 @@ impl Operator for Write {
             return Ok(());
         }
         self.count(0, 0, out, |of| {
-            if let Some(no_rows) = of.no_rows.take() {
-                of.sink.add(Encoded::Table(no_rows))?;
-            }
             if let Some(table) = of.sink.commit()? {
                 out.publish(of.output, table);
             }

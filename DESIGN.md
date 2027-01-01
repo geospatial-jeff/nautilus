@@ -113,7 +113,9 @@ most 65,536 cells, whose memory the allocator can use again (see rule 4 of the m
 **Compression belongs to no one either.** A sink has one instance, because one place must make an output visible. If
 it also compressed, one core would do this for the whole run: with one compressing instance per month the season took
 4.8 to 5.0 s, and 4.2 to 4.5 s when any thread did it. So any free instance of the encode stage compresses a finished
-block and writes it as a chunk, and the sink only learns that it exists.
+block and writes it as a chunk, and the sink only learns that it exists. A Parquet file is one object that only the sink
+can write to. There the encode stage makes the row groups, and the sink copies their bytes into the file, as DuckDB and
+DataFusion do for a single file.
 
 **An instance runs one frame at a time on whichever thread is free.** Threads belong to no operator, and an operator
 never waits, neither for memory nor for another operator. Frames arrive in no promised order, because several scan
@@ -295,7 +297,8 @@ ends.
 
 **All sinks are in the calling process.** One place must make an output visible, a local path exists only where the
 call was made, and `collect` returns its table there. The other processes compress the parts they finish and send
-them; the calling process writes them. The price is that every byte of the results passes through one process. For
+them; the calling process writes them. In Spark and Trino every worker writes files of its own, which needs a store that
+all of them reach. The price is that every byte of the results passes through one process. For
 the tables and arrays of groups that the target jobs write this is little beside the input. For an array as large as
 its input it is the limit of scaling out, and "What attaches later" says how it goes away.
 
@@ -540,7 +543,6 @@ now.
   run on one process and on several.
 - In a run on several processes every process must reach the inputs under the same address, every result passes
   through the calling process, and a daemon serves one run at a time.
-- One thread writes a Parquet output, its compression included. That is enough for tables of groups, not for large ones.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.
 - Only the result of a `group_by` can be written or collected, and nothing but a `cast` can be applied to an aggregate.

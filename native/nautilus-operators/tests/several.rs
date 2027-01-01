@@ -469,12 +469,13 @@ fn a_process_without_sinks_sends_what_it_encodes_to_the_process_that_has_them() 
 fn the_rows_for_collect_cross_as_they_are() {
     let rows = Rows::new([0, 1, 2, 3, 4, 5]);
     let share = |process| share_of(process, vec![Route::Here; 6], vec![]);
-    let mut stages = rows.stages(&rows.splits, Box::new(Collect::default()), Some(&share(1)));
+    let collect = || Collect::new(rows.spec.table_schema().unwrap());
+    let mut stages = rows.stages(&rows.splits, Box::new(collect()), Some(&share(1)));
     let out = through_state(&mut stages, &rows.splits, 6);
     for (_, output, payload) in out.sent.take() {
         stages[ENCODE].instances[0].on_data(output, payload, &out).unwrap();
     }
-    let mut collect = Collect::default();
+    let mut collect = collect();
     collect.open().unwrap();
     let mut stages = rows.stages(&[], Box::new(collect), Some(&share(0)));
     let at_home = Calls::default();

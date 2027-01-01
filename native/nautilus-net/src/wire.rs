@@ -334,6 +334,7 @@ const STATE: u8 = 1;
 const END_OF_PART: u8 = 2;
 const FILES: u8 = 3;
 const TABLE: u8 = 4;
+const ROWS: u8 = 5;
 
 fn cannot_cross(payload: &Payload) -> Error {
     let what = match payload {
@@ -350,9 +351,8 @@ fn cannot_cross(payload: &Payload) -> Error {
 /// written yet.
 pub(crate) fn check_crosses(payload: &Payload) -> Result<()> {
     match payload {
-        Payload::State(_) | Payload::EndOfPart { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {
-            Ok(())
-        }
+        Payload::Encoded(Encoded::Written { .. }) => Err(cannot_cross(payload)),
+        Payload::State(_) | Payload::EndOfPart { .. } | Payload::Encoded(_) => Ok(()),
         other => Err(cannot_cross(other)),
     }
 }
@@ -468,6 +468,11 @@ impl Frame {
                 head.u8(TABLE);
                 Body::Bytes(table_to_stream(&table)?.into())
             }
+            Payload::Encoded(Encoded::Rows { rows, bytes }) => {
+                head.u8(ROWS);
+                head.u64(rows);
+                Body::Bytes(bytes)
+            }
             other => return Err(cannot_cross(&other)),
         };
         Ok(Frame::new(Kind::Payload, seq, &head.0, body))
@@ -517,6 +522,9 @@ enum What {
         files: Vec<(String, u64)>,
     },
     Table,
+    Rows {
+        rows: u64,
+    },
 }
 
 impl Arriving {
@@ -564,6 +572,10 @@ impl Arriving {
                 add(Some(body));
                 What::Table
             }
+            ROWS => {
+                add(Some(body));
+                What::Rows { rows: head.u64()? }
+            }
             code => return Err(Error::internal(format!("no payload on the wire has the code {code}"))),
         };
         head.end()?;
@@ -596,6 +608,10 @@ impl Arriving {
                 Unchecked::Whole(Payload::Encoded(Encoded::Files { name, files: objects, cells }))
             }
             What::Table => Unchecked::Stream(read_bytes(reader, body).await?),
+            What::Rows { rows } => {
+                let bytes = read_bytes(reader, body).await?.into();
+                Unchecked::Whole(Payload::Encoded(Encoded::Rows { rows, bytes }))
+            }
         };
         Ok(Arrived { to: self.to, output: self.output, body })
     }
@@ -840,6 +856,14 @@ mod tests {
         let (_, _, payload) = cross(To::Any { stage: 3 }, 2, Payload::Encoded(Encoded::Table(empty.clone())));
         let Payload::Encoded(Encoded::Table(got)) = payload else { panic!("{payload:?}") };
         assert_eq!(got, empty);
+    }
+
+    #[test]
+    fn compressed_rows_cross() {
+        let part = Encoded::Rows { rows: 7, bytes: Bytes::from(vec![9; 100_000]) };
+        let (_, _, payload) = cross(To::Any { stage: 3 }, 0, Payload::Encoded(part));
+        let Payload::Encoded(Encoded::Rows { rows, bytes }) = payload else { panic!("{payload:?}") };
+        assert_eq!((rows, bytes), (7, Bytes::from(vec![9; 100_000])));
     }
 
     #[test]
