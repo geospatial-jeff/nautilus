@@ -365,25 +365,23 @@ const STATE: u8 = 1;
 const NO_STATE: u8 = 2;
 const FILES: u8 = 3;
 const TABLE: u8 = 4;
+const WRITTEN: u8 = 5;
 
 fn cannot_cross(payload: &Payload) -> Error {
     let what = match payload {
         Payload::Block(_) => "a block",
         Payload::Chunk { .. } => "a chunk",
         Payload::Result(_) => "a result that is not encoded",
-        Payload::Encoded(Encoded::Written { .. }) => "a part that is written already",
         Payload::State(_) | Payload::NoState { .. } | Payload::Encoded(_) => "this payload",
     };
     Error::internal(format!("{what} cannot be sent to another process"))
 }
 
-/// Whether a payload has a form on the wire: a state, the word that there is none, and an encoded part that is not
-/// written yet.
+/// Whether a payload has a form on the wire: a state, the word that there is none, or an encoded part (including a
+/// receipt for chunks already written directly to a shared blob store).
 pub(crate) fn check_crosses(payload: &Payload) -> Result<()> {
     match payload {
-        Payload::State(_) | Payload::NoState { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {
-            Ok(())
-        }
+        Payload::State(_) | Payload::NoState { .. } | Payload::Encoded(_) => Ok(()),
         other => Err(cannot_cross(other)),
     }
 }
@@ -493,6 +491,13 @@ impl Frame {
                 head.u8(TABLE);
                 Body::Bytes(table_to_stream(&table)?.into())
             }
+            Payload::Encoded(Encoded::Written { name, bytes, cells }) => {
+                head.u8(WRITTEN);
+                head.text(&name);
+                head.u64(bytes);
+                head.u64(cells);
+                Body::None
+            }
             other => return Err(cannot_cross(&other)),
         };
         Ok(Frame::new(Kind::Payload, seq, &head.0, body))
@@ -541,6 +546,12 @@ enum What {
         files: Vec<(String, u64)>,
     },
     Table,
+    /// A receipt for chunks already written directly to a shared blob store.
+    Written {
+        name: String,
+        bytes: u64,
+        cells: u64,
+    },
 }
 
 impl Arriving {
@@ -582,6 +593,7 @@ impl Arriving {
                 add(Some(body));
                 What::Table
             }
+            WRITTEN => What::Written { name: head.text()?, bytes: head.u64()?, cells: head.u64()? },
             code => return Err(Error::internal(format!("no payload on the wire has the code {code}"))),
         };
         head.end()?;
@@ -614,6 +626,9 @@ impl Arriving {
                 Unchecked::Whole(Payload::Encoded(Encoded::Files { name, files: objects, cells }))
             }
             What::Table => Unchecked::Stream(read_bytes(reader, body).await?),
+            What::Written { name, bytes, cells } => {
+                Unchecked::Whole(Payload::Encoded(Encoded::Written { name, bytes, cells }))
+            }
         };
         Ok(Arrived { to: self.to, output: self.output, body })
     }
@@ -848,12 +863,25 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_is_written_cannot_cross() {
-        let written = Payload::Encoded(Encoded::Written { name: "a".to_string(), bytes: 1, cells: 1 });
-        assert!(check_crosses(&written).is_err());
-        let error = Frame::payload(0, To::Any { stage: 3 }, 0, written).err().expect("a refusal");
+    fn a_written_receipt_crosses_without_body_bytes() {
+        let make = || Payload::Encoded(Encoded::Written { name: "0/1".to_string(), bytes: 4096, cells: 64 });
+        assert!(check_crosses(&make()).is_ok());
+        let frame = Frame::payload(0, To::Any { stage: 3 }, 0, make()).unwrap();
+        assert_eq!(frame.body.bytes(), 0);
+        let (_, output, got) = cross(To::Any { stage: 3 }, 2, make());
+        assert_eq!(output, 2);
+        let Payload::Encoded(Encoded::Written { name, bytes, cells }) = got else { panic!("{got:?}") };
+        assert_eq!((name.as_str(), bytes, cells), ("0/1", 4096, 64));
+        // Unencoded payloads still cannot cross.
+        let unencoded = Payload::Block(nautilus_core::FetchedBlock {
+            split: Arc::new(nautilus_core::Split { item: 0, blocks: vec![0], reads: vec![], decoded_bytes: 0 }),
+            index: 0,
+            bytes: vec![],
+        });
+        assert!(check_crosses(&unencoded).is_err());
+        let error = Frame::payload(0, To::Any { stage: 3 }, 0, unencoded).err().expect("a refusal");
         assert_eq!(error.kind, ErrorKind::Internal);
-        assert!(error.message.contains("written already"), "{error}");
+        assert!(error.message.contains("a block"), "{error}");
         assert!(check_crosses(&Payload::NoState { group: 0 }).is_ok());
     }
 

@@ -8,7 +8,8 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow::datatypes::Schema;
 use bytes::Bytes;
 use nautilus_core::{
-    Axis, BlockGrid, Column, Encoded, ErrorKind, Lease, ResultData, ResultPart, Sink, ValueType, Values,
+    Axis, BlockGrid, Column, Encoded, ErrorKind, Lease, LocalBlobWriter, ResultData, ResultPart, Sink, ValueType,
+    Values,
 };
 use nautilus_zarr::GroupWriter;
 
@@ -83,7 +84,12 @@ fn chunks_of_another_process_are_stored_as_those_that_are_encoded_here() {
             let grid = Arc::new(BlockGrid { axes: axes.clone(), item_axis });
             let new = |name: &str| {
                 let target = folder.path().join(format!("{at}-{}-{name}.zarr", keys.len()));
-                (GroupWriter::new(&target, &keys, groups, &grid, &dimensions, &arrays()).unwrap(), target)
+                let uri = target.display().to_string();
+                (
+                    GroupWriter::new(uri, LocalBlobWriter::arc(), &keys, groups, &grid, &dimensions, &arrays())
+                        .unwrap(),
+                    target,
+                )
             };
             let ((mut here, here_target), (mut there, there_target)) = (new("here"), new("there"));
             here.open().unwrap();
@@ -133,7 +139,9 @@ fn an_encoder_elsewhere_needs_no_open_sink_and_touches_no_file() {
     let grid = Arc::new(BlockGrid { axes: vec![axis(16, 8), axis(20, 10)], item_axis: None });
     let dimensions = ["y".to_string(), "x".to_string()];
     let target = folder.path().join("out.zarr");
-    let writer = GroupWriter::new(&target, &[], 1, &grid, &dimensions, &arrays()).unwrap();
+    let writer =
+        GroupWriter::new(target.display().to_string(), LocalBlobWriter::arc(), &[], 1, &grid, &dimensions, &arrays())
+            .unwrap();
     let mut elsewhere = writer.encoder_elsewhere().unwrap();
     for block in 0..grid.blocks() {
         let encoded = elsewhere.encode(part(&grid, 0, block)).unwrap();
@@ -146,7 +154,9 @@ fn an_encoder_elsewhere_needs_no_open_sink_and_touches_no_file() {
 
     // A target that exists is for the process of the sink to refuse.
     std::fs::write(&target, "mine").unwrap();
-    let writer = GroupWriter::new(&target, &[], 1, &grid, &dimensions, &arrays()).unwrap();
+    let writer =
+        GroupWriter::new(target.display().to_string(), LocalBlobWriter::arc(), &[], 1, &grid, &dimensions, &arrays())
+            .unwrap();
     writer.encoder_elsewhere().unwrap().encode(part(&grid, 0, 0)).unwrap();
     drop(writer);
     assert_eq!(std::fs::read(&target).unwrap(), b"mine");
@@ -159,7 +169,9 @@ fn a_path_that_leaves_the_output_is_refused_before_anything_is_written() {
     let grid = Arc::new(BlockGrid { axes: vec![axis(16, 8), axis(20, 10)], item_axis: None });
     let dimensions = ["y".to_string(), "x".to_string()];
     let (target, staged) = (folder.path().join("out.zarr"), folder.path().join("out.zarr.partial"));
-    let mut writer = GroupWriter::new(&target, &[], 1, &grid, &dimensions, &arrays()).unwrap();
+    let mut writer =
+        GroupWriter::new(target.display().to_string(), LocalBlobWriter::arc(), &[], 1, &grid, &dimensions, &arrays())
+            .unwrap();
     writer.open().unwrap();
     let mut encoder = writer.encoder().unwrap();
 

@@ -11,8 +11,8 @@ use arrow::datatypes::{DataType, Float64Type};
 use common::{Disk, assert_equal, names, python, read_all};
 use nautilus_core::plan::Literal;
 use nautilus_core::{
-    Axis, BlockGrid, Column, ErrorKind, Lease, ResultData, ResultPart, Sink, Source, ValueType, Values, Varies, Wanted,
-    each_type,
+    Axis, BlockGrid, Column, ErrorKind, Lease, LocalBlobWriter, ResultData, ResultPart, Sink, Source, ValueType,
+    Values, Varies, Wanted, each_type,
 };
 use nautilus_zarr::{Group, GroupWriter};
 use serde_json::{Value, json};
@@ -207,7 +207,16 @@ fn zarr_python_reads_what_is_written() {
             let target = folder.path().join(format!("{at}-{}.zarr", keys.len()));
             let dimensions: Vec<_> = ["time", "y", "x"][3 - axes.len()..].iter().map(|d| d.to_string()).collect();
             let keys: Vec<_> = keys.iter().map(|(name, values)| (name.to_string(), (*values).clone())).collect();
-            let mut writer = GroupWriter::new(&target, &keys, groups, &grid, &dimensions, &arrays()).unwrap();
+            let mut writer = GroupWriter::new(
+                target.display().to_string(),
+                LocalBlobWriter::arc(),
+                &keys,
+                groups,
+                &grid,
+                &dimensions,
+                &arrays(),
+            )
+            .unwrap();
             writer.open().unwrap();
             let mut encoder = writer.encoder().unwrap();
             for group in 0..groups {
@@ -240,13 +249,16 @@ fn zarr_python_reads_what_is_written() {
             std::fs::write(folder.path().join(format!("{at}-{}.zarr.json", keys.len())), expected.to_string()).unwrap();
             python("store.py", &["check".as_ref(), &target]);
 
-            // This crate reads it back, with the missing cells missing.
-            let (disk, used) = (Disk::default(), ["a_float32".to_string(), "a_uint16".to_string()]);
-            let group = Group::open_for(&disk, &target.display().to_string(), &used, None).unwrap();
-            let whole = read_all(&group, &disk, &used).unwrap();
-            let is_valid = |at: usize| (at % 7 != 3) as u8;
-            assert!(whole[0].valid.iter().enumerate().all(|(at, valid)| *valid == is_valid(at)));
-            assert!(whole[1].valid.iter().all(|valid| *valid == 1));
+            // This crate reads it back, both locally and via inline consolidated metadata (remote mode).
+            let used = ["a_float32".to_string(), "a_uint16".to_string()];
+            for is_remote in [false, true] {
+                let disk = Disk { is_remote, ..Disk::default() };
+                let group = Group::open_for(&disk, &target.display().to_string(), &used, None).unwrap();
+                let whole = read_all(&group, &disk, &used).unwrap();
+                let is_valid = |at: usize| (at % 7 != 3) as u8;
+                assert!(whole[0].valid.iter().enumerate().all(|(at, valid)| *valid == is_valid(at)));
+                assert!(whole[1].valid.iter().all(|valid| *valid == 1));
+            }
         }
     }
 }
@@ -255,23 +267,23 @@ fn zarr_python_reads_what_is_written() {
 fn what_cannot_be_written_is_refused() {
     let folder = tempfile::tempdir().unwrap();
     let names = ["y".to_string(), "x".to_string()];
-    let new = |target: &Path, axes: Vec<Axis>| {
+    let new = |target: &str, axes: Vec<Axis>| {
         let grid = Arc::new(BlockGrid { axes, item_axis: None });
-        GroupWriter::new(target, &[], 1, &grid, &names, &arrays()).map(|writer| (writer, grid))
+        GroupWriter::new(target, LocalBlobWriter::arc(), &[], 1, &grid, &names, &arrays()).map(|writer| (writer, grid))
     };
     // A window that begins inside a block.
     let shifted = Axis { starts: vec![0, 3, 11] };
-    let error = new(&folder.path().join("a"), vec![axis(8, 4), shifted]).err().unwrap();
+    let error = new(&folder.path().join("a").display().to_string(), vec![axis(8, 4), shifted]).err().unwrap();
     assert!(error.message.contains("along x"), "{error}");
 
-    let (mut writer, _) = new("s3://bucket/a.zarr".as_ref(), vec![axis(8, 4), axis(8, 4)]).unwrap();
+    let (mut writer, _) = new("http://example.com/a.zarr", vec![axis(8, 4), axis(8, 4)]).unwrap();
     assert!(writer.open().unwrap_err().message.contains("only local files"));
 
-    let (mut writer, _) = new(folder.path(), vec![axis(8, 4), axis(8, 4)]).unwrap();
+    let (mut writer, _) = new(&folder.path().display().to_string(), vec![axis(8, 4), axis(8, 4)]).unwrap();
     assert!(writer.open().unwrap_err().message.contains("exists already"));
 
     // A missing integer cannot be told from a number.
-    let target = folder.path().join("b");
+    let target = folder.path().join("b").display().to_string();
     let (mut writer, grid) = new(&target, vec![axis(8, 4), axis(8, 4)]).unwrap();
     writer.open().unwrap();
     let mut missing = part(&grid, 0, 0, 0, &arrays());

@@ -7,6 +7,7 @@
 //! is what lets the others change without it. So a change here is a change for everybody, and the doc comment of an
 //! item is the whole contract: what the caller may assume and what the implementer must guarantee.
 
+pub mod blob;
 pub mod data;
 pub mod error;
 pub mod operator;
@@ -17,6 +18,7 @@ pub mod state;
 pub mod telemetry;
 pub mod values;
 
+pub use blob::{BlobUpload, BlobWriter, LocalBlobWriter};
 pub use data::{BlockId, Chunk, MAX_DIMENSIONS, Rank, ReadRange, STRIP_CELLS, Shape, Split, Strip, Wanted};
 pub use error::{Error, ErrorKind, Result};
 pub use operator::{Encoder, FetchedBlock, Operator, Out, Payload, Program, Reduction, Sink, Stage, To};
@@ -34,15 +36,4 @@ pub fn staged_path(target: &std::path::Path) -> std::path::PathBuf {
     let mut staged = target.as_os_str().to_owned();
     staged.push(".partial");
     staged.into()
-}
-
-/// Validates that `target` is a local path that does not yet exist.
-pub fn check_local_output(target: &std::path::Path) -> Result<()> {
-    if target.to_string_lossy().contains("://") {
-        return Err(Error::unsupported(format!("{}: only local files can be written", target.display())));
-    }
-    if target.exists() {
-        return Err(Error::invalid(format!("{} exists already", target.display())));
-    }
-    Ok(())
 }

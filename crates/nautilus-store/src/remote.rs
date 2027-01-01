@@ -65,7 +65,7 @@ pub(crate) struct Remote {
 /// What `work` gives, or `None` once `ended` is over. `ended` is asked first every time, and after it `work` does
 /// nothing more: when a store ends, a request that waited for a slot gets the slot of one that ended before it, and
 /// from there it would open a connection only to close it.
-async fn unless<T>(ended: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn unless<T>(ended: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
     let (mut ended, mut work) = (pin!(ended), pin!(work));
     poll_fn(|context| match ended.as_mut().poll(context) {
         Poll::Ready(()) => Poll::Ready(None),
@@ -162,7 +162,7 @@ impl Remote {
 
     /// The client of a bucket: the one that the process keeps for the `AWS_` variables as they are when this store
     /// first names the bucket.
-    fn bucket(&self, name: &str) -> Result<Arc<AmazonS3>> {
+    pub(crate) fn bucket(&self, name: &str) -> Result<Arc<AmazonS3>> {
         if let Some(client) = lock(&self.buckets).get(name).cloned() {
             return Ok(client);
         }
@@ -221,12 +221,12 @@ impl Remote {
 
     /// The failure of a step that brought nothing for `patience`. A request to a bucket that has no credentials yet
     /// asks for them first, and that has no limit of its own.
-    fn stalled(&self, of_bucket: bool) -> Failure {
+    pub(crate) fn stalled(&self, of_bucket: bool) -> Failure {
         let from = if of_bucket { ", from the bucket or from where its credentials come from" } else { "" };
         Failure::passing(format!("no answer for {:?}{from}", self.patience))
     }
 
-    async fn page(
+    pub(crate) async fn page(
         &self,
         client: &AmazonS3,
         prefix: Option<&str>,
@@ -238,7 +238,7 @@ impl Remote {
     }
 
     /// The size and the version of an object of a bucket, or `None` if there is none of this name.
-    async fn about(
+    pub(crate) async fn about(
         &self,
         client: &dyn ObjectStore,
         key: &Key,
@@ -313,7 +313,7 @@ impl Remote {
     }
 
     /// Sends a request for `object` until it is answered. `send` is one attempt.
-    async fn answered<T, A>(&self, object: &str, send: impl Fn() -> A) -> Result<T>
+    pub(crate) async fn answered<T, A>(&self, object: &str, send: impl Fn() -> A) -> Result<T>
     where
         A: Future<Output = std::result::Result<T, Failure>>,
     {
@@ -333,7 +333,7 @@ impl Remote {
     }
 
     /// Makes one attempt and records it.
-    async fn sent<T>(
+    pub(crate) async fn sent<T>(
         &self,
         attempt: impl Future<Output = std::result::Result<T, Failure>>,
     ) -> std::result::Result<T, Failure> {
@@ -465,19 +465,19 @@ impl Drop for Sent<'_> {
 }
 
 /// Why an attempt failed.
-struct Failure {
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) message: String,
     /// Whether the same request can succeed later.
-    can_pass: bool,
+    pub(crate) can_pass: bool,
 }
 
 impl Failure {
-    fn passing(message: String) -> Failure {
+    pub(crate) fn passing(message: String) -> Failure {
         Failure { message, can_pass: true }
     }
 
     /// `hides` is for an answer whose body must not be repeated, as that of a bucket.
-    fn of(error: &object_store::Error, hides: bool) -> Failure {
+    pub(crate) fn of(error: &object_store::Error, hides: bool) -> Failure {
         let can_pass = match status(error) {
             // 501: the server does not know the request.
             Some(status) => matches!(status, 408 | 429 | 500 | 502..=599),

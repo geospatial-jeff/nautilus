@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nautilus_core::telemetry::StoreRecorder;
-use nautilus_core::{Error, Fetch, ReadRange, Result, lock};
+use nautilus_core::{BlobWriter, Error, Fetch, ReadRange, Result, lock};
 use nautilus_store::{Loaded, Store};
 use serde::{Deserialize, Serialize};
 
@@ -373,6 +373,10 @@ impl Fetch for Cache {
 
     fn folders(&self, address: &str) -> Result<Vec<String>> {
         self.timed(|| self.0.store.folders(address))
+    }
+
+    fn writer(&self) -> Arc<dyn BlobWriter> {
+        self.0.store.writer()
     }
 }
 

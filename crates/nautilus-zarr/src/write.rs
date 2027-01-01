@@ -1,11 +1,22 @@
-//! A reduction with one value per cell as a group with one array per aggregate.
+//! A reduction with one value per cell as a Zarr v3 group with one array per aggregate.
 //!
-//! [`Sink::encoder_elsewhere`] and [`Encoder::store`] divide the work of [`Encoder::encode`] between two processes.
-//! What must hold for that:
+//! Blob-store-first design:
 //!
-//! - **A chunk has the same bytes and the same path whichever process compressed it.** `Compress` alone decides
-//!   both; the two encoders differ only in what they do with a compressed chunk.
-//! - **Nothing is written outside the staged folder,** whatever paths a part from another process names.
+//! - When writing to a shared blob store (`s3://`), every process (the calling process and every cluster worker)
+//!   writes its compressed chunks directly to `<target>/<array>/c/<coords>` via [`BlobWriter::put_batch`] and sends
+//!   only an [`Encoded::Written`] receipt back to process 0. On [`Sink::commit`], process 0 writes each array's
+//!   `zarr.json` and then the root `zarr.json` (with inline `consolidated_metadata`) last as the publication point.
+//! - A `.nautilus-writing` marker object is created in [`Sink::open`] and removed after [`Sink::commit`]. If a prior
+//!   run was killed mid-write, the next run sees the marker without a root `zarr.json` and cleans up the leftover
+//!   prefix; unrelated objects under the target prefix are never deleted.
+//! - For local paths (secondary backend), chunks are staged in `<target>.partial` and atomically renamed into place
+//!   on commit, while worker processes send compressed chunk bytes to process 0's [`Encoder::store`].
+//!
+//! What must hold across both paths:
+//!
+//! - **A chunk has the same bytes and the same key whichever process compressed it.** `Compress` alone decides both.
+//! - **Nothing is written outside the target prefix or staged folder,** whatever paths a part from another process
+//!   names.
 
 use std::fs;
 use std::io;
@@ -20,7 +31,8 @@ use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use bytes::Bytes;
 use nautilus_core::{
-    BlockGrid, Encoded, Encoder, Error, Result, ResultData, ResultPart, Shape, Sink, ValueType, Values,
+    BlobWriter, BlockGrid, Encoded, Encoder, Error, LocalBlobWriter, Result, ResultData, ResultPart, Shape, Sink,
+    ValueType, Values,
 };
 use serde_json::{Map, Value, json};
 
@@ -29,6 +41,10 @@ use crate::metadata::ArrayInfo;
 /// Level 3 costs three times the thread time of level 1 on NDVI, for 2% fewer bytes.
 const LEVEL: i32 = 1;
 
+/// Marker object written at `open()` on shared blob stores so a subsequent run can distinguish
+/// a killed Nautilus write from unrelated bucket objects.
+const WRITING_MARKER: &str = ".nautilus-writing";
+
 /// Writes one array per aggregate, with the dimensions of the cells and one chunk per block. If keys that are constant
 /// within a split make groups, the arrays have one more dimension in front, with a place per group, and the values of
 /// those keys are attributes of the Zarr group, one list per key.
@@ -36,8 +52,14 @@ const LEVEL: i32 = 1;
 /// A cell of floats that is missing is NaN, and the attribute `_FillValue` says so. A type that has no NaN has no way
 /// to say it, so a missing cell is an error there.
 pub struct GroupWriter {
-    target: PathBuf,
-    staged: PathBuf,
+    target: String,
+    /// `target` without a trailing `/`.
+    base: String,
+    writer: Arc<dyn BlobWriter>,
+    /// Whether the target lives in a shared blob store (`s3://`, etc.) reachable directly by every worker.
+    is_shared: bool,
+    /// Local staging directory (`<target>.partial`), populated on `open()` when `!is_shared`.
+    staged: Option<PathBuf>,
     keys: Vec<(String, ArrayRef)>,
     grid: Arc<BlockGrid>,
     arrays: Vec<(String, ArrayInfo)>,
@@ -47,7 +69,7 @@ pub struct GroupWriter {
 impl std::fmt::Debug for GroupWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let names: Vec<_> = self.arrays.iter().map(|(name, _)| name.as_str()).collect();
-        write!(f, "GroupWriter({}: {})", self.target.display(), names.join(", "))
+        write!(f, "GroupWriter({}: {})", self.target, names.join(", "))
     }
 }
 
@@ -64,13 +86,15 @@ impl GroupWriter {
     /// The blocks become the chunks, so they must have one size, except that the last along a dimension may be
     /// smaller. Nothing is touched before [`Sink::open`].
     pub fn new(
-        target: &Path,
+        target: impl Into<String>,
+        writer: Arc<dyn BlobWriter>,
         keys: &[(String, ArrayRef)],
         groups: u32,
         grid: &Arc<BlockGrid>,
         dimensions: &[String],
         arrays: &[(String, ValueType)],
     ) -> Result<GroupWriter> {
+        let target = target.into();
         let (mut shape, mut chunk, mut names) = (vec![], vec![], vec![]);
         if !keys.is_empty() {
             shape.push(groups as u64);
@@ -82,8 +106,7 @@ impl GroupWriter {
             let (first, last) = (sizes.first().copied().unwrap_or(1), sizes.last().copied().unwrap_or(1));
             if last > first || sizes[..sizes.len().saturating_sub(1)].iter().any(|size| *size != first) {
                 return Err(Error::unsupported(format!(
-                    "{}: along {} the blocks differ in size, and they would be the chunks",
-                    target.display(),
+                    "{target}: along {} the blocks differ in size, and they would be the chunks",
                     dimensions[at]
                 )));
             }
@@ -100,9 +123,16 @@ impl GroupWriter {
             is_compressed: true,
             missing: Values::zeros(value_type, 0),
         };
+        let is_shared = writer.is_shared(&target);
+        let base = target.trim_end_matches('/').to_string();
+        let staged =
+            (!is_shared).then(|| LocalBlobWriter::local_path(&target).ok().map(nautilus_core::staged_path)).flatten();
         Ok(GroupWriter {
-            target: target.to_owned(),
-            staged: nautilus_core::staged_path(target),
+            target,
+            base,
+            writer,
+            is_shared,
+            staged,
             keys: keys.to_vec(),
             grid: grid.clone(),
             arrays: arrays.iter().map(|(name, value_type)| (name.clone(), info(*value_type))).collect(),
@@ -111,7 +141,19 @@ impl GroupWriter {
     }
 
     fn failed(&self, error: io::Error) -> Error {
-        Error::io(format!("{}: {error}", self.target.display()))
+        Error::io(format!("{}: {error}", self.target))
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}/", self.base)
+    }
+
+    fn marker(&self) -> String {
+        format!("{}/{WRITING_MARKER}", self.base)
+    }
+
+    fn root_doc(&self) -> String {
+        format!("{}/zarr.json", self.base)
     }
 
     /// What an encoder of either kind compresses with.
@@ -125,26 +167,95 @@ impl GroupWriter {
             buffer: vec![],
         })
     }
+
+    /// Builds each array's `zarr.json` and the root group `zarr.json` (with Zarr v3 `consolidated_metadata`).
+    fn metadata_documents(&self) -> Result<(Vec<(String, Value)>, Value)> {
+        let mut array_docs = Vec::with_capacity(self.arrays.len());
+        let mut consolidated = Map::new();
+        for (name, info) in &self.arrays {
+            let doc = info.document(LEVEL);
+            consolidated.insert(name.clone(), doc.clone());
+            array_docs.push((name.clone(), doc));
+        }
+        let mut attributes = Map::new();
+        for (name, values) in &self.keys {
+            attributes.insert(name.clone(), arrow_key_values_to_json(values)?);
+        }
+        let group = json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": attributes,
+            "consolidated_metadata": {
+                "kind": "inline",
+                "must_understand": false,
+                "metadata": consolidated,
+            },
+        });
+        Ok((array_docs, group))
+    }
 }
 
 impl Sink for GroupWriter {
     fn open(&mut self) -> Result<()> {
-        nautilus_core::check_local_output(&self.target)?;
-        // What a killed run left. Only this sink gives a directory such a name.
-        match fs::remove_dir_all(&self.staged) {
+        self.writer.check_writable(&self.target)?;
+        if self.is_shared {
+            if self.writer.exists(&self.root_doc())? {
+                return Err(Error::invalid(format!("{} exists already", self.target)));
+            }
+            if self.writer.has_prefix(&self.prefix())? {
+                if self.writer.exists(&self.marker())? {
+                    // Leftover from a killed Nautilus run: safe to remove.
+                    self.writer.delete_prefix(&self.prefix())?;
+                } else {
+                    // Unrelated objects exist under this prefix: refuse without touching them.
+                    return Err(Error::invalid(format!("{} exists already", self.target)));
+                }
+            }
+            // Also verifies write permissions before any compute starts.
+            self.writer.put(&self.marker(), Bytes::new())?;
+            self.is_open = true;
+            return Ok(());
+        }
+        // Secondary local path: stage into `<target>.partial` and rename atomically on commit.
+        let local = LocalBlobWriter::local_path(&self.target)?;
+        if local.exists() {
+            return Err(Error::invalid(format!("{} exists already", self.target)));
+        }
+        let staged = self.staged.clone().unwrap_or_else(|| nautilus_core::staged_path(local));
+        match fs::remove_dir_all(&staged) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(self.failed(error)),
             _ => {}
         }
-        fs::create_dir_all(&self.staged).map_err(|e| self.failed(e))?;
+        fs::create_dir_all(&staged).map_err(|e| self.failed(e))?;
+        self.staged = Some(staged);
         self.is_open = true;
         Ok(())
     }
 
     fn encoder(&self) -> Result<Box<dyn Encoder>> {
-        Ok(Box::new(Chunks { root: self.staged.clone(), compress: self.compress()? }))
+        if self.is_shared {
+            return Ok(Box::new(BlobChunks {
+                base: self.base.clone(),
+                writer: self.writer.clone(),
+                compress: self.compress()?,
+            }));
+        }
+        let staged = self
+            .staged
+            .clone()
+            .ok_or_else(|| Error::internal(format!("{}: local staging folder is not set", self.target)))?;
+        Ok(Box::new(LocalChunks { root: staged, compress: self.compress()? }))
     }
 
     fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
+        if self.is_shared {
+            // Every worker writes its compressed chunks directly to the shared blob store.
+            return Ok(Box::new(BlobChunks {
+                base: self.base.clone(),
+                writer: self.writer.clone(),
+                compress: self.compress()?,
+            }));
+        }
         Ok(Box::new(ChunksElsewhere { compress: self.compress()? }))
     }
 
@@ -163,25 +274,37 @@ impl Sink for GroupWriter {
             // Taking it in here would commit an output without these chunks: only `Encoder::store` writes them.
             Encoded::Files { name, .. } => Err(Error::internal(format!(
                 "{}: the chunks of block {name} came from another process and were not stored",
-                self.target.display()
+                self.target
             ))),
         }
     }
 
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
+        let (array_docs, group) = self.metadata_documents()?;
+        if self.is_shared {
+            let objects: Vec<_> = array_docs
+                .into_iter()
+                .map(|(name, doc)| (format!("{}/{name}/zarr.json", self.base), Bytes::from(doc.to_string())))
+                .collect();
+            self.writer.put_batch(objects)?;
+            // Root zarr.json is written last so readers never see a half-committed group.
+            self.writer.put(&self.root_doc(), Bytes::from(group.to_string()))?;
+            let _ = self.writer.delete(&self.marker());
+            self.is_open = false;
+            return Ok(None);
+        }
+        let local = LocalBlobWriter::local_path(&self.target)?;
+        let staged = self
+            .staged
+            .as_ref()
+            .ok_or_else(|| Error::internal(format!("{}: local staging folder is not open", self.target)))?;
         let write = |to: PathBuf, document: Value| fs::write(to, document.to_string()).map_err(|e| self.failed(e));
-        for (name, info) in &self.arrays {
-            // An encoder has made it, unless the output has no block.
-            fs::create_dir_all(self.staged.join(name)).map_err(|e| self.failed(e))?;
-            write(self.staged.join(name).join("zarr.json"), info.document(LEVEL))?;
+        for (name, doc) in array_docs {
+            fs::create_dir_all(staged.join(&name)).map_err(|e| self.failed(e))?;
+            write(staged.join(&name).join("zarr.json"), doc)?;
         }
-        let mut attributes = Map::new();
-        for (name, values) in &self.keys {
-            attributes.insert(name.clone(), arrow_key_values_to_json(values)?);
-        }
-        let group = json!({"zarr_format": 3, "node_type": "group", "attributes": attributes});
-        write(self.staged.join("zarr.json"), group)?;
-        fs::rename(&self.staged, &self.target).map_err(|e| self.failed(e))?;
+        write(staged.join("zarr.json"), group)?;
+        fs::rename(staged, local).map_err(|e| self.failed(e))?;
         self.is_open = false;
         Ok(None)
     }
@@ -190,25 +313,76 @@ impl Sink for GroupWriter {
 impl Drop for GroupWriter {
     fn drop(&mut self) {
         if self.is_open {
-            // Nothing can be done about an error here, and what is left cannot be taken for the output.
-            let _ = fs::remove_dir_all(&self.staged);
+            if self.is_shared {
+                // Best-effort cleanup of uncommitted chunks and marker on the blob store.
+                let _ = self.writer.delete_prefix(&self.prefix());
+            } else if let Some(staged) = &self.staged {
+                let _ = fs::remove_dir_all(staged);
+            }
         }
     }
 }
 
-/// The encoder of the process that has the sink.
-struct Chunks {
+/// Primary encoder for shared blob stores (`s3://`): every process writes its compressed chunks directly to the
+/// target prefix via [`BlobWriter::put_batch`] and sends only an [`Encoded::Written`] receipt back to process 0.
+struct BlobChunks {
+    base: String,
+    writer: Arc<dyn BlobWriter>,
+    compress: Compress,
+}
+
+impl Encoder for BlobChunks {
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+        let mut objects = Vec::with_capacity(self.compress.arrays.len());
+        let mut written = 0u64;
+        let (name, cells) = self.compress.chunks(part, |path, bytes| {
+            written += bytes.len() as u64;
+            objects.push((format!("{}/{path}", self.base), Bytes::copy_from_slice(bytes)));
+            Ok(())
+        })?;
+        self.writer.put_batch(objects)?;
+        Ok(Encoded::Written { name, bytes: written, cells })
+    }
+
+    fn store(&mut self, part: Encoded) -> Result<Encoded> {
+        match part {
+            // Worker already uploaded the chunks directly to the shared blob store.
+            Encoded::Written { .. } => Ok(part),
+            // Fallback if a peer ever sends compressed chunks instead of writing directly.
+            Encoded::Files { name, files, cells } => {
+                if let Some((path, _)) = files.iter().find(|(path, _)| !stays_below(path)) {
+                    let message = format!("a chunk of block {name} from another process has the path {path:?}");
+                    return Err(Error::internal(format!("{message}, which does not lie below the output")));
+                }
+                let mut written = 0u64;
+                let mut objects = Vec::with_capacity(files.len());
+                for (path, bytes) in files {
+                    written += bytes.len() as u64;
+                    objects.push((format!("{}/{path}", self.base), bytes));
+                }
+                self.writer.put_batch(objects)?;
+                Ok(Encoded::Written { name, bytes: written, cells })
+            }
+            Encoded::Table(_) => {
+                Err(Error::internal("a Zarr group got a part from another process that is not compressed chunks"))
+            }
+        }
+    }
+}
+
+/// Secondary encoder for local paths on the process that owns the sink.
+struct LocalChunks {
     /// The staged folder.
     root: PathBuf,
     compress: Compress,
 }
 
-impl Encoder for Chunks {
+impl Encoder for LocalChunks {
     fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
         let (root, mut written) = (&self.root, 0);
         let (name, cells) = self.compress.chunks(part, |path, bytes| {
             written += bytes.len() as u64;
-            write(root, &path, bytes)
+            write_local(root, &path, bytes)
         })?;
         Ok(Encoded::Written { name, bytes: written, cells })
     }
@@ -224,14 +398,14 @@ impl Encoder for Chunks {
         }
         let mut written = 0;
         for (path, bytes) in &files {
-            write(&self.root, path, bytes)?;
+            write_local(&self.root, path, bytes)?;
             written += bytes.len() as u64;
         }
         Ok(Encoded::Written { name, bytes: written, cells })
     }
 }
 
-/// The encoder of a process that does not have the sink.
+/// Secondary encoder for local paths on a worker process without access to process 0's local disk.
 struct ChunksElsewhere {
     compress: Compress,
 }
@@ -255,7 +429,7 @@ impl Encoder for ChunksElsewhere {
 }
 
 /// Writes a chunk at `path` below `root`, and the folders above it that are not there yet.
-fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
+fn write_local(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let path = root.join(path);
     let failed = |e: io::Error| Error::io(format!("{}: {e}", path.display()));
     if let Some(folder) = path.parent() {
@@ -287,7 +461,7 @@ struct Compress {
 
 impl Compress {
     /// Compresses the block of `part` and calls `on_chunk` once per array, in the order of the arrays, with the path
-    /// of the chunk below the staged folder (`<array>/c/<name>`) and its bytes. Returns the name of the block, which
+    /// of the chunk below the output prefix (`<array>/c/<name>`) and its bytes. Returns the name of the block, which
     /// is its place in the arrays, and the number of its cells.
     ///
     /// The lease of the part is dropped when the last `on_chunk` has returned.

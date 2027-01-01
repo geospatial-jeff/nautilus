@@ -18,7 +18,6 @@
 //!
 //! A run on one process takes the same steps, with one range of parts.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
@@ -27,7 +26,9 @@ use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
 use nautilus_core::plan::{AggregateCall, Constant, Expr, Output, Plan, SinkCall};
-use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
+use nautilus_core::{
+    BlobWriter, BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted,
+};
 use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files, Summary};
@@ -97,7 +98,7 @@ impl Outline {
         }
         let Opened { source, verb, window, unused, files } = open(&node, &names::used(plan), constants, fetch, files)?;
         let names = Names::new(plan, constants, &*source, unused);
-        let planner = Planner { names, source: &*source, window };
+        let planner = Planner { names, source: &*source, window, writer: fetch.writer() };
         let grid = Arc::new(source.grid().clone());
 
         let drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -232,11 +233,17 @@ fn open(
 fn check_targets(plan: &Plan) -> Result<()> {
     let target = |output: &Output| match &output.sink {
         SinkCall::Collect => None,
-        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path } => Some(std::path::absolute(path)),
+        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path } => {
+            if path.contains("://") {
+                Some(Ok(path.trim_end_matches('/').to_string()))
+            } else {
+                Some(std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()))
+            }
+        }
     };
     let targets = plan.outputs.iter().filter_map(target).collect::<std::io::Result<Vec<_>>>()?;
     match targets.iter().enumerate().find(|(at, path)| targets[..*at].contains(path)) {
-        Some((_, path)) => Err(Error::invalid(format!("two outputs are written to {}", path.display()))),
+        Some((_, path)) => Err(Error::invalid(format!("two outputs are written to {path}"))),
         None => Ok(()),
     }
 }
@@ -283,6 +290,7 @@ struct Planner<'a> {
     names: Names<'a>,
     source: &'a dyn Source,
     window: Option<([u64; 2], [u64; 2])>,
+    writer: Arc<dyn BlobWriter>,
 }
 
 impl Planner<'_> {
@@ -459,7 +467,7 @@ impl Planner<'_> {
             SinkCall::Collect if has_cells => return per_cell("collect"),
             SinkCall::WriteParquet { .. } if has_cells => return per_cell("write_parquet"),
             SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
-            SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(Path::new(path)))),
+            SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(path, self.writer.clone()))),
             SinkCall::WriteZarr { path } => {
                 let mut dimensions = self.source.schema().dimensions.clone();
                 if !has_cells {
@@ -477,7 +485,8 @@ impl Planner<'_> {
                 }
                 let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
                 let writer = GroupWriter::new(
-                    Path::new(path),
+                    path,
+                    self.writer.clone(),
                     &reduction.group_keys,
                     reduction.groups,
                     &reduction.grid,

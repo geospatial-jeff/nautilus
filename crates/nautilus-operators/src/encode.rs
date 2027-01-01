@@ -44,11 +44,17 @@ impl Operator for RemoteEncode {
             return Err(Error::internal(format!("the encode stage got a part of output {output}, which has none")));
         };
         let Payload::Result(mut part) = payload else { return Err(unexpected("encode")) };
-        // The encoder drops the lease of the part it gets. This one has to last longer: the compressed bytes
-        // stay in this process until process 0 has taken them in.
+        // The encoder drops the lease of the part it gets. Keep it until process 0 takes in the payload, unless the
+        // encoder already wrote the chunks directly to a shared blob store and returns only a small receipt.
         let lease = std::mem::replace(&mut part.lease, Lease::none());
-        let encoded = Payload::Encoded(encoder.encode(part)?);
-        out.send_away(0, To::Any { stage: self.encode_stage }, output, encoded, lease)
+        let encoded = encoder.encode(part)?;
+        let lease = if matches!(encoded, Encoded::Written { .. }) {
+            drop(lease);
+            Lease::none()
+        } else {
+            lease
+        };
+        out.send_away(0, To::Any { stage: self.encode_stage }, output, Payload::Encoded(encoded), lease)
     }
 
     fn on_advance(&mut self, _: Rank, _: &dyn Out) -> Result<()> {

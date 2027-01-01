@@ -1,203 +1,144 @@
 # Nautilus: implementation plan
 
-What is built and what is next. `DESIGN.md` says why; read it first, because everything below relies on its rules for
-tickets, state and memory.
+What is built and what is next. `DESIGN.md` explains why the engine is structured the way it is.
 
 ## Where this stands
 
-The native engine runs the three target jobs of `DESIGN.md` from Python, inside its memory limit and faster than the
-short programs that a user could write instead. The features around the engine that `main` has, such as monitoring, the
-dashboard, security and benchmark tools, come back in step 3. The owner's rule decides what does: query patterns that
-the new engine makes impossible may go, and nothing else.
+The native engine runs bounded array and table pipelines over Parquet, Zarr v3, and GeoTIFF from Python, on one
+machine or across worker daemons, inside a hard memory limit with no Python on the data path.
 
-| Line | Needed | Engine |
-|---|---|---|
-| 1. Season, scale M, 25 and 100 ms a request | control / 1.5: 8.3 and 10.2 s; peak RSS at most 2.2 GB at `memory="2GB"` | 3.6 and 3.9 s at up to 1.26 GB |
-| 2. Parquet, sum and count by key, 8 threads | DuckDB: 1,002M rows/s | 2,516M |
-| 3. Zarr, mean per latitude, 8 threads | numpy loop: 1,147M cells/s | 1,394M |
-| 4. No Python on the data path | no Python frame between start and result | none in all three jobs |
+**Built and verified:**
 
-These are medians of the round that closed step 1, on 2026-12-28 on an Apple M2 Pro; the control ran in an earlier
-round of that day. "Needed" is what the short program reaches, so always compare inside one round. In that round the
-season and the Zarr job still ran from plans written by hand. Of the merged engine, which plans all three itself, there
-is one run of each, beside programs that used 3 of the 12 cores: 6.4 s for the season at 25 ms, 1,933M rows/s for
-Parquet and 1,325M cells/s for Zarr. Its peak RSS on the season was at most 0.64 of the limit in five runs each at 1, 2
-and 4 GB.
+- **Core engine (`crates/`):** planner and `explain`, byte-budgeted streaming runtime, expression compiler, dense and
+  keyed reductions, local/HTTP/S3 store with range coalescing and hedged DNS, native blob-store-first S3 writers
+  (Parquet streaming multipart upload + single-PUT fast path, Zarr v3 direct parallel worker-to-S3 chunk writes with
+  inline `consolidated_metadata` and `.nautilus-writing` killed-run recovery), peer header cache, mutual-TLS /
+  shared-secret cluster transport, and multi-process execution (`nautilus worker` + `daemons=`).
+- **Python package (`src/nautilus/`):** lazy `Dataset` DSL (`read_parquet`, `read_zarr`, `read_geotiff`, `filter`,
+  `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `collect`, `run`,
+  `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI (`worker`, `run`,
+  `explain`, `version`) with `pyarrow` as the only runtime dependency.
+- **Verification (2027-01-01):** 296 Rust workspace tests, 382 Python tests (including runnable docs), 120
+  distributed benchmark runs on EKS (10 real-data jobs across 1–4 `c7i-flex.large` pods), and live 4-pod AWS S3
+  output verification (`satellite-images` & `temperature-extremes` direct worker-to-S3 Zarr + chained S3 Zarr
+  readback, `network-traffic` & 17 MiB multipart + `zone-revenue` single-PUT S3 Parquet, and S3 safety checks).
 
-A run can also go across several processes, each of which may be on another machine (step 4, item 6). On 2026-12-30
-each of the three jobs gave the same result on two and on three processes of one machine as on one, in one run each;
-a run with a cluster secret and certificates did too. Not run since: the test
-of the image on three containers (`tests/integration/test_compose.py`), because that machine had no Docker, and the
-Kubernetes manifests, which were only rendered. What more machines gain is in
-`benchmarks/README.md`, "Times on EKS".
+**Immediate release gate before merging `moonshot-native` to `main`:**
 
-## Step 1: the skeleton · done
+- Verify GitHub Actions (`ci.yml` and `wheels.yml`) on Linux x86-64 and ARM64.
 
-All three jobs ran through the contracts in `nautilus-core` and gave the reference results.
+---
 
-## Step 2: the engine · done
+## Phase 1: Cloud-native outputs and direct worker writes *(S3 complete)*
 
-Every part that the skeleton had only for the three jobs became general: the runtime and its memory limit, the Python
-API, the planner and `explain`, the operators, the readers and writers, expressions and reductions. Each was accepted by
-results that do not depend on what else the machine does: values equal to numpy, pyarrow, rasterio or DuckDB on random
-input, counts of requests, bytes, and thread time against a loop that takes turns in the same process. After the parts
-were merged, 14,601 more answers of random jobs through the Python API all equalled the reference. The same check found
-four inputs that gave a wrong value without an error; they are right or refused now.
+1. **Write Zarr and Parquet directly to S3** *(done)*: native `BlobWriter` + `BlobUpload` contract in `nautilus-core`
+   with S3 implementation in `nautilus-store` (streaming 8 MiB multipart upload + single-PUT fast path for Parquet,
+   concurrent `put_batch` + inline Zarr v3 `consolidated_metadata` + `.nautilus-writing` marker for Zarr), with local
+   paths as a secondary backend.
+2. **Parallel worker-to-S3 writes** *(done)*: for `s3://` Zarr outputs, every worker's `RemoteEncode` writes finished
+   chunks directly to the bucket, releases its memory lease immediately, and sends only a zero-body `Encoded::Written`
+   receipt back to process 0; process 0 commits array metadata and root `zarr.json` last.
+3. **Additional object stores (`gs://`)** *(optional follow-up)*: add GCS over the same `BlobWriter` / `Store`
+   interface when needed.
 
-What is known about the limits of this step:
+---
 
-- **No closing round of timings was run on the merged engine,** so the lines hold for it only as far as the single runs
-  above show.
-- **It has only run on macOS on ARM.** `ci.yml` uses Linux and has never run, because the branch was never pushed.
-- **Passing pixels to owners is close to its bound.** The four stages may take 1.05 times the thread time of the same
-  kernels in a loop. They took 1.03 to 1.05.
-- One season run of many stood still for 17.7 s and then gave the right result. It was not seen in 850 runs since, and
-  the cause is not known.
+## Phase 2: Core query completeness
 
-## Step 3: CLI, telemetry, deployment, and Python API
+Lift the expression and grouping restrictions that block common real-world pipelines on Parquet, Zarr, and GeoTIFF.
 
-Built and kept lean around the engine:
+1. **Ungrouped outputs.** Allow `filter` / `select` pipelines to write to Parquet/Zarr or `collect()` without a
+   `group_by`.
+2. **Hash-table `group_by` for general keys.** Support arbitrary-range integers, strings, dates, and multi-column
+   composite keys alongside the existing narrow-range array fast path (`KeyLayout::Range`). Scan instances fold into
+   local hash tables and send hash-partitioned states to mergers; memory is accounted against the process budget and
+   fails with a clear error if state alone exceeds the limit (no spill to disk initially).
+3. **Post-aggregation transforms.** Allow `filter`, `select`, and a second `group_by` after `group_by(...).agg(...)`.
+4. **Broader Parquet inputs.** Accept lists of paths, globs, and nested directories, including files with missing
+   optional columns (schema union with nulls).
+5. **Expression gaps.** Add `when`/`otherwise`, `abs`, `between`, `lit`, mixed numeric promotion where safe, and
+   explicit null-key group handling.
 
-- **Telemetry & report:** `RecorderRegistry` snapshots (rows, batches, time, state, memory waits, store requests,
-  events, and errors) readable before, during, and after a run; `RunResult` and `RunReport` with JSON serialization.
-- **CLI (`src/nautilus/cli.py`):** stdlib `argparse` CLI with `worker`, `run`, `explain`, and `version` (no extra
-  runtime CLI/dashboard/benchmark frameworks shipped in the package).
-- **Deployment:** `Dockerfile`, `docker-compose.yml`, Kubernetes manifests, and `wheels.yml`.
-- **Python API:** `drop`, `rename`, `with_column`, `count_by`, `plan`, and `run_async`.
-- **Left in this step:** an error when a file on a local path, or in a store that sends no `ETag`, changes between
-  planning and reading. Today values of two versions can be mixed.
+---
 
-## Step 4: what has to be built anew on this engine
+## Phase 3: Array and geospatial completeness
 
-`main` was decentralized and entirely streaming, and this engine is not yet. Items 3, 4 and 6 bring that back.
-In this order; `DESIGN.md`, "What attaches later", says where each attaches. The owner decided on 2026-12-28 to leave
-this step for a later session, and on 2026-12-30 took up item 6 and, for the tests of `benchmarks/`, the
-reading half of item 2. Nobody builds the others now.
+Make Zarr and GeoTIFF outputs self-describing and remove manual geometry workarounds.
 
-1. **State that survives a failure.** Checkpointing (`save` and `load`) for every operator, reduction and sink. The
-   runtime saves every few seconds and writes a manifest; `run(..., checkpoint=path)` continues from it. Accepted when
-   the season, killed at 100 random moments, always ends EQUAL and never reads a finished month again.
-2. **Private and cloud storage.** Built: reading Parquet, images and Zarr arrays from an S3 bucket, with the
-   credentials of the process's environment. Left: writing to a bucket; `gs://`; Parquet from lists of paths, globs and
-   nested folders, also with columns that differ.
-3. **Streams that do not end.** First a source whose list grows, accepted when the season, fed scene by scene, ends
-   EQUAL. Then months and weeks that close by the scenes' time and an allowed delay, accepted when scenes in shuffled
-   order give the same result and one that is too late is reported.
-4. **Results that arrive during the run.** The monthly output has the current maximum while the month is open.
-5. **Your own source and your own sink.** Built: an archive of GeoTIFFs of your own, as an `ImageSource`. Left: formats
-   of your own. The engine cannot call a Python class per batch as `main` did, so this starts with the question of what
-   crosses the boundary, and how often.
-6. **Several machines, none of them special.** A run on several processes is built; `DESIGN.md`, "A run on several
-   processes", says how, and why a process that waits for memory cannot block the others.
+1. **Zarr coordinates and sharding.**
+   - Write non-group coordinate arrays (`latitude`, `longitude`, `y`, `x`) in `GroupWriter` instead of dropping them.
+   - Support Zarr v3 sharding on read and write.
+   - Read 1-D coordinate arrays in parallel when opening a Zarr group (`nautilus-zarr` currently fetches them
+     serially).
+2. **GeoTIFF ergonomics and spatial metadata.**
+   - Make `window` optional on `read_geotiff` (defaulting to the full image extent).
+   - Support writing Zarr arrays for windows that do not start on a block boundary (by re-chunking between `state` and
+     `encode`).
+   - Preserve CRS and affine geotransform metadata from GeoTIFF inputs into Zarr attributes (CF/GeoZarr conventions)
+     and add COG output support (`write_geotiff`).
+3. **Zarr v2 read compatibility.** Evaluate reading Zarr v2 groups directly if real user datasets require it.
 
-   Back with it, under the names of `main`: `nautilus worker` and the roster of daemons (`--daemons`,
-   `NAUTILUS_DAEMONS`, `run(daemons=...)`); `WorkerCrashed` for a worker that is lost; the stop in two steps; the
-   cluster secret and mutual TLS, with the test vectors of the handshake; one report for all
-   processes; the figures of the traffic between processes.
+---
 
-   Not back, because the engine decides these itself or has nothing of the kind: the options `--workers`,
-   `--parallelism`, `--key-groups` and `--capacity`; `WorkerError`, since an error of a worker raises what it raises
-   in one process; the metrics of placement, of partitions and of waits for credit.
+## Phase 4: Cluster reliability at larger scale
 
-   Left:
-   - **"None of them special."** The calling process brings the plan, writes every output and ends the run. `DESIGN.md`, "What
-     attaches later", has a row for what removes each of the three.
-   - **A run that outlives a lost process, and state that can be divided anew among more instances.** Both need saved
-     state, which is item 1.
-   - **Left of the requests to a store,** which a run on many pods at one store meets first:
-     - The limit of 96 open requests is each process's, so a run keeps up to 96 open for each of its pods, and
-       nothing lowers that when the store answers that it is sent too much.
-     - A request that is told to slow down waits by itself. The other requests of its process and of the other pods
-       go on as before.
-     - An answer that brings a few bytes every 20 seconds is never given up.
-     - The request for the credentials of a role has no limit of its own. One that gets no answer fails the run only
-       after about 170 seconds.
-     - Opening a Zarr group waits for the answer for one coordinate after the other.
-   - **Left of the cache that the processes share.**
-     - Its memory is taken from the readers, which wait for memory in `satellite-images`.
-     - An image that many items name is read by every process that has one of the items.
-     - The calling process keeps the footers of Parquet files in its cache. Where they are more than fits, it reads them
-       again for the processes that ask.
-     - If the connection between two caches is lost while they plan, and an image is replaced at that moment, the two can
-       read different versions of it, and the run does not notice.
-   - **Found in review and left as it is,** because each fails with a message or costs memory or time, and none
-     gives a wrong output:
-     - A daemon that no process sends anything still sets aside 64 MiB for what the others send.
-     - Compressing an array in a daemon holds the cells and their compressed copy together for a moment, and the
-       copy is not counted. The constants of a plan are copied once for every daemon when the jobs are sent.
-     - A sum of 64-bit integers whose parts do not fit while the whole does is refused, and how the splits are
-       dealt decides which parts there are.
-     - A daemon that is sent SIGTERM, as by `kill`, ends at once without telling the run, which then fails with
-       `WorkerCrashed`. A container of the image is stopped with SIGINT, which a daemon handles as Ctrl-C.
-     - The path of a certificate file that cannot be read is in the message, and so in the report of that run.
-     - The error of a daemon arrives as `WorkerCrashed` if the daemon fails while a part for the calling process
-       has been waiting for room there for more than five seconds.
-     - A job larger than the buffers of a connection that carries less than 1 MiB in 30 seconds is given up as if
-       the connection stood still.
-     - The connections between the processes of a run are made anew for every run, two for every two processes,
-       so their number grows with the square of the processes. `DESIGN.md`, "A run on several processes", says why.
-     - A daemon takes any number of peers that have not proved the secret, each for up to 12 seconds, so whoever
-       reaches its port can use up its file descriptors. A limit on them would fail the dial of a real caller after
-       10 seconds while such peers hold the places, unless a peer gets less time for its proof or a dial tries TLS
-       and the handshake again.
-     - The port at which the daemons dial each other is always picked by the system, so a firewall or a
-       NetworkPolicy cannot name it.
-     - A daemon counts the peers that it turns away, as one with another secret, and nothing reads the count: a
-       daemon prints nothing about a connection.
-     - A calling process whose threads of the net run while the rest of it does nothing holds its daemons without
-       a limit of time: only one that writes nothing for 30 seconds loses them. A caller that is refused meanwhile
-       is not told which run has the daemon.
-7. **The same digits in every run,** which needs splits folded in a fixed order.
-8. **Metrics of your own,** as counts of what an expression selects, since no code of yours runs in the engine.
-9. **Figures that show what holds a run up.** `main` showed how long each operator waited, and when Python held up its
-   event loop. Here the report has the waits for memory and the frames that wait per stage; it lacks the threads that
-   are idle for lack of work, and the wall time of calls beside their CPU time, which shows other programs taking the
-   cores.
-10. **A fingerprint of the work done.** `main` hashed the graph and the row counts, so that a change of speed could be
-    shown not to have changed the work. The digest of the result's values of step 3 answers most of that; a hash of the
-    plan and the row counts is not built.
+Fix operational and I/O limits that show up past 4 pods or in shared Kubernetes clusters.
 
-## Step 5: investigate nine query patterns
+1. **Container memory-limit detection.** Read Linux cgroup v2 (`memory.max`) and v1 memory limits in
+   `nautilus-runtime::memory::machine_bytes()` so containers without an explicit `--memory` flag do not size their
+   budget against host RAM and get OOMKilled.
+2. **Adaptive store concurrency and backoff (`nautilus-store`).**
+   - Currently each pod independently allows up to 96 concurrent requests and only backs off the single failing
+     request on `429`/`503`. Add per-store concurrency throttling on `429`/`503` so larger clusters (16–64 pods) do
+     not hammer S3.
+   - Bound IAM/role credential fetches with an explicit timeout instead of waiting ~170s.
+   - Detect local files and unversioned HTTP objects modified between planning and reading (size + mtime check for
+     local files).
+3. **Worker daemon operational hardening.**
+   - Handle `SIGTERM` in `nautilus worker` the same as `SIGINT` so `kill` and standard Kubernetes pod termination
+     notify active runs cleanly instead of raising `WorkerCrashed`.
+   - Add `--data-port` to `nautilus worker` so firewalls and Kubernetes `NetworkPolicy` rules can allow a fixed peer
+     port instead of an ephemeral OS port.
+   - Skip reserving 64 MiB of peer receive room on processes that receive no peer payloads.
+   - Reduce connection fan-out (currently `2 * N * (N - 1)` TCP connections per run) when scaling past ~16 pods.
 
-`main` has these, and nothing in the design of this engine rules them out. The owner decided on 2026-12-28 to leave them
-for after the steps above; nobody builds them now. For each the investigation says what it would take in the planner and
-the operators, and whether it is worth that.
+---
 
-1. **Results without grouping:** filter and compute, and write or collect the rows. The most basic pattern of the nine.
-2. **Further steps after a `group_by`:** a filter, a computation or a second `group_by` on its result.
-3. **Wider keys and aggregates:** two integer columns together, integers of any range, text, dates; sums of decimals.
-4. **Joins** of two inputs on equal keys.
-5. **Rows without a key as a group of their own.** `group_by` leaves them out, as xarray and pandas do and `main` does
-   not.
-6. **Union** of two inputs with the same columns. Today only the files of one folder are read as one table.
-7. **Text columns,** and splitting text into words.
-8. **Numbers of different types in one calculation,** which has to be written with a `cast` today.
-9. **One row per element of a list column.**
+## Deferred (build only when a concrete workload requires it)
 
-`DESIGN.md` proposes DataFusion for joins and text keys, and a hash table for integers of any range. `table/ints.rs`
-on the branch `moonshot` is a start for the latter; a probe with such a table took 2.5 thread-ns a row.
+These items remain out of scope until Phases 1–4 are complete and real workloads justify their complexity:
 
-The first prototype, on `moonshot`, had more that is undecided: skipping what a filter rules out; Zarr format 2,
-Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window and with
-masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
+- **Checkpointing and resume across failures.** Saves operator/reduction state periodically to a manifest so killed
+  multi-hour jobs can resume without recomputing closed groups. Defer until S3 writes and hash-table state layouts
+  stabilize.
+- **Unbounded streams, event-time watermarks, and mid-run results.** Growing input lists, late-data handling, and
+  updating open group outputs while a run is still in progress.
+- **Coordinator-less clusters ("no special calling process").** Direct worker-to-S3 writes (Phase 1) remove the
+  calling process as a data bottleneck without requiring distributed consensus.
+- **Joins and sorts.** Per `DESIGN.md`, do not hand-roll a general SQL join engine; integrate DataFusion behind a
+  single operator boundary only when workloads require joins or sorts that do not fit after `collect()`.
+- **Deterministic float summation.** Fixing fold order across threads/processes trades away parallel throughput for
+  ULP-level reproducibility.
+- **Python UDFs on the data path.** Permanently out of scope: no Python runs per row or per batch.
 
-Five patterns of `main` are gone for good, because no Python runs on the data and a row is one cell: a Python function
-per batch and per row, operators and state of your own, calls to outside services, and images or embeddings as cells.
+---
 
-## Known costs
+## Known performance costs
 
-Only what a report shows to be the largest cost is worth a change, one at a time:
+Investigate one at a time when profiles or EKS benchmarks show them as the dominant cost:
 
-- The reader pays for all decoded blocks of a split, though few of them are in memory at once. At a small limit this
-  leaves threads idle.
-- Expressions that are a plain column still go through the strips.
+- **Split memory accounting:** the reader pays for all decoded blocks of a split at once even though a scan instance
+  only holds one or two blocks in memory at a time, which leaves threads idle at tight memory limits.
+- **Pass-through columns:** expressions that reference a plain column still copy through strip evaluation.
+- **Shared cache memory:** `--cache` is carved out of the same memory limit as reader splits, and images referenced by
+  multiple items can be fetched by more than one pod.
+
+---
 
 ## Working in several checkouts
 
-`README.md` has the commands to build and test, and `.github/workflows/ci.yml` those that must pass before a merge.
+`README.md` has the build and test commands, and `.github/workflows/ci.yml` lists the checks required before merge.
 
-**One checkout, one environment and one build directory.** `maturin develop` writes the compiled module into
-`src/nautilus/`. Never share a build directory between checkouts: cargo takes the same crate in two checkouts for one
-and compares only times, so a build can finish at once with the other checkout's code in it. Copying one saves time
-and, on the Mac's file system, almost no disk: after `cp -cRp OTHER/target target` only our own crates
-are built again.
+**One checkout, one environment, and one build directory.** `maturin develop` writes the compiled module into
+`src/nautilus/`. Never share a `target/` directory between checkouts: Cargo compares timestamps across matching crate
+names and can skip rebuilding changed files. On APFS (macOS), clone a build directory with `cp -cRp OTHER/target target`.

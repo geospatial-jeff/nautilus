@@ -43,8 +43,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Transform** — A `filter` or a `select`: it computes from the columns of a cell and needs no other
   cell. The transforms of all outputs are compiled into one `Program`, which the scan runs.
 - **Sink** — The end of the graph: it consumes the result of one output (`Sink`; for `write_parquet`,
-  `write_zarr` and `collect`). It writes under another name and makes the output visible in one step at
-  the end, so an incomplete output cannot be opened.
+  `write_zarr` and `collect`). It publishes the output atomically at commit (completing a multipart upload,
+  writing root `zarr.json` last, or renaming a staged local path), so an incomplete output cannot be opened.
 - **Stage** — One of the steps that the engine divides every run into (`Stage`). **scan** decodes,
   filters and computes, and folds state that is small; **state** folds what the scan sends or merges what
   it folded; **encode** compresses; **sink** writes. A run on several processes has a fifth between state

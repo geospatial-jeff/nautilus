@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use common::{Disk, assert_equal, names, python, read_all, splits};
-use nautilus_core::{Encoded, ErrorKind, Lease, ResultData, ResultPart, Sink, Source, Wanted};
+use nautilus_core::{Encoded, ErrorKind, Lease, LocalBlobWriter, ResultData, ResultPart, Sink, Source, Wanted};
 use nautilus_parquet::{FileWriter, Files};
 use serde_json::{Value, json};
 
@@ -135,7 +135,7 @@ fn pyarrow_reads_what_is_written() {
     // Parts of any size, and a result without rows, which arrives as one part.
     for (at, sizes) in [vec![3, 0, 5], vec![0]].into_iter().enumerate() {
         let target = folder.path().join(format!("{at}.parquet"));
-        let mut writer = FileWriter::new(&target);
+        let mut writer = FileWriter::new(target.display().to_string(), LocalBlobWriter::arc());
         writer.open().unwrap();
         let (mut months, mut keys, mut means) = (vec![], vec![], vec![]);
         for (number, &rows) in sizes.iter().enumerate() {
@@ -162,15 +162,21 @@ fn pyarrow_reads_what_is_written() {
 fn a_sink_replaces_nothing_and_leaves_nothing() {
     let folder = tempfile::tempdir().unwrap();
     let target = folder.path().join("out.parquet");
-    let mut writer = FileWriter::new(&target);
+    let mut writer = FileWriter::new(target.display().to_string(), LocalBlobWriter::arc());
     writer.open().unwrap();
     writer.add(Encoded::Table(RecordBatch::new_empty(Arc::new(Schema::empty())))).unwrap();
     drop(writer);
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 
     std::fs::write(&target, "mine").unwrap();
-    assert!(FileWriter::new(&target).open().unwrap_err().message.contains("exists already"));
+    assert!(
+        FileWriter::new(target.display().to_string(), LocalBlobWriter::arc())
+            .open()
+            .unwrap_err()
+            .message
+            .contains("exists already")
+    );
     assert_eq!(std::fs::read(&target).unwrap(), b"mine");
-    let error = FileWriter::new("s3://bucket/out.parquet".as_ref()).open().unwrap_err();
+    let error = FileWriter::new("http://example.com/out.parquet", LocalBlobWriter::arc()).open().unwrap_err();
     assert!(error.message.contains("only local files"), "{error}");
 }

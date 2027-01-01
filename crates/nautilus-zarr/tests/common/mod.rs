@@ -91,7 +91,7 @@ pub fn splits(source: &dyn Source, wanted: &Wanted) -> Result<Vec<Split>> {
 
 /// Fetches and decodes all splits and puts the cells where they belong. Checks on the way what a decoder promises:
 /// every cell once, no mask for a column whose schema has none, and no read larger than was paid for.
-pub fn read_all(source: &dyn Source, disk: &Disk, columns: &[String]) -> Result<Vec<Whole>> {
+pub fn read_all(source: &dyn Source, disk: &dyn Fetch, columns: &[String]) -> Result<Vec<Whole>> {
     let wanted = Wanted { columns: columns.to_vec() };
     let window = source.grid().window();
     let cells = window.iter().product::<u64>() as usize;
@@ -150,7 +150,7 @@ pub fn read_all(source: &dyn Source, disk: &Disk, columns: &[String]) -> Result<
 }
 
 /// The bytes of a split, as the runtime hands them to a decoder.
-pub fn fetch(disk: &Disk, split: &Split) -> Result<Vec<Bytes>> {
+pub fn fetch(disk: &dyn Fetch, split: &Split) -> Result<Vec<Bytes>> {
     let bytes = disk.read(&split.reads)?;
     for (read, bytes) in split.reads.iter().zip(&bytes) {
         assert!(bytes.len() as u64 <= read.size, "{read:?} brought {} bytes", bytes.len());

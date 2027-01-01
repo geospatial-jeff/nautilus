@@ -220,16 +220,18 @@ class Dataset:
         return Grouped(self, keys)
 
     def write_parquet(self, path: str | os.PathLike[str]) -> Output:
-        """Write the rows to one local Parquet file, which must not exist yet.
+        """Write the rows to one Parquet file (``s3://bucket/key.parquet`` or a local path), which must not exist yet.
 
         Nothing happens before ``run``. The rows are those of ``collect``, with the same limits.
         """
         return Output(self, {"write_parquet": {"path": os.fspath(path)}})
 
     def write_zarr(self, path: str | os.PathLike[str]) -> Output:
-        """Write a local Zarr group, which must not exist yet, with one array per aggregate.
+        """Write a Zarr v3 group (``s3://bucket/prefix.zarr`` or a local path), which must not exist yet, with one
+        array per aggregate and inline consolidated metadata.
 
-        Nothing happens before ``run``.
+        Nothing happens before ``run``. For ``s3://`` targets in a multi-process run, every worker writes its finished
+        chunks directly to the bucket and the calling process commits the metadata last.
 
         The keys must hold every dimension of the source except the one along which it is read, such as the time of a
         Zarr array. Further keys, as month in ``group_by("month", "y", "x")``, make one more dimension in front, with a

@@ -284,11 +284,12 @@ while it has room. So a receiver that is behind slows the reader of the sender a
 payload in needs threads and room of the receiver and nothing of another process, so the wait of that reader always
 ends.
 
-**All sinks are in the calling process.** One place must make an output visible, a local path exists only where the
-call was made, and `collect` returns its table there. The other processes compress the parts they finish and send
-them; the calling process writes them. The price is that every byte of the results passes through one process. For
-the tables and arrays of groups that the target jobs write this is little beside the input. For an array as large as
-its input it is the limit of scaling out, and "What attaches later" says how it goes away.
+**All sinks are in the calling process, and shared blob-store Zarr outputs are written directly by every process.** One
+place must make an output visible, a local path exists only where the call was made, and `collect` returns its table
+there. For an `s3://` Zarr output, every process compresses its finished blocks and writes the chunks directly to the
+bucket, sending only a short receipt back to the calling process; the calling process writes the array metadata and the
+root `zarr.json` last. For local outputs and Parquet files, other processes send their encoded parts to the calling
+process to write.
 
 **A run fails as a whole.** The first error of any process, a connection that is lost and a request to stop in the
 calling process end the run everywhere, and nothing of its outputs appears, because the sinks commit only after every
@@ -413,10 +414,19 @@ plan is made, so no Python runs during a run and none is needed on a daemon.
 
 ## Outputs appear complete or not at all
 
-A sink writes under a staged name beside the target and renames it at the end. Without this a killed run leaves a file
-that looks finished. An output that exists already is refused and not replaced.
+An output is written directly to a blob store (`s3://`) or, as a secondary backend, to a local path. Nothing becomes
+visible at the target until commit, and an output that exists already is refused and not replaced:
 
-Each output has a rename of its own, so the outputs of one run do not appear together. A request to stop that comes when
+- **Parquet on a blob store** streams through a multipart upload (with a single atomic PUT for files under 8 MiB) and
+  appears only when the upload completes; an aborted or dropped upload leaves no object.
+- **Zarr on a blob store** writes a `.nautilus-writing` marker at open, writes compressed chunks directly to their keys
+  from every participating process, writes each array's `zarr.json` and then the root `zarr.json` (with inline Zarr v3
+  `consolidated_metadata`) last at commit, and removes the marker. On a failed run the prefix is cleaned up; if the
+  process is killed, the next run recognizes the `.nautilus-writing` marker without a root `zarr.json` and removes the
+  leftover objects, while refusing prefixes that contain unrelated objects.
+- **Local outputs** write under a `.partial` name beside the target and rename atomically at commit.
+
+Each output commits on its own, so the outputs of one run do not appear together. A request to stop that comes when
 the sinks are already committing has no effect, because it would leave a part of the outputs: the run goes to its end,
 all outputs are there, and Python still raises `KeyboardInterrupt`. If a sink fails while it commits, or the process is
 killed, what another sink has committed stays. Avoiding that would take a commit in two steps.
@@ -508,9 +518,8 @@ now.
 | **Event time** | For a list, the planner computes the rank at which a group closes. For arriving data the source declares it: once it has seen a time later than the group's end plus the allowed delay, the group closes at the current rank. A scene that comes later is counted and reported, not dropped silently |
 | **Results kept up to date** | On an advance an owner may also send the current value of a group that is still open, to a sink that replaces what it wrote before |
 | **More instances or processes after a restart** | State is saved per group and per block or range of key hashes, not per instance or process, so it can be dealt out again. The hash must then be the same in every version |
-| **Outputs that every process writes** | To a store that all processes reach, each writes the chunks it finishes, and the sink in the calling process writes only the metadata, last. Nothing of the results then passes through one process. It needs writing to object storage, which one process cannot do yet either |
 | **A run that outlives a lost process** | A resume from the last checkpoint, with the splits dealt anew among the processes that are left. Among several processes a checkpoint needs a moment at which nothing is under way in any of them and nothing is in line between them, on which all have to agree; that is not designed |
-| **No process that the others need** | With outputs that every process writes and a run that outlives a lost process, the calling process is left with the plan and the word that ends the run. Whether another process may take those over is open |
+| **No process that the others need** | With direct worker writes to object storage and a run that outlives a lost process, the calling process is left with the plan and the word that ends the run. Whether another process may take those over is open |
 
 ## Known limits
 
@@ -521,8 +530,9 @@ now.
   resident, against 3.6 s at 2 GB.
 - Splits are folded in no fixed order, so sums of floats can differ in the last digits from run to run, and between a
   run on one process and on several.
-- In a run on several processes every process must reach the inputs under the same address, every result passes
-  through the calling process, and a daemon serves one run at a time.
+- In a run on several processes every process must reach the inputs under the same address, local outputs and Parquet
+  files pass through the calling process (while `s3://` Zarr chunks are written directly by every process), and a
+  daemon serves one run at a time.
 - One thread writes a Parquet output, its compression included. That is enough for tables of groups, not for large ones.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.

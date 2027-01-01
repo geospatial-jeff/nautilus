@@ -1,12 +1,15 @@
 //! Reading a format: what a dataset holds, how it divides into blocks, and how bytes become cells.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use bytes::Bytes;
 
-use crate::{BlockId, Chunk, Error, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted};
+use crate::{
+    BlobWriter, BlockId, Chunk, Error, LocalBlobWriter, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted,
+};
 
 /// Along what a column changes. The planner chooses the layout of a reduction's state by it.
 #[derive(Clone, Debug)]
@@ -137,6 +140,11 @@ pub trait Fetch: Send + Sync {
     /// a store cannot list, as the default says for all addresses.
     fn folders(&self, address: &str) -> Result<Vec<String>> {
         Err(Error::unsupported(format!("{address}: cannot be listed")))
+    }
+    /// Returns the blob writer associated with this store for writing outputs.
+    /// Defaults to [`LocalBlobWriter`] for local-only test fakes.
+    fn writer(&self) -> Arc<dyn BlobWriter> {
+        LocalBlobWriter::arc()
     }
 }
 

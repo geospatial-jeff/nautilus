@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow::array::{Float64Array, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
-use nautilus_core::{Encoded, ErrorKind, Lease, ResultData, ResultPart, Shape, Sink};
+use nautilus_core::{Encoded, ErrorKind, Lease, LocalBlobWriter, ResultData, ResultPart, Shape, Sink};
 use nautilus_parquet::FileWriter;
 
 /// Rows with the keys from `first` on. Every third mean is missing.
@@ -26,11 +26,14 @@ fn part(first: i64, rows: i64) -> ResultPart {
 fn tables_of_another_process_are_written_as_those_that_are_encoded_here() {
     let folder = tempfile::tempdir().unwrap();
     let (here_target, there_target) = (folder.path().join("here.parquet"), folder.path().join("there.parquet"));
-    let (mut here, mut there) = (FileWriter::new(&here_target), FileWriter::new(&there_target));
+    let (mut here, mut there) = (
+        FileWriter::new(here_target.display().to_string(), LocalBlobWriter::arc()),
+        FileWriter::new(there_target.display().to_string(), LocalBlobWriter::arc()),
+    );
     here.open().unwrap();
     there.open().unwrap();
     // The sink as another process has it: never opened.
-    let unopened = FileWriter::new(&there_target);
+    let unopened = FileWriter::new(there_target.display().to_string(), LocalBlobWriter::arc());
     let (mut encoder, mut storer) = (here.encoder().unwrap(), there.encoder().unwrap());
     let mut elsewhere = unopened.encoder_elsewhere().unwrap();
     // Parts of any size, one of them without rows.
@@ -50,7 +53,7 @@ fn tables_of_another_process_are_written_as_those_that_are_encoded_here() {
 #[test]
 fn an_encoder_elsewhere_needs_no_open_sink_and_touches_no_file() {
     let folder = tempfile::tempdir().unwrap();
-    let writer = FileWriter::new(&folder.path().join("out.parquet"));
+    let writer = FileWriter::new(folder.path().join("out.parquet").display().to_string(), LocalBlobWriter::arc());
     let mut elsewhere = writer.encoder_elsewhere().unwrap();
     let encoded = elsewhere.encode(part(0, 4)).unwrap();
     assert!(matches!(&encoded, Encoded::Table(found) if *found == table(0, 4)), "{encoded:?}");

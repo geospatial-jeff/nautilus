@@ -34,6 +34,7 @@ mod local;
 mod remote;
 #[cfg(test)]
 mod tests;
+mod write;
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -41,12 +42,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use nautilus_core::telemetry::StoreRecorder;
-use nautilus_core::{Error, ReadRange, Result, lock};
+use nautilus_core::{BlobWriter, Error, ReadRange, Result, lock};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 
 use client::is_s3;
 use remote::{CLOSING, FIRST_WAIT, Open, PATIENCE, Remote};
+use write::StoreWriter;
 
 pub use coalesce::{JOIN_GAP, requests};
 
@@ -190,6 +192,11 @@ impl Store {
     /// The names, not the paths, of the folders directly under a local directory, sorted.
     pub fn folders(&self, address: &str) -> Result<Vec<String>> {
         local::folders_local(address)
+    }
+
+    /// Returns a [`BlobWriter`] backed by this store's S3 client pool (and local paths as a secondary backend).
+    pub fn writer(&self) -> Arc<dyn BlobWriter> {
+        Arc::new(StoreWriter::new(self.remote.clone()))
     }
 }
 

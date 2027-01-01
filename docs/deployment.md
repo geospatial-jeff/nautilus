@@ -40,9 +40,14 @@ is left to compute with.
 
 ## Inputs and outputs
 
-Every input can be in an S3 bucket, under addresses such as `s3://bucket/folder`. Images and Zarr arrays can also be in
-any other store that serves them over HTTP without signed addresses. Outputs are local files, so in a container write
-them to a mounted volume.
+Every input and output can be in an S3 bucket, under addresses such as `s3://bucket/folder`, or on the local
+filesystem. Images and Zarr arrays can also be read from any other store that serves them over HTTP without signed
+addresses. For `s3://` Zarr outputs in a multi-process run, every worker writes its finished chunks directly to the
+bucket and the calling process commits the Zarr metadata last; local outputs are written on the calling machine.
+
+Writing to S3 requires `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, and `s3:AbortMultipartUpload` (and optionally
+`s3:DeleteObject` to remove the `.nautilus-writing` marker after Zarr commit and to clean up partial prefixes from
+aborted or killed Zarr runs).
 
 How a bucket is reached is not in its address. Each process takes it from its own environment, in the variables that
 the AWS tools use:

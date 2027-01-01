@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Disk, Random, killed_after, read_all, step, target_of_child};
-use nautilus_core::{Axis, BlockGrid, Column, Lease, Result, ResultData, ResultPart, Sink, ValueType, Values};
+use nautilus_core::{
+    Axis, BlockGrid, Column, Lease, LocalBlobWriter, Result, ResultData, ResultPart, Sink, ValueType, Values,
+};
 use nautilus_zarr::{Group, GroupWriter};
 
 const BLOCKS: u32 = 12;
@@ -19,7 +21,8 @@ fn write(target: &Path, step: fn()) -> Result<()> {
     let grid = Arc::new(BlockGrid { axes: vec![axis.clone(), axis], item_axis: None });
     let names = ["y".to_string(), "x".to_string()];
     let arrays = [("a".to_string(), ValueType::Float32), ("b".to_string(), ValueType::Float32)];
-    let mut writer = GroupWriter::new(target, &[], 1, &grid, &names, &arrays)?;
+    let mut writer =
+        GroupWriter::new(target.display().to_string(), LocalBlobWriter::arc(), &[], 1, &grid, &names, &arrays)?;
     writer.open()?;
     step();
     let mut encoder = writer.encoder()?;

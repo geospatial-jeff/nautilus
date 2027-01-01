@@ -605,3 +605,52 @@ fn folders_are_named_without_files() {
     assert!(store.folders(&format!("{here}/src")).unwrap().is_empty());
     assert!(store.folders("/no/such/folder").is_err() && store.folders("http://h/a").is_err());
 }
+
+#[test]
+fn store_writer_validates_schemes_and_supports_local_operations() {
+    let store = Store::new(4);
+    let writer = store.writer();
+
+    assert!(writer.is_shared("s3://bucket/out.zarr"));
+    assert!(!writer.is_shared("/tmp/out.zarr"));
+    assert!(!writer.is_shared("file:///tmp/out.zarr"));
+
+    assert!(writer.check_writable("s3://bucket/key.parquet").is_ok());
+    assert!(writer.check_writable("/tmp/out.parquet").is_ok());
+    assert!(writer.check_writable("file:///tmp/out.parquet").is_ok());
+    assert!(writer.check_writable("s3://bucket").is_err());
+    assert!(writer.check_writable("s3://bucket/").is_err());
+    assert!(writer.check_writable("http://example.com/out.parquet").is_err());
+    assert!(writer.check_writable("https://example.com/out.parquet").is_err());
+
+    let dir = std::env::temp_dir().join(format!("nautilus-store-writer-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = dir.join("nested/object.bin");
+    let uri = target.display().to_string();
+    let prefix = format!("{}/", dir.join("nested").display());
+
+    assert!(!writer.exists(&uri).unwrap());
+    assert!(!writer.has_prefix(&prefix).unwrap());
+
+    writer.put(&uri, Bytes::from_static(b"hello blob")).unwrap();
+    assert!(writer.exists(&uri).unwrap());
+    assert!(writer.has_prefix(&prefix).unwrap());
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello blob");
+
+    let stream_target = dir.join("nested/stream.bin");
+    let stream_uri = stream_target.display().to_string();
+    let mut upload = writer.start_upload(&stream_uri).unwrap();
+    std::io::Write::write_all(&mut *upload, b"streamed ").unwrap();
+    std::io::Write::write_all(&mut *upload, b"content").unwrap();
+    assert!(!writer.exists(&stream_uri).unwrap());
+    assert_eq!(upload.finish().unwrap(), 16);
+    assert_eq!(std::fs::read(&stream_target).unwrap(), b"streamed content");
+
+    writer.delete(&uri).unwrap();
+    assert!(!writer.exists(&uri).unwrap());
+    writer.delete(&uri).unwrap(); // Deleting absent object succeeds.
+
+    writer.delete_prefix(&prefix).unwrap();
+    assert!(!writer.has_prefix(&prefix).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use common::{Disk, Random, killed_after, read_all, step, target_of_child};
-use nautilus_core::{Encoded, Result, Sink, Source, Values};
+use nautilus_core::{Encoded, LocalBlobWriter, Result, Sink, Source, Values};
 use nautilus_parquet::{FileWriter, Files};
 
 const PARTS: i64 = 60;
@@ -18,7 +18,7 @@ const ROWS: i64 = 40_000;
 
 /// Writes the numbers from 0 on.
 fn write(target: &Path, step: fn()) -> Result<()> {
-    let mut writer = FileWriter::new(target);
+    let mut writer = FileWriter::new(target.display().to_string(), LocalBlobWriter::arc());
     writer.open()?;
     step();
     for part in 0..PARTS {
