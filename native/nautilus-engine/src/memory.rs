@@ -47,6 +47,12 @@ pub fn fit(plan: &mut PhysicalPlan, kept: Option<&Kept>, limit: u64) -> Result<N
         least + ((most - least) as f64 * share) as usize
     });
     set_keys(plan, &settled.collect::<Vec<_>>())?;
+    // Gathering only saves traffic, so it gets memory last, and not more than half of what is left for reading ahead.
+    let left = limit.saturating_sub(Need::of(plan, kept)?.total());
+    let gathers = deal::gathered_bytes(plan)? <= left / 2;
+    if let Some(share) = &mut plan.share {
+        share.gathers = gathers;
+    }
     Need::of(plan, kept)
 }
 
@@ -79,7 +85,7 @@ pub struct Need {
     /// What `requests` open requests take.
     pub connections: u64,
     pub requests: u64,
-    /// What the mergers of this process hold of the groups that it merges for others ([`deal::merger_bytes`]); 0 in
+    /// What this process holds of the groups that several processes have parts of ([`deal::merger_bytes`]); 0 in
     /// a run on one process.
     pub mergers: u64,
     /// What the cache may keep; 0 in a run on one process. The headers that it gives to others are all given before the

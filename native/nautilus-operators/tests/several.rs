@@ -121,7 +121,7 @@ fn share_of(process: usize, routes: Vec<Route>, mergers: Vec<Vec<u32>>) -> Share
 fn share_in(place: Place, process: usize, routes: Vec<Route>, mergers: Vec<Vec<u32>>) -> Share {
     let merger = |parts: Vec<u32>| MergerSpec { output: 0, place, parts: parts.into() };
     let mergers = mergers.into_iter().map(merger).collect();
-    Share { process, processes: 3, routes: vec![vec![routes.into()]], mergers }
+    Share { process, processes: 3, routes: vec![vec![routes.into()]], mergers, gathers: false }
 }
 
 #[derive(Default)]

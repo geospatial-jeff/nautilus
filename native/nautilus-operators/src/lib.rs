@@ -30,7 +30,7 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::util::display::array_value_to_string;
 use nautilus_core::physical::{
-    HeldBy, MergerSpec, NEVER, PhysicalOutput, Place, ReductionSpec, Route, Share, StateCost,
+    HeldBy, KeyLayout, MergerSpec, NEVER, PhysicalOutput, Place, ReductionSpec, Route, Share, StateCost,
 };
 use nautilus_core::telemetry::{InstanceRecorder, Tier, Value};
 use nautilus_core::{
@@ -45,6 +45,35 @@ const STATE: usize = 1;
 /// The number of the merge stage in a run on several processes, which the runtime is told as the first stage that
 /// receives from other processes.
 pub const MERGE: usize = 2;
+
+/// The most values of one bucket that a process gathers before it sends them to the process that merges the bucket. In all
+/// buckets together that is eight times what an instance of the scan holds.
+const GATHERED_KEYS: usize = 1 << 14;
+
+/// A process stops to gather a bucket when more than this part of what came was new, because that work saves no sending.
+/// Trino and DataFusion stop their first `group_by` at the same share.
+const MOSTLY_NEW: f64 = 0.8;
+
+/// A reduction that holds at most [`GATHERED_KEYS`] of a bucket; `None` if the output has no buckets.
+fn gathering(spec: &ReductionSpec) -> Option<ReductionSpec> {
+    let mut spec = spec.clone();
+    let [(_, KeyLayout::Hashed { most, .. })] = &mut spec.keys[..] else { return None };
+    *most = GATHERED_KEYS.min(*most);
+    Some(spec)
+}
+
+/// The bytes that a process needs to gather what it sends of the buckets of an output. `routes` are those of the
+/// [`Share`] for this output.
+pub fn gathered_bytes(output: &PhysicalOutput, routes: &[Arc<[Route]>], process: usize) -> Result<u64> {
+    let Some(spec) = gathering(&output.reduction) else { return Ok(0) };
+    let of_bucket = nautilus_reduce::state_bytes(&spec, Place::Bucket(0))?;
+    Ok(routes.iter().filter(|routes| goes_away(routes, process)).count() as u64 * of_bucket)
+}
+
+/// Whether another process merges a group with one of these routes.
+fn goes_away(routes: &[Route], process: usize) -> bool {
+    routes.iter().any(|route| matches!(route, Route::Merger { process: home, .. } if *home as usize != process))
+}
 
 /// The state that the reader has to pay for, given the splits in rank order.
 ///
@@ -168,6 +197,7 @@ pub fn stages(
                 spec: output.reduction.clone(),
                 place,
                 routes: share.map(|share| share.routes[number][index].clone()),
+                gathered: share.map_or(Ok(None), |share| Gathered::new(output, place, closes, share, number, index))?,
                 pieces: BTreeMap::new(),
                 process: share.map_or(0, |share| share.process),
                 encode,
@@ -497,8 +527,8 @@ impl Pixels {
 /// The owner of a block, or a keeper that adds up what the instances of the scan have folded, of all or of one bucket:
 /// both hold state until its group closes.
 ///
-/// A keeper of a bucket holds no state of a group that is merged elsewhere. It passes on what it gets, so no process
-/// needs room for values that it does not merge. Trino and Spark send partial groups on in the same way.
+/// A keeper of a bucket holds little of a group that is merged elsewhere: what it has gathered ([`Gathered`]), or
+/// nothing. It sends on the rest, so no process needs room for all values that it does not merge.
 struct Keeper {
     output: usize,
     shares: Shares,
@@ -506,12 +536,45 @@ struct Keeper {
     place: Place,
     /// Per group, where it goes when it closes. `None` in a run on one process, where every group is finished here.
     routes: Option<Arc<[Route]>>,
+    gathered: Option<Gathered>,
     /// Of each open group that is passed on, how many states have been.
     pieces: BTreeMap<u32, u32>,
     /// This process.
     process: usize,
     /// The number of the encode stage.
     encode: usize,
+}
+
+/// What a keeper of a bucket has put together for another process and not sent yet, of all groups together.
+struct Gathered {
+    reduction: Box<dyn Reduction>,
+    /// How many bytes of state it may hold.
+    room: u64,
+    /// The groups that it has something of.
+    groups: BTreeSet<u32>,
+    /// The bytes of the states that came since it was empty.
+    came: u64,
+}
+
+impl Gathered {
+    /// `None` if the process does not gather, or has nothing to send of this place, which is number `index` of the output.
+    fn new(
+        output: &PhysicalOutput,
+        place: Place,
+        closes: &Arc<[Rank]>,
+        share: &Share,
+        number: usize,
+        index: usize,
+    ) -> Result<Option<Gathered>> {
+        let spec = gathering(&output.reduction).filter(|_| share.gathers);
+        let Some(spec) = spec.filter(|_| goes_away(&share.routes[number][index], share.process)) else {
+            return Ok(None);
+        };
+        let most = spec.keys.iter().find_map(|(_, key)| key.group_count()).unwrap_or(0);
+        let room = most as u64 * nautilus_reduce::overflow_bytes(&spec)?;
+        let reduction = nautilus_reduce::build(&Arc::new(spec), place, closes.clone(), None)?;
+        Ok(Some(Gathered { reduction, room, groups: BTreeSet::new(), came: 0 }))
+    }
 }
 
 /// Whether what a place has of a group with this route goes to the group's merger as it comes, and not when it closes.
@@ -524,8 +587,55 @@ fn route_of(routes: &Option<Arc<[Route]>>, group: u32) -> Route {
 }
 
 impl Keeper {
+    fn state_bytes(&self) -> u64 {
+        let gathered = self.gathered.as_ref().map_or(0, |gathered| gathered.reduction.state_bytes());
+        self.shares.reduction.state_bytes() + gathered
+    }
+
     fn route(&self, group: u32) -> Route {
         route_of(&self.routes, group)
+    }
+
+    /// Takes in a state of a group that is merged elsewhere. Sends it on, or gathers it and sends what it does not fit beside.
+    fn pass_on(&mut self, state: State, out: &dyn Out) -> Result<()> {
+        let to_other = |route| matches!(route, Route::Merger { process, .. } if process as usize != self.process);
+        let bytes = state.columns.iter().map(|column| column.bytes()).sum::<u64>();
+        let gathers = to_other(self.route(state.group));
+        let Some(gathered) = self.gathered.as_mut().filter(|of| gathers && bytes <= of.room) else {
+            return self.send_piece(state, out);
+        };
+        let holds = gathered.reduction.state_bytes();
+        if holds + bytes > gathered.room {
+            let is_worth_it = holds as f64 <= MOSTLY_NEW * gathered.came as f64;
+            gathered.came = 0;
+            let groups = std::mem::take(&mut gathered.groups);
+            groups.into_iter().try_for_each(|group| self.send_gathered(group, out))?;
+            if !is_worth_it {
+                self.gathered = None;
+                return self.send_piece(state, out);
+            }
+        }
+        if let Some(gathered) = &mut self.gathered {
+            gathered.came += bytes;
+            gathered.groups.insert(state.group);
+            gathered.reduction.merge(state)?;
+        }
+        Ok(())
+    }
+
+    /// Sends what is gathered of a group.
+    fn send_gathered(&mut self, group: u32, out: &dyn Out) -> Result<()> {
+        let state = self.gathered.as_mut().and_then(|gathered| gathered.reduction.take(group));
+        state.map_or(Ok(()), |state| self.send_piece(state, out))
+    }
+
+    /// Sends a piece of this process's part of a group.
+    fn send_piece(&mut self, state: State, out: &dyn Out) -> Result<()> {
+        let Route::Merger { process, instance } = self.route(state.group) else {
+            return Err(unexpected("state"));
+        };
+        *self.pieces.entry(state.group).or_default() += 1;
+        self.send_part(process, instance, Payload::State(state), out)
     }
 
     /// Sends this process's part of a group to the group's merger, or a piece of it: a [`Payload::State`], or a
@@ -581,13 +691,8 @@ fn record_closed(
 impl Operator for Keeper {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
         match payload {
-            Payload::State(state) => match self.route(state.group) {
-                route @ Route::Merger { process, instance } if passes_on(self.place, route) => {
-                    *self.pieces.entry(state.group).or_default() += 1;
-                    self.send_part(process, instance, Payload::State(state), out)?;
-                }
-                _ => self.shares.reduction.merge(state)?,
-            },
+            Payload::State(state) if passes_on(self.place, self.route(state.group)) => self.pass_on(state, out)?,
+            Payload::State(state) => self.shares.reduction.merge(state)?,
             Payload::Chunk { chunk, .. } => {
                 for cells in chunk.strips() {
                     let columns: Vec<_> = chunk.columns.iter().map(|column| column.slice(cells.clone())).collect();
@@ -598,7 +703,7 @@ impl Operator for Keeper {
             _ => return Err(unexpected("state")),
         }
         if let Some(recorder) = out.recorder() {
-            recorder.holds_state(self.shares.reduction.state_bytes());
+            recorder.holds_state(self.state_bytes());
         }
         Ok(())
     }
@@ -634,6 +739,7 @@ impl Operator for Keeper {
                     }
                 }
                 Route::Merger { process, instance } => {
+                    self.send_gathered(group, out)?;
                     let pieces = self.pieces.remove(&group).unwrap_or(0);
                     self.send_part(process, instance, Payload::EndOfPart { group, pieces }, out)?;
                 }
@@ -646,7 +752,7 @@ impl Operator for Keeper {
             if !matches!(self.place, Place::Bucket(1..)) {
                 recorder.no_longer_open(closed);
             }
-            recorder.holds_state(self.shares.reduction.state_bytes());
+            recorder.holds_state(self.state_bytes());
             // The event says that a result was made, so for those groups it is the merger's to record.
             for (group, rows) in finished {
                 record_closed(recorder, self.output, &self.spec, self.place, group, rows, Some(mark));
