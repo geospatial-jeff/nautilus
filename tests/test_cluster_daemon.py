@@ -6,8 +6,6 @@ reaches, so that they need no secret. ``tests/test_cluster_run.py`` and ``tests/
 
 from __future__ import annotations
 
-import importlib.util
-import json
 import os
 import pathlib
 import queue
@@ -208,11 +206,6 @@ def test_the_engine_gets_the_addresses_the_limits_and_the_settings(
         files,
     )
     assert named["on_bound"] is print
-    # The daemon samples its hardware if it can, and the engine asks it for the row.
-    assert (named["sample"] is None) == (importlib.util.find_spec("psutil") is None)
-    if named["sample"] is not None:
-        row = json.loads(named["sample"]())
-        assert (row["operator_id"], row["kind"]) == ("process", "process")
 
 
 def test_the_probe_says_no_where_nothing_listens() -> None:

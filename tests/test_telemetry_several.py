@@ -4,7 +4,6 @@ them, and a run on two worker daemons reports what every process recorded."""
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 import threading
@@ -20,11 +19,10 @@ import pytest
 import nautilus as nt
 from nautilus import RecorderRegistry, TelemetryConfig, Tier, col
 from nautilus.cluster import WorkerCrashed
-from nautilus.telemetry import METRIC_SPECS, MetricKind
-from nautilus.telemetry.model import EventRecord, InstanceSnapshot, Labels, Snapshot, make_labels
+from nautilus.telemetry.model import EventRecord, InstanceSnapshot, Labels, Snapshot
 from nautilus.telemetry.report import RunReport, build_report, make_run_meta
 from nautilus.telemetry.report.meta import config_digest
-from test_telemetry_runtime import check_against_the_catalog, damage
+from test_telemetry_runtime import damage
 
 FULL = TelemetryConfig(tier=Tier.FULL)
 WORKER = "worker-0@a"
@@ -51,7 +49,7 @@ def row(
 
 
 def depth(src: str, dst: str, most: int) -> Level:
-    return ("edge.queue_depth", make_labels({"edge_src": src, "edge_dst": dst})), (0, 0, most)
+    return ("edge.queue_depth", (("edge_dst", dst), ("edge_src", src))), (0, 0, most)
 
 
 def splits(total: int) -> Level:
@@ -207,40 +205,6 @@ def test_events_and_errors_name_their_process() -> None:
     assert [e["node"] for e in doc["events"]] == [WORKER, "local"]
     assert [e["node"] for e in doc["errors"]] == [WORKER, "local"]
     assert "node" not in doc["events"][0]["fields"]
-    text = found.to_markdown()
-    assert f"- {WORKER} run runtime ValueError: no such column\n" in text
-    assert f"- local run runtime ValueError: {WORKER}: no such column\n" in text
-
-
-def test_the_digest_of_several_processes_names_each() -> None:
-    found = merged()
-    text = found.to_markdown()
-    assert f"processes: local, {WORKER} · threads and memory limit are sums over them" in text
-    table = [
-        "## processes",
-        "| node | splits_done | splits_total | requests | bytes_read | memory_wait_us |",
-        "|---|--:|--:|--:|--:|--:|",
-        "| local | 2 | 2 | 5 | 100 | 7 |",
-        f"| {WORKER} | 3 | 3 | 6 | 250 | 11 |",
-    ]
-    assert "\n".join(table) in text
-    assert "| node | wall | plan_store |" in text and "\n| local | 0 | 0 | 0 | 0 | 5 | 0 |" in text
-    assert "requests=" not in text, "a sum over the processes, which the JSON does not have"
-    assert "## stages — in the order of the data, over all processes" in text
-    assert "| scan | 3 | 60 | 0 | 22 | 9 | 0 |" in text
-    assert "| node | operator | subtask |" in text
-    assert f"| {WORKER} | scan | 0 | 20 | 0 | 9 | 0 | 0 | 0 |" in text
-    assert "| local | scan | 0 | 10 | 0 | 5 | 0 | 0 | 0 |" in text
-    data = found.to_json()
-    for number in set(re.findall(r"\d+", text)):
-        assert number in data, f"number {number!r} in markdown is not present in the JSON report"
-
-
-def test_the_digest_of_one_process_names_no_process() -> None:
-    text = report_of(local_rows()).to_markdown()
-    assert "processes" not in text and "| node |" not in text
-    assert "requests=5 bytes_read=100" in text
-    assert "| operator | subtask |" in text and "| scan | 0 | 10 | 0 | 5 | 0 | 0 | 0 |" in text
 
 
 def test_the_daemons_of_a_run_are_part_of_what_was_asked_for() -> None:
@@ -366,14 +330,12 @@ def test_a_run_on_daemons_reports_every_process(
     workers = ("worker-0@127.0.0.1", "worker-1@127.0.0.1")
     assert report.status == "completed" and report.nodes == ("local", *workers)
 
-    # The rows of a process stand together, its hardware row last.
+    # The rows of a process stand together.
     nodes = [o.node for o in report.operators]
     assert nodes == sorted(nodes, key=report.nodes.index)
     for node in report.nodes:
-        for name in ("scan", "state", "encode", "run", "store", "transport", "process"):
+        for name in ("scan", "state", "encode", "run", "store", "transport"):
             of_process(report, name, node)
-        last = [o for o in report.operators if o.node == node][-1]
-        assert (last.operator_id, last.kind) == ("process", "process")
     assert report.operator("sink", node="local") is not None
     for worker in workers:
         assert report.operator("sink", node=worker) is None
@@ -399,9 +361,6 @@ def test_a_run_on_daemons_reports_every_process(
         ("encode", "sink"),
     ]
 
-    names = check_against_the_catalog(report)
-    assert {name for name in METRIC_SPECS if name.startswith("transport.")} <= names
-
     def by_peer(node: str, name: str) -> dict[str, int]:
         counters = of_process(report, "transport", node).counters
         return {dict(p.labels)["peer"]: p.value for p in counters if p.name == name}
@@ -420,24 +379,19 @@ def test_a_run_on_daemons_reports_every_process(
     assert {(worker, "run.connected") for worker in workers} <= recorded
     doc = json.loads(report.to_json())
     assert doc["schema_version"] == 5 and {o["node"] for o in doc["operators"]} == set(report.nodes)
-    text = report.to_markdown()
-    assert "## processes" in text and f"| {workers[1]} | scan | " in text
 
 
 def test_counts_that_are_called_deterministic_are_on_daemons_too(
     source: str, daemons: list[tuple[str, int]]
 ) -> None:
-    def counted() -> dict[str, float]:
+    deterministic = ("run.splits_done", "output.rows_kept", "output.groups_closed")
+
+    def counted() -> dict[str, int]:
         report = on_daemons(totals(source), daemons).telemetry
-        return {
-            name: report.total(name) if spec.kind is MetricKind.COUNTER else report.peak(name) or 0
-            for name, spec in METRIC_SPECS.items()
-            if spec.deterministic
-        }
+        return {name: report.total(name) for name in deterministic}
 
     first = counted()
     assert first == counted()
-    # A group that is merged counts where each part of it closes and where it is merged.
     alone = totals(source).run(threads=2).telemetry
     assert first["output.groups_closed"] > alone.total("output.groups_closed")
     assert first["run.splits_done"] == alone.total("run.splits_done") == 12
@@ -460,7 +414,6 @@ def test_an_error_on_daemons_is_reported_by_the_processes_it_ended(
     with pytest.raises(ValueError, match="input.parquet") as caught:
         on_daemons(totals(source), daemons, telemetry=FULL)
     report = caught.value.telemetry  # type: ignore[attr-defined]
-    check_against_the_catalog(report)
     assert report.status == "failed" and report.summary.total_errors >= 1
     # The calling process has the error: its own, or the one that a worker told it. Of a worker the report has what
     # the worker sent last, which may be from before the error.

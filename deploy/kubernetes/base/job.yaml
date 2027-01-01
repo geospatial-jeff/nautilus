@@ -51,7 +51,7 @@ spec:
           image: nautilus:latest # override to your registry via the kustomization `images:` transformer
           # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half of
           # the memory of the node. It limits this pod; each daemon has a limit of its own.
-          args: ["run", "bench-keyed", "--memory", "3GB", "--show", "summary"]
+          args: ["run", "compose_job:keyed", "--memory", "3GB", "--show", "summary"]
           env:
             # The same secret as the daemons have.
             - name: NAUTILUS_CLUSTER_SECRET

@@ -1,11 +1,8 @@
-"""The secret of a cluster, the token of the live dashboard, and which addresses only the local machine can reach.
+"""The secret of a cluster, and which addresses only the local machine can reach.
 
-Each is asked before a port is opened: by :func:`nautilus.cluster.run_daemon` for the two ports of a worker daemon, and
-by :class:`nautilus.telemetry.live.LiveServer` for the dashboard. So when in doubt an address counts as one that others
-can reach, and a secret or a token that was configured and cannot be read is an error and not "none".
-
-The two are separate settings. The dashboard never takes the cluster secret for its token, because whoever may look at
-a run must not be able to join one.
+Checked before a port is opened by :func:`nautilus.cluster.run_daemon` for the two ports of a worker daemon.
+When in doubt an address counts as one that others can reach, and a secret that was configured and cannot be read is
+an error and not "none".
 """
 
 from __future__ import annotations
@@ -16,7 +13,6 @@ import socket
 from pathlib import Path
 
 _SECRET = "NAUTILUS_CLUSTER_SECRET"
-_TOKEN = "NAUTILUS_DASHBOARD_TOKEN"
 #: A shorter secret is almost certainly a mistake, such as a variable that was set to nothing.
 _MIN_LEN = 16
 
@@ -63,33 +59,15 @@ def require_secret_for_bind(host: str, secret: bytes | None) -> None:
         )
 
 
-def dashboard_token() -> str | None:
-    """The token the live-dashboard HTTP API requires, or ``None`` for no auth: ``NAUTILUS_DASHBOARD_TOKEN``, which
-    holds the token itself, or ``@/path/to/file`` to read it from a file, so that it never sits in the process
-    environment. Raises :class:`SecretError` if that file cannot be read or is empty."""
-    value = os.environ.get(_TOKEN)
-    if not value:
-        return None
-    if not value.startswith("@"):
-        return value
-    path = value[1:]
-    try:
-        token = Path(path).read_text().strip()
-    except (OSError, ValueError) as exc:
-        raise SecretError(f"{_TOKEN}=@{path} could not be read: {exc}") from exc
-    if not token:
-        raise SecretError(f"{_TOKEN}=@{path}: the file is empty")
-    return token
-
-
 def is_loopback(host: str) -> bool:
     """Whether ``host`` names only the local machine — a literal loopback IP, or a name that resolves to
     loopback addresses only. A wildcard bind (``0.0.0.0`` / ``::`` / ``""``) is emphatically *not*
     loopback: it exposes every interface, so it needs a secret."""
-    if host in ("", "0.0.0.0", "::"):
+    if not host or host.strip() != host:
         return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback and not addr.is_unspecified
     except ValueError:
         pass
     try:
@@ -102,7 +80,6 @@ def is_loopback(host: str) -> bool:
 __all__ = [
     "SecretError",
     "cluster_secret",
-    "dashboard_token",
     "is_loopback",
     "require_secret_for_bind",
 ]

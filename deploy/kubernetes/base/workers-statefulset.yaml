@@ -37,7 +37,7 @@ spec:
         # needs no volume that all nodes can mount. Loading the pipeline is what writes it.
         - name: bench-input
           image: nautilus:latest
-          command: ["python", "-c", "from nautilus.pipelines import load_pipeline; load_pipeline('bench-keyed')"]
+          command: ["python", "-c", "import compose_job; compose_job.keyed()"]
           envFrom:
             - configMapRef:
                 name: bench-input

@@ -12,8 +12,7 @@ import platform
 from collections.abc import Sequence
 
 from nautilus._version import __version__
-from nautilus.telemetry.catalog import Tier
-from nautilus.telemetry.model import Snapshot
+from nautilus.telemetry.model import Snapshot, Tier
 from nautilus.telemetry.report.report import RunMeta
 
 

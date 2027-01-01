@@ -13,7 +13,6 @@ from nautilus.telemetry.model import (
     HistogramData,
     InstanceSnapshot,
     Snapshot,
-    make_labels,
     read_snapshot,
 )
 from nautilus.telemetry.report import (
@@ -32,7 +31,7 @@ def stage(operator_id: str, kind: str, subtask_index: int = 0, **counters: int) 
 
 
 def depth(src: str, dst: str) -> tuple[str, tuple[tuple[str, str], ...]]:
-    return "edge.queue_depth", make_labels({"edge_src": src, "edge_dst": dst})
+    return "edge.queue_depth", (("edge_dst", dst), ("edge_src", src))
 
 
 def snapshot(wall_micros: int = 100, **more: Any) -> Snapshot:
@@ -50,7 +49,7 @@ def snapshot(wall_micros: int = 100, **more: Any) -> Snapshot:
             depth("reader", "scan"): (1, 0, 3),
         },
     )
-    written = {("output.rows_written", make_labels({"output": 0})): 30}
+    written = {("output.rows_written", (("output", "0"),)): 30}
     instances = (
         stage("scan", "source", 0, operator__rows_in=10, runtime__step_micros=60),
         stage("scan", "source", 1, operator__rows_in=25, runtime__step_micros=80),
@@ -78,7 +77,7 @@ def test_build_report_and_json() -> None:
     assert (found.summary.splits_done, found.summary.splits_total) == (2, 4)
     doc = json.loads(found.to_json())
     assert doc == found.to_dict()
-    assert doc["schema_version"] == 5 and doc["catalog_version"] == 4
+    assert doc["schema_version"] == 5
     assert doc["status"] == "running" and doc["events_dropped"] == 0
     assert doc["nautilus_version"] == nt.__version__
     assert doc["meta"]["ended_at_micros"] == 1_100
@@ -89,9 +88,6 @@ def test_build_report_and_json() -> None:
         "run",
         "store",
     }
-    # the report embeds the catalog slice for metrics that appear
-    metric_names = {m["name"] for m in doc["catalog"]["metrics"]}
-    assert "operator.rows_in" in metric_names and "operator.rows_out" not in metric_names
 
 
 def test_stages_are_summed_in_the_order_of_the_data() -> None:
@@ -138,7 +134,7 @@ def test_totals_and_peaks_by_the_name_of_the_metric() -> None:
 def test_ranked_by_rejects_unknown_axis() -> None:
     assert [s.subtask_index for s in report().by_self_time()][:2] == [1, 0]
     with pytest.raises(KeyError):
-        report().ranked_by("busy_micros")  # not a real OperatorSummary field
+        report().ranked_by("busy_micros")
 
 
 def test_progress_and_ratios() -> None:
@@ -146,15 +142,11 @@ def test_progress_and_ratios() -> None:
     assert report(status="completed").progress() == 1.0
     assert report(instances=(), status="waiting").progress() == 0.0
     assert report().throughput_rows_per_sec() == pytest.approx(350_000)
-    assert report().by_occupancy()[0] == ("scan", 0.8)
-    assert report().by_rows_per_sec()[0] == ("scan", 25 / 80e-6)
 
 
-def test_zero_wall_and_zero_busy_ratios_are_zero_not_nan() -> None:
+def test_zero_wall_throughput_is_zero_not_nan() -> None:
     found = report(wall_micros=0)
     assert found.throughput_rows_per_sec() == 0.0
-    assert {fraction for _, fraction in found.by_occupancy()} == {0.0}
-    assert dict(found.by_rows_per_sec())["state"] == 0.0
 
 
 def _error_event(seq: int, at_micros: int, **fields: object) -> EventRecord:
@@ -186,7 +178,6 @@ def test_events_dropped_is_surfaced_in_report() -> None:
     found = report(events_dropped=3)
     assert found.events_dropped == 3
     assert json.loads(found.to_json())["events_dropped"] == 3
-    assert "events_dropped=3" in found.to_markdown()
 
 
 def test_report_json_is_byte_identical_and_its_keys_are_sorted() -> None:
@@ -197,14 +188,6 @@ def test_report_json_is_byte_identical_and_its_keys_are_sorted() -> None:
 
 def test_run_id_defaults_to_the_time_of_the_start() -> None:
     assert report(run_id=None).run_id == "run-1000"
-
-
-def test_make_labels_sorts_by_key_and_stringifies_values() -> None:
-    assert make_labels({"b": 2, "a": True, "c": None}) == (
-        ("a", "True"),
-        ("b", "2"),
-        ("c", "None"),
-    )
 
 
 def test_a_snapshot_is_read_from_the_plain_dict_of_the_engine() -> None:
@@ -250,12 +233,11 @@ def test_a_snapshot_is_read_from_the_plain_dict_of_the_engine() -> None:
 
 
 def test_the_process_of_an_event_is_no_field_of_it() -> None:
-    # The engine names the worker daemon that recorded an event among the fields of the event.
     finished = {"seq": 4, "at_micros": 6, "operator_id": "run", "name": "split.finished"}
     raw = {
         "outputs": [],
         "instances": [],
-        "events": [finished | {"fields": {"split": 1, "node": "worker-1@b"}}],
+        "events": [finished | {"node": "worker-1@b", "fields": {"split": 1}}],
     }
     (event,) = read_snapshot(raw).events
     assert (event.node, event.fields) == ("worker-1@b", (("split", 1),))

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
 
 from nautilus.telemetry.model import EventRecord, InstanceSnapshot, Labels, Snapshot
 
@@ -256,7 +255,7 @@ class RunReport:
     summary: RunSummary
 
     def to_dict(self) -> dict[str, object]:
-        """The report as plain values, with the catalog entries of the metrics and events in it."""
+        """The report as plain values."""
         from nautilus.telemetry.report.serialize import report_to_dict
 
         return report_to_dict(self)
@@ -266,12 +265,6 @@ class RunReport:
         from nautilus.telemetry.report.serialize import report_to_json
 
         return report_to_json(self, indent=indent)
-
-    def to_markdown(self, *, token_budget: int = 4000) -> str:
-        """A compact digest for an agent to read. Every number in it is also in :meth:`to_json`."""
-        from nautilus.telemetry.report.serialize import report_to_markdown
-
-        return report_to_markdown(self, token_budget=token_budget)
 
     # --- Query helpers: sort / filter / project. They surface facts; they never diagnose. --------
 
@@ -340,38 +333,12 @@ class RunReport:
 
     def throughput_rows_per_sec(self) -> float:
         """End-to-end throughput: cells of the input per wall-clock second (derived on demand, never
-        persisted). The headline number for comparing two runs of the same pipeline."""
+        persisted)."""
         return (
             self.summary.total_rows_in / (self.meta.wall_micros / 1_000_000)
             if self.meta.wall_micros
             else 0.0
         )
-
-    def by_occupancy(self) -> list[tuple[str, float]]:
-        """Per-instance occupancy — self-time (``runtime.step_micros``) as a fraction of wall — highest
-        first (derived on demand, never persisted). Returns ``(operator_id, busy_fraction)``."""
-        wall = self.meta.wall_micros
-        ranked = [
-            (s.operator_id, (s.busy_micros_total / wall if wall else 0.0))
-            for s in self.summary.per_operator
-        ]
-        return sorted(ranked, key=lambda kv: kv[1], reverse=True)
-
-    def by_rows_per_sec(self) -> list[tuple[str, float]]:
-        """Instances ranked by rows_in per second of self-time (a derived ratio, computed on demand
-        and never persisted). Returns ``(operator_id, rows_per_sec)``."""
-        ranked = [
-            (
-                s.operator_id,
-                (
-                    s.rows_in_total / (s.busy_micros_total / 1_000_000)
-                    if s.busy_micros_total
-                    else 0.0
-                ),
-            )
-            for s in self.summary.per_operator
-        ]
-        return sorted(ranked, key=lambda kv: kv[1], reverse=True)
 
 
 # --- Aggregation helpers -----------------------------------------------------------------------
@@ -525,32 +492,30 @@ def _build_errors(events: tuple[EventRecord, ...]) -> tuple[ErrorRecord, ...]:
 
 
 def _opt_int(v: object) -> int | None:
-    return None if v is None else cast(int, v)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
 def _process_times(node: str, operators: Iterable[OperatorStats]) -> ProcessTimes:
     counters = [c for o in operators if o.node == node for c in o.counters]
 
-    def of(name: str, label: str | None = None) -> int:
+    def of(name: str, label: tuple[str, str] | None = None) -> int:
         return sum(
-            c.value
-            for c in counters
-            if c.name == name and label in (None, *(v for _, v in c.labels))
+            c.value for c in counters if c.name == name and (label is None or label in c.labels)
         )
 
     return ProcessTimes(
         node=node,
         wall_micros=of("run.wall_micros"),
-        plan_store_micros=of("run.plan_micros", "store"),
-        plan_process_micros=of("run.plan_micros", "process"),
-        plan_compute_micros=of("run.plan_micros", "compute"),
+        plan_store_micros=of("run.plan_micros", ("part", "store")),
+        plan_process_micros=of("run.plan_micros", ("part", "process")),
+        plan_compute_micros=of("run.plan_micros", ("part", "compute")),
         busy_micros=of("runtime.step_micros"),
         file_read_micros=of("io.wait_micros"),
-        idle_store_micros=of("runtime.idle_micros", "store"),
-        idle_process_micros=of("runtime.idle_micros", "process"),
-        idle_reader_micros=of("runtime.idle_micros", "reader"),
-        idle_thread_micros=of("runtime.idle_micros", "thread"),
-        idle_end_micros=of("runtime.idle_micros", "end"),
+        idle_store_micros=of("runtime.idle_micros", ("ended_by", "store")),
+        idle_process_micros=of("runtime.idle_micros", ("ended_by", "process")),
+        idle_reader_micros=of("runtime.idle_micros", ("ended_by", "reader")),
+        idle_thread_micros=of("runtime.idle_micros", ("ended_by", "thread")),
+        idle_end_micros=of("runtime.idle_micros", ("ended_by", "end")),
     )
 
 

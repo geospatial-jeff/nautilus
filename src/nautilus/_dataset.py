@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import operator
 import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pyarrow as pa
 
@@ -42,9 +43,6 @@ from nautilus._expr import (
 from nautilus._result import RunResult
 from nautilus._sources import Band, ImageSource
 from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
-
-if TYPE_CHECKING:
-    from nautilus.telemetry.report import Sink
 
 _VERSION = 2
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
@@ -263,7 +261,6 @@ class Dataset:
         threads: int | None = None,
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
-        sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
         daemons: list[tuple[str, int]] | None = None,
     ) -> RunResult:
@@ -273,7 +270,6 @@ class Dataset:
             threads=threads,
             memory=memory,
             telemetry=telemetry,
-            sink=sink,
             registry=registry,
             daemons=daemons,
         )
@@ -284,7 +280,6 @@ class Dataset:
         threads: int | None = None,
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
-        sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
         daemons: list[tuple[str, int]] | None = None,
     ) -> pa.Table:
@@ -292,13 +287,12 @@ class Dataset:
 
         Only the result of ``group_by`` can be collected, and not one with a value per cell, which needs
         ``write_zarr``. Both raise ``NotImplementedError``. For the arguments and the other exceptions see
-        ``nautilus.run``. The report goes only to ``sink``; :meth:`run` returns it beside the rows.
+        ``nautilus.run``. :meth:`run` returns the telemetry report beside the rows.
         """
         result = self.run(
             threads=threads,
             memory=memory,
             telemetry=telemetry,
-            sink=sink,
             registry=registry,
             daemons=daemons,
         )
@@ -310,7 +304,6 @@ class Dataset:
         threads: int | None = None,
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
-        sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
         daemons: list[tuple[str, int]] | None = None,
     ) -> RunResult:
@@ -320,7 +313,6 @@ class Dataset:
             threads=threads,
             memory=memory,
             telemetry=telemetry,
-            sink=sink,
             registry=registry,
             daemons=daemons,
         )
@@ -590,7 +582,6 @@ def run(
     threads: int | None = None,
     memory: int | str | None = None,
     telemetry: TelemetryConfig | None = None,
-    sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
     daemons: list[tuple[str, int]] | None = None,
 ) -> RunResult:
@@ -598,7 +589,7 @@ def run(
 
     The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of
     ``read_parquet`` or ``read_zarr`` with equal arguments. Two calls of ``read_geotiff`` are two inputs, even with one
-    source, because a source such as ``Sentinel2`` makes a new table of items for each.
+    source, because an ``ImageSource`` makes a new table of items for each.
 
     ``threads`` is the number of threads that compute in this process; one per core if left out. ``memory`` is a limit
     on the whole of this process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
@@ -617,8 +608,8 @@ def run(
     with the name of the worker in front of its message.
 
     The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
-    ``telemetry`` says how much is recorded; see ``TelemetryConfig``. ``sink`` is handed the report of every run, also
-    of one that failed. With ``registry`` another thread can ask for the report while the run is under way.
+    ``telemetry`` says how much is recorded; see ``TelemetryConfig``. With ``registry`` another thread can ask for the
+    report while the run is under way.
 
     Raises:
         TypeError: An argument is of the wrong kind.
@@ -639,29 +630,17 @@ def run(
     roster, secret, tls = _cluster(daemons)
     config = telemetry or DEFAULT_CONFIG
     registry = registry or RecorderRegistry()
-    recorder, sampler = registry._begin(
-        config, document, threads=threads, memory=limit, daemons=roster
-    )
+    recorder = registry._begin(config, document, threads=threads, memory=limit, daemons=roster)
     try:
-        if sampler is not None:
-            sampler.start()
         tables = _native.run(document, constants, threads, limit, recorder, roster, secret, tls)
     except BaseException as error:
-        if sampler is not None:
-            sampler.stop()
         report = registry.report()
-        error.telemetry = report  # type: ignore[attr-defined]
-        if sink is not None:
-            try:
-                sink.emit_report(report)
-            except Exception as second:
-                error.add_note(f"The sink failed as well: {second!r}")
+        try:
+            error.telemetry = report  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
         raise
-    if sampler is not None:
-        sampler.stop()
     report = registry.report()
-    if sink is not None:
-        sink.emit_report(report)
     return RunResult([pa.table(table) for table in tables if table is not None], report)
 
 
@@ -671,7 +650,6 @@ async def run_async(
     threads: int | None = None,
     memory: int | str | None = None,
     telemetry: TelemetryConfig | None = None,
-    sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
     daemons: list[tuple[str, int]] | None = None,
 ) -> RunResult:
@@ -691,7 +669,6 @@ async def run_async(
             threads=threads,
             memory=memory,
             telemetry=telemetry,
-            sink=sink,
             registry=registry,
             daemons=daemons,
         )
@@ -743,26 +720,31 @@ def plan(outputs: Sequence[Output]) -> dict[str, Any]:
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:
     """The document, and the constants that it names by their place in the list."""
     nodes: list[dict[str, Any]] = []
+    # Every Dataset in the DAG stays alive via `outputs` for the duration of `_plan`, so `id()` is unique and preserves
+    # identity-based node sharing (two separate `read_geotiff` calls remain distinct source nodes).
     numbers: dict[int, int] = {}
     constants: list[pa.Table | _native.Raster] = []
     #: The columns that the verbs after a node of `_change` use, in the order in which they were found.
     used: dict[int, dict[str, None]] = {}
 
     def number(dataset: Dataset) -> int:
-        if id(dataset) not in numbers:
+        key = id(dataset)
+        if key not in numbers:
             before = {} if dataset._input is None else {"input": number(dataset._input)}
             verb, arguments = dataset._verb, dataset._arguments
             if "changes" in arguments:
-                verb, arguments = "select", _as_select(arguments["changes"], used[id(dataset)])
+                verb, arguments = "select", _as_select(arguments["changes"], used[key])
                 if not any(arguments.values()):
                     # Such as a `drop` before nothing but a raster is used. The document has no empty `select`.
-                    numbers[id(dataset)] = before["input"]
+                    numbers[key] = before["input"]
                     return before["input"]
             nodes.append({verb: before | dict(arguments)})
-            numbers[id(dataset)] = len(nodes) - 1
-        return numbers[id(dataset)]
+            numbers[key] = len(nodes) - 1
+        return numbers[key]
 
-    def place(constant: pa.Table | _native.Raster) -> int:
+    def place(constant: object) -> int:
+        if not isinstance(constant, pa.Table | _native.Raster):
+            raise TypeError(f"unsupported plan constant: {type(constant).__name__}")
         for at, known in enumerate(constants):
             if known is constant:
                 return at
@@ -839,9 +821,11 @@ def _must_be_names(names: Sequence[object]) -> None:
 
 
 def _refuse_twice(names: Sequence[str]) -> None:
-    for at, name in enumerate(names):
-        if name in names[:at]:
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
             raise ValueError(f"there are two columns {name}")
+        seen.add(name)
 
 
 def _type_name(type: pa.DataType) -> str:
@@ -885,12 +869,23 @@ def _cluster(
 
 def _bytes(memory: int | str | None, name: str = "memory") -> int | None:
     """A size in bytes. ``name`` is that of the argument, for the message."""
-    if not isinstance(memory, str):
+    if memory is None:
+        return None
+    if isinstance(memory, bool):
+        raise TypeError(f"{name} must be bytes or text such as '2GB', not {memory!r}")
+    if isinstance(memory, int):
+        if memory < 0:
+            raise ValueError(f"{name} must not be negative, got {memory}")
         return memory
+    if not isinstance(memory, str):
+        raise TypeError(f"{name} must be bytes or text such as '2GB' or '512MiB', not {memory!r}")
     for unit, size in _UNITS.items():
         if memory.endswith(unit):
             try:
-                return int(float(memory.removesuffix(unit)) * size)
+                value = float(memory.removesuffix(unit))
             except ValueError:
                 break
+            if not math.isfinite(value) or value < 0:
+                break
+            return int(value * size)
     raise ValueError(f"{name} must be bytes or text such as '2GB' or '512MiB', not {memory!r}")

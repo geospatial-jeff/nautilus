@@ -1,4 +1,3 @@
-# Owner: package 2 (Python API and binding).
 """Describe a computation over arrays and tables; a compiled engine runs it.
 
 Nothing here computes. A verb returns a new ``Dataset`` that remembers what was asked for, ``run`` and
@@ -28,7 +27,7 @@ from nautilus._dataset import (
 from nautilus._expr import Aggregate, Expr, col, count
 from nautilus._native import Raster
 from nautilus._result import RunResult
-from nautilus._sources import Band, ImageSource, Sentinel2
+from nautilus._sources import Band, ImageSource
 from nautilus._version import __version__
 from nautilus.telemetry import RecorderRegistry, TelemetryConfig, Tier
 
@@ -43,7 +42,6 @@ __all__ = [
     "Raster",
     "RecorderRegistry",
     "RunResult",
-    "Sentinel2",
     "TelemetryConfig",
     "Tier",
     "Window",

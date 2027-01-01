@@ -9,7 +9,7 @@ import pyarrow as pa
 
 import nautilus as nt
 from jobs.common import collected, write_expected
-from jobs.sentinel import ADDRESS, SCENES, SOURCE, copy_images, read
+from jobs.sentinel import ADDRESS, SCENES, SOURCE, Sentinel2, copy_images, read
 from nautilus import col
 
 #: In the pixels of 20 metres that both bands have.
@@ -19,8 +19,8 @@ SIDE = 24
 ROWS, COLUMNS = WINDOW.height // SIDE, WINDOW.width // SIDE
 
 
-def images(root: str) -> nt.Sentinel2:
-    return nt.Sentinel2(SCENES, ["nir08", "swir16"], root=root)
+def images(root: str) -> Sentinel2:
+    return Sentinel2(SCENES, ["nir08", "swir16"], root=root)
 
 
 def moisture() -> nt.Dataset:

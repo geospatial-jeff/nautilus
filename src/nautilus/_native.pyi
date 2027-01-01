@@ -152,7 +152,6 @@ def serve(
     cache: int | None,
     secret: bytes | None,
     tls: tuple[str, str, str] | None,
-    sample: Callable[[], str | None] | None = None,
     on_bound: Callable[[int], object] | None = None,
 ) -> None:
     """Makes this process a daemon: it takes part in the runs of the processes that name it in ``daemons``, one run at
@@ -166,11 +165,6 @@ def serve(
 
     ``on_bound`` is called once with the port that it listens on, before the first run. What it raises ends the
     daemon and is raised here.
-
-    ``sample`` is called while a run is under way, each time the daemon sends what it has recorded, on a thread that
-    is not the caller's. It returns the hardware row of this process as
-    :meth:`nautilus.telemetry.system.SystemSampler.row_json` writes it, or ``None``. If it raises, there is no row;
-    its first exception goes to ``sys.unraisablehook`` and the later ones nowhere.
 
     It returns only by raising. Called on the main thread, it ends when a signal handler raises, as the one for
     Ctrl-C does with ``KeyboardInterrupt``: it ends its part of a run that is under way, and then raises the same.

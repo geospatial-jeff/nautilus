@@ -26,8 +26,14 @@ class RunResult:
 
     def __init__(self, tables: Sequence[pa.Table], telemetry: RunReport) -> None:
         self._tables = list(tables)
-        self.batches: list[pa.RecordBatch] = [b for table in tables for b in table.to_batches()]
+        self._batches: list[pa.RecordBatch] | None = None
         self.telemetry = telemetry
+
+    @property
+    def batches(self) -> list[pa.RecordBatch]:
+        if self._batches is None:
+            self._batches = [b for table in self._tables for b in table.to_batches()]
+        return self._batches
 
     def __iter__(self) -> Iterator[pa.RecordBatch]:
         return iter(self.batches)

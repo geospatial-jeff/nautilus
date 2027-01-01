@@ -25,7 +25,6 @@ import pyarrow.parquet as pq
 import nautilus as nt
 from nautilus import col
 from nautilus.telemetry.report import RunReport
-from nautilus.testing import value_digest
 
 #: A daemon that only this machine reaches. With port 0 it listens on any free port and prints which.
 WORKER = [sys.executable, "-m", "nautilus", "worker", "--listen", "127.0.0.1:0"]
@@ -96,7 +95,7 @@ def main() -> None:
             print(f"  {node:<20} {decoded_by(report, node):>6}")
 
         alone = summary.run(threads=2)
-        same = value_digest(result) == value_digest(alone)
+        same = result.to_table().sort_by("station") == alone.to_table().sort_by("station")
         print(f"the same as on this process alone: {same}")
 
 

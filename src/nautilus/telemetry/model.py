@@ -1,38 +1,28 @@
 """Telemetry value types — what the engine hands over when it is asked what it has recorded.
 
-The engine counts in ``crates/nautilus-runtime`` and gives a plain dict, whose form ``RecorderRegistry.snapshot`` in
-``_native.pyi`` states. :func:`read_snapshot` turns it into the frozen, picklable :class:`Snapshot`, which the report
-layer reads. The only instrument that is written from Python is the :class:`Gauge`, for the hardware figures.
+The engine counts in ``crates/nautilus-runtime`` and returns a plain dict whose shape ``RecorderRegistry.snapshot`` in
+``_native.pyi`` documents. :func:`read_snapshot` turns it into the frozen :class:`Snapshot` that the report layer reads.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Any
 
-#: A label set, normalized to a sorted tuple of ``(name, value)`` string pairs so it is hashable,
-#: deterministic, and picklable. Build with :func:`make_labels`.
+#: A label set, normalized to a sorted tuple of ``(name, value)`` string pairs so it is hashable
+#: and deterministic.
 Labels = tuple[tuple[str, str], ...]
 
 
-def make_labels(values: Mapping[str, object]) -> Labels:
-    """Normalize a label mapping into a sorted, stringified :data:`Labels` tuple."""
-    return tuple(sorted((k, str(v)) for k, v in values.items()))
+class Tier(IntEnum):
+    """How much a run records."""
 
-
-class Gauge:
-    """A level that can move up and down. Tracks last/min/max so a rollup can reduce per spec."""
-
-    __slots__ = ("last", "min", "max")
-
-    def __init__(self, v: float) -> None:
-        self.last = self.min = self.max = v
-
-    def set(self, v: float) -> None:
-        self.last = v
-        self.min = min(self.min, v)
-        self.max = max(self.max, v)
+    OFF = 0
+    COUNTERS = 1
+    COUNTERS_PLUS_EVENTS = 2
+    FULL = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +40,7 @@ class HistogramData:
 
 @dataclass(frozen=True, slots=True)
 class EventRecord:
-    """A discrete, structured event. ``fields`` is a sorted tuple (closed per its EventSpec)."""
+    """A discrete, structured event."""
 
     seq: int
     at_micros: int
@@ -66,7 +56,7 @@ class EventRecord:
 
 @dataclass(frozen=True, slots=True)
 class InstanceSnapshot:
-    """A frozen, picklable point-in-time read of one instance's instruments.
+    """A frozen point-in-time read of one instance's instruments.
 
     ``operator_id``, ``subtask_index`` and ``node`` together name one row of a snapshot.
     """
@@ -119,7 +109,12 @@ def read_snapshot(raw: Mapping[str, Any]) -> Snapshot:
 
 def _event(raw: Mapping[str, Any]) -> EventRecord:
     fields = dict(raw["fields"])
-    # The engine names the process of an event among its fields, and only for an event of a worker daemon. Here the
-    # name is no field: the catalog declares the fields of an event, and where it was recorded is none of them.
-    node = str(fields.pop("node", "local"))
-    return EventRecord(**{**raw, "fields": tuple(sorted(fields.items())), "node": node})
+    node = str(raw["node"]) if "node" in raw else str(fields.pop("node", "local"))
+    return EventRecord(
+        seq=raw["seq"],
+        at_micros=raw["at_micros"],
+        operator_id=raw["operator_id"],
+        name=raw["name"],
+        fields=tuple(sorted(fields.items())),
+        node=node,
+    )

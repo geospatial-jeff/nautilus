@@ -10,15 +10,15 @@ import zarr
 
 import nautilus as nt
 from jobs.common import Test, expected_path, store
-from jobs.sentinel import ADDRESS, SCENES, SOURCE, copy_images, read
+from jobs.sentinel import ADDRESS, SCENES, SOURCE, Sentinel2, copy_images, read
 from nautilus import col
 
 #: Of the 10,980 x 10,980 pixels of an image, the ones that a run reads.
 WINDOW = nt.Window(4096, 4096, 6144, 6144)
 
 
-def images(root: str) -> nt.Sentinel2:
-    return nt.Sentinel2(SCENES, ["red", "nir"], root=root)
+def images(root: str) -> Sentinel2:
+    return Sentinel2(SCENES, ["red", "nir"], root=root)
 
 
 def run(folder: pathlib.Path, **options: Any) -> None:

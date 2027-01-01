@@ -8,10 +8,15 @@ public files, so the copy has no part in them. No pod has rasterio: they are com
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
+import re
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 import numpy as np
+import pyarrow as pa
 
 import nautilus as nt
 from jobs.common import HOME, copy_all
@@ -21,6 +26,67 @@ SOURCE = "https://sentinel-cogs.s3.us-west-2.amazonaws.com"
 ADDRESS = f"{HOME}/sentinel-cogs"
 #: The scenes of ``satellite-images`` and ``crop-moisture``.
 SCENES: list[str] = json.loads((pathlib.Path(__file__).parent / "scenes.json").read_text())
+
+
+class _Scene(NamedTuple):
+    id: str
+    tile: tuple[str, str, str]
+    date: datetime.date
+
+
+class Sentinel2:
+    """Sentinel-2 L2A scenes of one tile, laid out as in ``sentinel-cogs``."""
+
+    FILES: Mapping[str, str] = {
+        "coastal": "B01",
+        "blue": "B02",
+        "green": "B03",
+        "red": "B04",
+        "rededge1": "B05",
+        "rededge2": "B06",
+        "rededge3": "B07",
+        "nir": "B08",
+        "nir08": "B8A",
+        "nir09": "B09",
+        "swir16": "B11",
+        "swir22": "B12",
+    }
+
+    def __init__(self, scenes: Sequence[str], bands: Sequence[str], *, root: str = SOURCE) -> None:
+        self._scenes = [_parse_scene(name) for name in scenes]
+        self._bands = tuple(bands)
+        self._root = root.rstrip("/")
+
+    def items(self) -> pa.Table:
+        dates = [scene.date for scene in self._scenes]
+        weeks = [date.isocalendar() for date in dates]
+        about = {
+            "scene": pa.array([scene.id for scene in self._scenes], pa.string()),
+            "date": pa.array(dates, pa.date32()),
+            "month": pa.array([f"{date:%Y-%m}" for date in dates], pa.string()),
+            "iso_year": pa.array([week.year for week in weeks], pa.int32()),
+            "iso_week": pa.array([week.week for week in weeks], pa.int32()),
+        }
+        addresses = {
+            band: pa.array([self._address(scene, band) for scene in self._scenes], pa.string())
+            for band in self._bands
+        }
+        return pa.table(about | addresses)
+
+    def bands(self) -> Mapping[str, nt.Band]:
+        return {band: nt.Band(band, missing=0) for band in self._bands}
+
+    def _address(self, scene: _Scene, band: str) -> str:
+        zone, latitude, square = scene.tile
+        folder = f"{zone}/{latitude}/{square}/{scene.date.year}/{scene.date.month}/{scene.id}"
+        return f"{self._root}/sentinel-s2-l2a-cogs/{folder}/{self.FILES[band]}.tif"
+
+
+def _parse_scene(name: str) -> _Scene:
+    found = re.fullmatch(r"S2[A-Z]_([1-9]\d?)([C-X])([A-Z]{2})_(\d{8})_\d+_L2A", name, re.ASCII)
+    if found is None:
+        raise ValueError(f"Sentinel2: invalid scene name {name!r}")
+    return _Scene(name, (found[1], found[2], found[3]), datetime.date.fromisoformat(found[4]))
 
 
 def copy_images(public: nt.ImageSource, ours: nt.ImageSource, together: int) -> None:

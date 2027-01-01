@@ -28,9 +28,7 @@ import test_cluster_daemon
 import test_recording
 from nautilus import col
 from nautilus.cluster import WorkerCrashed
-from nautilus.pipelines import EXAMPLES, load_pipeline
 from nautilus.telemetry.report import RunReport
-from nautilus.testing import assert_same_values, from_arrays
 from test_cluster_daemon import SECRET, SETTINGS, Daemons
 from test_recording import SCENES, Gate
 
@@ -47,20 +45,13 @@ ROWS, GROUPS, KEYS = 60_000, 12, 70
 TIMES, HEIGHT, WIDTH = 6, 40, 30
 #: Longer than anything here takes, so that a test which waits for nothing fails and does not stand still.
 PATIENCE = 30
-#: All built-in pipelines but the one that reads a real scene from the network.
-BUILT_IN = [name for name in EXAMPLES if name != "sentinel2-ndvi"]
 
 
 @pytest.fixture(autouse=True)
-def settings(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """This process has no setting of a cluster, and the built-in pipelines have a small input in ``tmp_path``."""
+def settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This process has no setting of a cluster."""
     for name in SETTINGS:
         monkeypatch.delenv(name, raising=False)
-    scale = {"BENCH_ROWS": 8000, "BENCH_BATCH": 1000, "BENCH_KEYS": 50, "BENCH_DIR": tmp_path}
-    scale |= {"GEO_DAYS": 2, "GEO_NLAT": 19, "GEO_NLON": 36, "GEO_BATCH": 500}
-    for name, value in scale.items():
-        monkeypatch.setenv(f"NAUTILUS_{name}", str(value))
-    monkeypatch.delenv("NAUTILUS_BENCH_SKEW", raising=False)
 
 
 @pytest.fixture
@@ -97,8 +88,8 @@ def until(registry: nt.RecorderRegistry, holds: Callable[[RunReport], bool]) -> 
     """The first report for which this holds, of a run that is not over."""
     deadline = time.monotonic() + PATIENCE
     while not holds(report := registry.report()):
-        assert report.status in ("waiting", "planning", "running"), report.to_markdown()
-        assert time.monotonic() < deadline, report.to_markdown()
+        assert report.status in ("waiting", "planning", "running"), report.to_json()
+        assert time.monotonic() < deadline, report.to_json()
         time.sleep(0.01)
     return report
 
@@ -141,29 +132,16 @@ def next_run(dataset: nt.Dataset, roster: list[tuple[str, int]]) -> pa.Table:
             time.sleep(0.05)
 
 
-@pytest.mark.parametrize("name", BUILT_IN)
-def test_a_built_in_pipeline_gives_what_it_gives_on_one_process(
-    name: str, daemons: Daemons
-) -> None:
-    pipeline = load_pipeline(name)
-    assert isinstance(pipeline, nt.Dataset)
-    alone = pipeline.run(threads=2)
-    together = pipeline.run(threads=2, daemons=daemons.roster)
-    # Also for a small input, of which a daemon gets nothing to read.
-    assert_same_values(together, alone)
-    assert together.telemetry.status == "completed"
-    assert together.telemetry.nodes == NODES
-    read = cells_read(together.telemetry)
-    assert sum(read.values()) == sum(cells_read(alone.telemetry).values()) > 0
-
-
 def test_every_process_reads_and_this_one_writes_the_outputs(
     rows: nt.Dataset, tmp_path: pathlib.Path, daemons: Daemons
 ) -> None:
     random = np.random.default_rng(8)
     values = random.integers(0, 500, (TIMES, HEIGHT, WIDTH)).astype("float32")
-    layout: dict[str, Any] = {"dimensions": ["time", "y", "x"], "chunks": (1, HEIGHT, WIDTH)}
-    cells = from_arrays(tmp_path / "cells.zarr", {"value": values}, **layout)
+    group = zarr.open_group(tmp_path / "cells.zarr", mode="w")
+    group.create_array(
+        "value", data=values, chunks=(1, HEIGHT, WIDTH), dimension_names=("time", "y", "x")
+    )
+    cells = nt.read_zarr(tmp_path / "cells.zarr")
     means = cells.group_by("y", "x").agg(mean=col("value").mean(), n=nt.count())
 
     reports: dict[tuple[str, str], RunReport] = {}
@@ -274,7 +252,6 @@ def test_a_run_must_have_the_secret_of_its_daemons(
 def test_the_report_has_the_daemons_while_the_run_is_under_way(
     gate: Gate, daemons: Daemons
 ) -> None:
-    pytest.importorskip("psutil")  # With it a daemon samples its hardware, as this process does.
     registry = nt.RecorderRegistry()
     outcome: list[object] = []
 
@@ -284,19 +261,14 @@ def test_the_report_has_the_daemons_while_the_run_is_under_way(
         except BaseException as error:
             outcome.append(error)
 
-    def is_sampled(report: RunReport) -> bool:
-        return all(report.operator("process", node=node) is not None for node in NODES)
-
     runner = threading.Thread(target=compute)
     runner.start()
     try:
         # No scene has its pixels yet, so the run stands still in all three processes.
-        report = until(registry, lambda now: all_take_part(now) and is_sampled(now))
+        report = until(registry, all_take_part)
         assert not outcome and report.summary.splits_done == 0
         for node in NODES:
             assert report.operator("scan", node=node) is not None
-            hardware = report.operator("process", node=node)
-            assert hardware is not None and "process.rss_bytes" in {g.name for g in hardware.gauges}
         assert report.meta.threads == 6
     finally:
         gate.permits.release(1000)
@@ -306,7 +278,8 @@ def test_the_report_has_the_daemons_while_the_run_is_under_way(
     assert result.telemetry.status == "completed" and result.telemetry.nodes == NODES
     assert sum(cells_read(result.telemetry).values()) == SCENES * test_recording.SIDE**2
     # The table of the scenes went to the daemons with the plan.
-    assert_same_values(result, gate.largest().run(threads=2))
+    alone = gate.largest().run(threads=2)
+    assert result.to_table().sort_by("scene").equals(alone.to_table().sort_by("scene"))
 
 
 def test_a_daemon_that_is_killed_fails_the_run_everywhere(

@@ -1,5 +1,5 @@
 # One run on three containers: two worker daemons, and the job, which calls them by their service names and divides the
-# built-in pipeline bench-keyed among itself and them. The job saves the telemetry report to a mounted volume that the
+# example pipeline `compose_job:keyed` among itself and them. The job saves the telemetry report to a mounted volume that the
 # integration test reads back. For your own job change `command`, and mount your module in `job` and your data in all
 # three.
 #
@@ -70,11 +70,12 @@ services:
       worker-1:
         condition: service_healthy
     command: >
-      run bench-keyed --memory 1500MB
+      run compose_job:keyed --memory 1500MB
       --daemons worker-0:9000,worker-1:9000
       --save /out/report.json --head 0 --show none
     volumes:
       - ./.compose-out:/out
+      - ./examples:/app:ro
       - bench:/bench
 
 volumes:

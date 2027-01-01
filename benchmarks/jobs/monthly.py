@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 
 import nautilus as nt
 from jobs.common import collected, write_expected
-from jobs.sentinel import ADDRESS, SOURCE, copy_images, read
+from jobs.sentinel import ADDRESS, SOURCE, Sentinel2, copy_images, read
 from nautilus import col
 
 SCENES: list[str] = json.loads((pathlib.Path(__file__).parent / "archive.json").read_text())
@@ -26,8 +26,8 @@ WINDOW = nt.Window(400, 400, 1024, 1024)
 TOGETHER = 16
 
 
-def images(root: str) -> nt.Sentinel2:
-    return nt.Sentinel2(SCENES, BANDS, root=root)
+def images(root: str) -> Sentinel2:
+    return Sentinel2(SCENES, BANDS, root=root)
 
 
 def means() -> nt.Dataset:

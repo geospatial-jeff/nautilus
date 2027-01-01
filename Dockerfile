@@ -53,10 +53,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 FROM python:3.14-slim
 
-# The `system` extra pulls in psutil so a report has the CPU / memory / fd usage of the process — which tells whether a
-# container is running out of room. pyarrow and psutil ship manylinux wheels, so nothing is compiled here.
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
-    pip install --no-cache-dir "$(ls /wheels/*.whl)[system]"
+    pip install --no-cache-dir /wheels/*.whl
 
 # `nautilus run module:function` looks for the module in the working directory: mount yours here, or copy it here in an
 # image that starts FROM this one.

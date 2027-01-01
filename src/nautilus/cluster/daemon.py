@@ -8,17 +8,22 @@ the engine.
 
 from __future__ import annotations
 
-import importlib.util
+import ipaddress
 from collections.abc import Callable
 
 from nautilus import _native
 from nautilus._dataset import _bytes
 from nautilus.security import cluster_secret, require_secret_for_bind, tls_from_env
-from nautilus.telemetry.system import SystemSampler
 
-#: Hosts that name no machine. A daemon that dialled one would reach itself or nothing, so a run refuses a daemon that
-#: announces one; the daemon refuses it first, when it starts.
-_NON_ROUTABLE = frozenset({"", "0.0.0.0", "::"})
+
+def _is_non_routable(host: str) -> bool:
+    """Whether ``host`` names no specific machine (empty, whitespace, or unspecified IP)."""
+    if not host or host.strip() != host:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        return False
 
 
 def run_daemon(
@@ -46,9 +51,6 @@ def run_daemon(
     The settings of :mod:`nautilus.security` are read once, here: the cluster secret, which every process that
     connects must prove, and the certificate files, with which every connection is encrypted.
 
-    With ``psutil`` the daemon samples its hardware from now on, and the report of a run has that row beside the
-    other rows of the daemon.
-
     Raises:
         nautilus.security.secret.SecretError: An address is not on this machine alone and there is no secret, or the
             secret cannot be read or is too short.
@@ -61,34 +63,24 @@ def run_daemon(
     require_secret_for_bind(listen_host, secret)
     require_secret_for_bind(bind_host, secret)
     tls = tls_from_env()
-    if advertise_host in _NON_ROUTABLE:
+    if _is_non_routable(advertise_host):
         raise ValueError(
             f"worker advertised non-routable host {advertise_host!r}; "
             "set a routable advertise host (its service/DNS name)"
         )
     limit, kept = _bytes(memory), _bytes(cache, "cache")
-    # Without psutil there is no row, and then the engine need not call Python during a run. One sampler for all
-    # runs, because the engine does not say when a run begins.
-    sampler = SystemSampler() if importlib.util.find_spec("psutil") is not None else None
-    if sampler is not None:
-        sampler.start()
-    try:
-        _native.serve(
-            listen_host,
-            listen_port,
-            bind_host,
-            advertise_host,
-            threads,
-            limit,
-            kept,
-            secret,
-            tls,
-            sample=None if sampler is None else sampler.row_json,
-            on_bound=on_bound,
-        )
-    finally:
-        if sampler is not None:
-            sampler.stop()
+    _native.serve(
+        listen_host,
+        listen_port,
+        bind_host,
+        advertise_host,
+        threads,
+        limit,
+        kept,
+        secret,
+        tls,
+        on_bound=on_bound,
+    )
 
 
 def healthcheck(host: str, port: int, timeout: float = 2.0) -> bool:

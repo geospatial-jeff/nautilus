@@ -2,7 +2,6 @@
 """The plan documents that the verbs build, and what is refused while they build them. No test here opens a file."""
 
 import dataclasses
-import datetime
 import json
 import math
 import pathlib
@@ -257,8 +256,6 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: labelled.group_by("f").agg(n=col("nir").count()), ValueError, "agg: n: there is no column nir"),
     (lambda: labelled.group_by("f").agg(n=nt.count()).filter(value > 1), ValueError, "filter: there is no column red; the columns are f, n"),
     (lambda: read({"red": nt.Band("rde")}), ValueError, "read_geotiff: red: the items have no column rde; their columns are month,"),
-    (lambda: nt.Sentinel2(["S2B_14TPL_20230517_0_L2A"], ["scl"]), ValueError, "Sentinel2: there is no band scl; the bands are coastal,"),
-    (lambda: nt.Sentinel2(["S2B_14TPL_20230517_0_L2A"], ["red", "red"]), ValueError, "Sentinel2: the band red is there twice"),
     (lambda: rows.select("a", a=value), ValueError, "select: there are two columns a"),
     (lambda: rows.group_by("a", "a"), ValueError, "group_by: there are two columns a"),
     (lambda: rows.group_by("a").agg(a=nt.count()), ValueError, "agg: there are two columns a"),
@@ -329,9 +326,6 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: read(window=nt.Window(0, 0, 8.5, 8)), TypeError, "read_geotiff: "),
     (lambda: read(items=SCENES.slice(0, 0)), ValueError, "read_geotiff: there are no items"),
     (lambda: read(items=pa.table({"red": ["a", None]})), ValueError, "read_geotiff: red: 1 items have no address in red"),
-    (lambda: nt.Sentinel2("S2B_14TPL_20230517_0_L2A", ["red"]), TypeError, "Sentinel2: scenes is a list"),
-    (lambda: nt.Sentinel2(["S2B_14TPL_20230517_0_L2A"], "red"), TypeError, "Sentinel2: bands is a list"),
-    (lambda: nt.Sentinel2(["S2B_14TPL_20230517_0_L2A", "S2A_13TGF_20230519_0_L2A"], ["red"]), ValueError, "Sentinel2: the scenes are of the tiles 13TGF, 14TPL"),
     (lambda: nt.read_zarr("a", missing="0"), TypeError, "read_zarr: missing: expected a number"),
     (lambda: value == "2023-05", TypeError, "expected a number or a bool, not '2023-05'"),
     (lambda: value + 2**63, ValueError, "does not fit into int64"),
@@ -354,51 +348,6 @@ def test_a_mistake_is_refused_where_it_is_written(
     with pytest.raises(exception, match=message) as raised:
         mistake()
     assert ":" not in message or str(raised.value).startswith(message.split(":")[0])
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "S2B_14TPL_20230517_0_L1C",
-        "S2B_14TPL_20230230_0_L2A",  # No such day.
-        "S2B_014TPL_20230517_0_L2A",
-        "S2B_MSIL2A_20230517T172909_N0509_R055_T14TPL_20230517T213455",
-        "",
-    ],
-)
-def test_what_is_no_name_of_a_scene_is_refused(name: str) -> None:
-    with pytest.raises(ValueError, match="^Sentinel2: '.*' is no name of a scene such as"):
-        nt.Sentinel2(["S2B_14TPL_20230517_0_L2A", name], ["red"])
-
-
-def test_sentinel2_knows_the_bucket() -> None:
-    scenes = ["S2B_14TPL_20230517_0_L2A", "S2A_14TPL_20221231_1_L2A"]
-    found = nt.Sentinel2(scenes, ["nir08", "red"]).items()
-    bucket = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs"
-    folders = [f"{bucket}/14/T/PL/2023/5/{scenes[0]}", f"{bucket}/14/T/PL/2022/12/{scenes[1]}"]
-    assert found.to_pydict() == {
-        "scene": scenes,
-        "date": [datetime.date(2023, 5, 17), datetime.date(2022, 12, 31)],
-        "month": ["2023-05", "2022-12"],
-        "iso_year": [2023, 2022],
-        "iso_week": [20, 52],
-        "nir08": [f"{folder}/B8A.tif" for folder in folders],
-        "red": [f"{folder}/B04.tif" for folder in folders],
-    }
-    types = {field.name: str(field.type) for field in found.schema}
-    assert types["date"] == "date32[day]" and types["iso_year"] == types["iso_week"] == "int32"
-
-
-def test_sentinel2_reads_a_copy_of_the_bucket() -> None:
-    # A zone of one digit has no leading zero, neither in the name nor in the folder.
-    source = nt.Sentinel2(["S2B_2VMJ_20260629_0_L2A"], ["swir22"], root="/copy/")
-    [address] = source.items()["swir22"].to_pylist()
-    assert address == ("/copy/sentinel-s2-l2a-cogs/2/V/MJ/2026/6/S2B_2VMJ_20260629_0_L2A/B12.tif")
-    dataset = nt.read_geotiff(source, window=WINDOW)
-    [node] = nodes(dataset)
-    band = {"name": "swir22", "image": "swir22", "sample": 1, "missing": 0}
-    assert node["read_geotiff"]["bands"] == [band]
-    assert repr(dataset).endswith(": scene, date, month, iso_year, iso_week, swir22, y, x>")
 
 
 def test_bands_of_one_image_and_their_scales() -> None:
@@ -437,7 +386,14 @@ def test_bands_of_one_image_and_their_scales() -> None:
 
 
 def test_outputs_of_one_dataset_of_images_share_its_table() -> None:
-    source = nt.Sentinel2(["S2B_14TPL_20230517_0_L2A"], ["red"])
+    class FreshImages:
+        def items(self) -> pa.Table:
+            return pa.table({"month": ["2023-05"], "scene": ["s1"], "red": ["a.tif"]})
+
+        def bands(self) -> dict[str, nt.Band]:
+            return {"red": nt.Band("red")}
+
+    source = FreshImages()
 
     def outputs(one: nt.Dataset, two: nt.Dataset) -> list[nt.Output]:
         largest = {"largest": value.max()}

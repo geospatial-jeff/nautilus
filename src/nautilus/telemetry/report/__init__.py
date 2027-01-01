@@ -1,5 +1,5 @@
-"""The telemetry BOUNDARY layer: aggregate per-instance snapshots into a versioned run report,
-serialize it for agents, and generate the self-describing reference.
+"""The telemetry report layer: aggregate per-instance snapshots into a versioned :class:`RunReport`
+and serialize it as JSON.
 
 Assembling a report is a concern of whoever asks for one. The engine only ever counts.
 """
@@ -24,7 +24,6 @@ from nautilus.telemetry.report.report import (
     Topology,
     build_report,
 )
-from nautilus.telemetry.report.sink import BufferSink, NullSink, Sink
 
 __all__ = [
     "REPORT_SCHEMA_VERSION",
@@ -45,7 +44,4 @@ __all__ = [
     "Topology",
     "build_report",
     "make_run_meta",
-    "Sink",
-    "NullSink",
-    "BufferSink",
 ]

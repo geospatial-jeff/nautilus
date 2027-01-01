@@ -9,28 +9,120 @@ The names of scenes in, each scene's mean NDVI out, as one ``group_by``:
 
 A pixel that is fill in either band is missing, so its NDVI is missing too, and the mean leaves it out.
 
-The mean is over the pixels of a scene and not over its tiles, whose numbers of valid pixels differ. Each thread
-adds up the pixels it decoded, so no more than sums and counts passes between threads.
-
 All scenes must be of one Sentinel-2 tile (``2VMJ`` in ``S2B_2VMJ_20260629_0_L2A``), because their pixels are laid on
 top of each other. Run the program once per tile.
 
-Run it with ``python examples/sentinel2_ndvi.py <scene> ... [--write means.parquet]``. The default run prints each
-scene's mean NDVI. ``--write`` ends in a Parquet file instead and prints what the run read.
+Run it with ``python examples/sentinel2_ndvi.py <scene> ... [--write means.parquet]``.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+import datetime
+import re
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
+
+import pyarrow as pa
 
 import nautilus as nt
-from nautilus import col
+from nautilus import Band, col
 
 DEFAULT_SCENES = ("S2B_2VMJ_20260629_0_L2A",)
 
 #: All of a Sentinel-2 tile in its 10 m bands, which red and nir are.
 WHOLE_TILE = nt.Window(0, 0, 10980, 10980)
+
+
+class _Scene(NamedTuple):
+    id: str
+    tile: tuple[str, str, str]
+    date: datetime.date
+
+
+class Sentinel2:
+    """Sentinel-2 L2A scenes of one tile in the public ``sentinel-cogs`` bucket."""
+
+    FILES: Mapping[str, str] = {
+        "coastal": "B01",
+        "blue": "B02",
+        "green": "B03",
+        "red": "B04",
+        "rededge1": "B05",
+        "rededge2": "B06",
+        "rededge3": "B07",
+        "nir": "B08",
+        "nir08": "B8A",
+        "nir09": "B09",
+        "swir16": "B11",
+        "swir22": "B12",
+    }
+
+    def __init__(
+        self,
+        scenes: Sequence[str],
+        bands: Sequence[str],
+        *,
+        root: str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com",
+    ) -> None:
+        for name, given in (("scenes", scenes), ("bands", bands)):
+            if isinstance(given, str):
+                raise TypeError(f"Sentinel2: {name} is a list of names, not {given!r}")
+        self._scenes = [_parse_scene(name) for name in scenes]
+        tiles = sorted({"".join(scene.tile) for scene in self._scenes})
+        if len(tiles) > 1:
+            raise ValueError(
+                f"Sentinel2: the scenes are of the tiles {', '.join(tiles)}; all images must show the same ground"
+            )
+        seen: set[str] = set()
+        for band in bands:
+            if band not in self.FILES:
+                raise ValueError(
+                    f"Sentinel2: there is no band {band}; the bands are {', '.join(self.FILES)}"
+                )
+            if band in seen:
+                raise ValueError(f"Sentinel2: the band {band} is there twice")
+            seen.add(band)
+        self._bands = tuple(bands)
+        self._root = root.rstrip("/")
+
+    def items(self) -> pa.Table:
+        dates = [scene.date for scene in self._scenes]
+        weeks = [date.isocalendar() for date in dates]
+        about = {
+            "scene": pa.array([scene.id for scene in self._scenes], pa.string()),
+            "date": pa.array(dates, pa.date32()),
+            "month": pa.array([f"{date:%Y-%m}" for date in dates], pa.string()),
+            "iso_year": pa.array([week.year for week in weeks], pa.int32()),
+            "iso_week": pa.array([week.week for week in weeks], pa.int32()),
+        }
+        addresses = {
+            band: pa.array([self._address(scene, band) for scene in self._scenes], pa.string())
+            for band in self._bands
+        }
+        return pa.table(about | addresses)
+
+    def bands(self) -> Mapping[str, Band]:
+        return {band: Band(band, missing=0) for band in self._bands}
+
+    def _address(self, scene: _Scene, band: str) -> str:
+        zone, latitude, square = scene.tile
+        folder = f"{zone}/{latitude}/{square}/{scene.date.year}/{scene.date.month}/{scene.id}"
+        return f"{self._root}/sentinel-s2-l2a-cogs/{folder}/{self.FILES[band]}.tif"
+
+
+def _parse_scene(name: str) -> _Scene:
+    form = r"S2[A-Z]_([1-9]\d?)([C-X])([A-Z]{2})_(\d{8})_\d+_L2A"
+    found = re.fullmatch(form, name, re.ASCII)
+    try:
+        if found is None:
+            raise ValueError
+        date = datetime.date.fromisoformat(found[4])
+    except ValueError:
+        raise ValueError(
+            f"Sentinel2: {name!r} is no name of a scene such as S2B_14TPL_20230517_0_L2A"
+        ) from None
+    return _Scene(name, (found[1], found[2], found[3]), date)
 
 
 def sentinel2_ndvi(
@@ -39,16 +131,12 @@ def sentinel2_ndvi(
     root: str | None = None,
     window: nt.Window = WHOLE_TILE,
 ) -> nt.Dataset:
-    """The mean NDVI and the number of valid pixels of each scene. For a scene without a valid pixel in ``window`` they are
-    missing and 0. ``root`` is a copy of the bucket, which is read in its place.
-    """
+    """The mean NDVI and the number of valid pixels of each scene."""
     bands = ["red", "nir"]
-    source = nt.Sentinel2(scenes, bands) if root is None else nt.Sentinel2(scenes, bands, root=root)
+    source = Sentinel2(scenes, bands) if root is None else Sentinel2(scenes, bands, root=root)
     images = nt.read_geotiff(source, window=window)
-    # The bands are unsigned integers, in which nir - red would wrap around.
     red, nir = col("red").cast("float32"), col("nir").cast("float32")
     ndvi = images.select("scene", ndvi=(nir - red) / (nir + red))
-    # Not `nt.count()`, which counts the pixels of fill as well.
     return ndvi.group_by("scene").agg(mean_ndvi=col("ndvi").mean(), valid_count=col("ndvi").count())
 
 
