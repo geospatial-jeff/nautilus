@@ -613,7 +613,7 @@ fn places(output: &PhysicalOutput) -> Vec<(Place, &Arc<[Rank]>)> {
 /// mergers of a process are in the order of the outputs and, within one, of the places.
 pub fn shares(outputs: &[&[PhysicalOutput]]) -> Vec<Share> {
     let processes = outputs.len();
-    let share = |process| Share { process, processes, routes: vec![], mergers: vec![], gathers: true };
+    let share = |process| Share { process, processes, routes: vec![], mergers: vec![] };
     let mut shares: Vec<Share> = (0..processes).map(share).collect();
     for (number, output) in outputs[0].iter().enumerate() {
         let groups = output.reduction.groups as usize;

@@ -168,8 +168,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   when its group closes (`Spill`, the `spill` argument). Only a hashed key needs it.
 - **Part** — What one process has folded of a group that the deal cut. A process closes it at its own
   mark and sends it to the home of the group. A process that found no cell of the group sends an empty
-  part, so that the home can count. Of a **bucket** a process sends its part in pieces, each time that the
-  room in which it gathers them is full.
+  part, so that the home can count. Of a **bucket** a process sends its part in pieces, as the tables of the
+  scan fill up.
 - **Home (of a group)** — The process that merges a group whose splits lie in several processes. It is
   one of those processes, by a rule that all compute from the deal, so no message says which. The group is
   finished when the home has the part of each of them. A group whose splits all lie in one process is

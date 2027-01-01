@@ -310,7 +310,8 @@ pub enum Place {
 /// A group whose splits all lie in one process is finished there, as in a run on one process. A group with splits in
 /// several is closed in each of them at that process's own mark, and merged in one, its *home*: every process that has
 /// splits of it sends the home's merger one part, its state or [`Payload::EndOfPart`](crate::Payload::EndOfPart). What it has
-/// of a bucket it sends in pieces before that, so only the home needs room for all values of a key.
+/// of a bucket it does not hold until then: it sends on what the scan's tables have no room for, so only the home needs
+/// room for all values of a key.
 #[derive(Clone, Debug)]
 pub struct Share {
     /// This process, counted from 0, the process that called the run and has the sinks.
@@ -322,9 +323,6 @@ pub struct Share {
     pub routes: Vec<Vec<Arc<[Route]>>>,
     /// The instances of the merge stage of this process, in their order.
     pub mergers: Vec<MergerSpec>,
-    /// Whether this process has the memory to gather what it sends of a bucket. Then a value that its instances of the scan
-    /// have found several times is sent once.
-    pub gathers: bool,
 }
 
 impl Share {

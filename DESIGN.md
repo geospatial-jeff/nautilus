@@ -291,13 +291,13 @@ deal by a rule, so every process knows it without a message, and the merging is 
 process closes its part at its own mark and sends it there. The merger does not wait for a mark: it knows from the
 deal how many processes have splits of the group, each of them completes exactly one part, also if it found no cell, and
 the group is finished when the last part is in. A group with a hashed key is merged by bucket, and the buckets are
-spread over the processes that have a part of the group. Of a bucket that is merged elsewhere a process holds only a
-fixed amount: it puts together what its threads have found, sends that to the home when its room is full, and its part is
-complete when it has said in how many pieces it came. So each process needs room only for the values that it merges, and
-every further process adds room for more. Trino and Spark send what each thread has found without putting it together.
-Here three processes with four threads each then sent 334 MB for 300,000 values in 20 million rows and took 0.27 s,
-where it is now 26 MB and 0.20 s. With a key that hardly repeats it saves nothing, so a process stops when it sees that,
-and it does not begin if its memory limit is small. This is the one place where an operator counts its inputs. It is safe where barriers were not, because the number is fixed before the first read, and because a process sends its part only
+spread over the processes that have a part of the group. Of a bucket that is merged elsewhere a process holds nothing:
+when a table of its scan is full, what it found goes to the home at once, and its part is complete when it has said
+in how many pieces it came. So each process needs room only for the values that it merges, and every further process
+adds room for more. Trino and Spark do the same. The price is that a value that many tables have found is sent once from
+each, where a process that merged first would send it once. Merging first was built and taken out (`528d1af`): with
+two threads in each of four pods, 90,000 network ids took 0.53 s either way, and 9.8 million addresses 1.54 s in place of
+1.46 s. This is the one place where an operator counts its inputs. It is safe where barriers were not, because the number is fixed before the first read, and because a process sends its part only
 when its own tickets say that the part is complete. A part that never comes leaves the group unfinished, and the run
 then fails instead of writing less.
 

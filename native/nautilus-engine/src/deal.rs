@@ -99,7 +99,7 @@ impl Deal {
     pub(crate) fn share(&self, outputs: &[PhysicalOutput], blocks: u32, process: usize) -> Share {
         let parts: Vec<_> = self.parts.iter().map(Part::split).collect();
         let (routes, mergers) = homes(outputs, &parts, blocks, &self.ranges, process);
-        Share { process, processes: self.ranges.len(), routes, mergers, gathers: false }
+        Share { process, processes: self.ranges.len(), routes, mergers }
     }
 }
 
@@ -226,8 +226,8 @@ fn contributors(
     several
 }
 
-/// The bytes that this process holds at most for the merging of groups that other processes have parts of: one state for
-/// every group whose home it is, in every place, and what it gathers for other homes. 0 for a run on one process.
+/// The bytes that the mergers of this process hold at most: one state for every group whose home it is, in every
+/// place. 0 for a run on one process.
 ///
 /// Nobody pays for them group by group as the reader does for the state of its own splits, because when a part
 /// arrives is for other processes to decide. So they are set aside as a whole before the first read.
@@ -238,17 +238,7 @@ pub fn merger_bytes(plan: &PhysicalPlan) -> Result<u64> {
         let groups = merger.parts.iter().filter(|parts| **parts > 0).count() as u64;
         bytes += groups * nautilus_reduce::state_bytes(&plan.outputs[merger.output].reduction, merger.place)?;
     }
-    if share.gathers {
-        bytes += gathered_bytes(plan)?;
-    }
     Ok(bytes)
-}
-
-/// What this process needs to gather what it sends to the homes of other processes ([`Share::gathers`]).
-pub(crate) fn gathered_bytes(plan: &PhysicalPlan) -> Result<u64> {
-    let Some(share) = &plan.share else { return Ok(0) };
-    let of = |(output, routes): (_, &Vec<_>)| nautilus_operators::gathered_bytes(output, routes, share.process);
-    plan.outputs.iter().zip(&share.routes).map(of).sum()
 }
 
 /// The most bytes of one payload that another process can send this one: the state of a group that a merger here is

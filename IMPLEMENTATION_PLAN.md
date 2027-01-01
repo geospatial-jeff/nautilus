@@ -227,11 +227,13 @@ Checks of what comes from a file, a user or another process stay.
 
 ## Open after the work on `group_by`
 
-- **Was `address-traffic` slowed down by the spill?** On 4 pods it took 2.0 s at `6b55de5` and 2.3 s at `91162f2`, and
-  `network-traffic` 0.81 and 0.89 s. The first `address-traffic` time comes from another program, so this may be no difference. Measure both
-  commits with `benchmarks/cluster/run.py`.
-- **The times in `benchmarks/cluster/README.md` are from before these changes,** and `address-traffic` has no row there.
-- **Gathering was not measured on the cluster with several threads in a pod,** which is where it should gain.
+- **`address-traffic` on 4 pods became slower,** from 2.19 s before the spill (`6b55de5`) to about 2.3 s with it
+  (`91162f2`), medians of runs on different days or hours. The cause is not known.
+- **The times in `benchmarks/cluster/README.md` are from before the work on `group_by`,** and `address-traffic` has no row
+  there.
+- **The last two commits have not run on the cluster:** the keys of a state in a field of their own, and the removal of
+  the merging in a process before it sends. With four threads in each of three processes on one Mac that merging did gain
+  (300,000 keys: 0.27 to 0.20 s), so it is worth another look if pods get more threads.
 
 ## Known costs
 
