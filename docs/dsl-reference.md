@@ -110,11 +110,10 @@ What a key can be depends on where its value changes. A key that cannot be used 
 | All other dimensions of the cells | `"y", "x"` | together; the result has one value per cell, for `.write_zarr` |
 | Another coordinate of a Zarr group | `"latitude"` | one |
 | A raster | `field=nt.raster(fields)` | one |
-| An integer column, read or computed | `"station"` | one |
+| An integer column whose values span at most 4,194,304 | `"station"` | one |
 
-An integer column can have any number of different values. What does not fit into the memory limit is written to a
-temporary file during the run; the argument `spill` of `nautilus.run` names the folder. Write such a result with
-`.write_parquet`, because `.collect()` returns all of it in memory. Columns of the items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
+A computed key has no range in the headers, so cast it to an integer type of 8 or 16 bits. Columns of the
+items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
 
 ## Joining
 

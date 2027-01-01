@@ -34,7 +34,7 @@ use nautilus_cache::Cache;
 use nautilus_core::physical::{PhysicalOutput, PhysicalPlan, Share};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
-use nautilus_core::{Error, Result, Spill};
+use nautilus_core::{Error, Result};
 use nautilus_runtime::{Graph, GraphOutput};
 use nautilus_store::Store;
 
@@ -45,6 +45,7 @@ pub use nautilus_core::telemetry;
 pub use nautilus_net::{Security, TlsFiles, is_loopback, must_have_secret};
 pub use nautilus_runtime::{EVENT_LOG_CAPACITY, Limits, RecorderRegistry, Snapshot, Status};
 
+use memory::Need;
 use planner::Planned;
 
 /// Requests that are open at one time. A distant store answers each after its delay, however many there are.
@@ -63,8 +64,6 @@ pub struct Options {
     /// Bytes of `memory` for the cache that the processes of a run share; an eighth of it if not set. A run on one
     /// process has no cache.
     pub cache: Option<u64>,
-    /// The folder for state that does not fit into `memory`; that of the system for temporary files if not set.
-    pub spill: Option<String>,
 }
 
 impl Options {
@@ -76,12 +75,6 @@ impl Options {
         }
         let machine = || nautilus_runtime::memory::machine_bytes() / 2;
         Ok(Limits { threads, memory: self.memory.unwrap_or_else(machine) })
-    }
-
-    /// Where a run that is recorded in `registry` writes state that does not fit into memory. An error if there is no such
-    /// folder.
-    fn spill(&self, registry: &RecorderRegistry) -> Result<Arc<dyn Spill>> {
-        nautilus_store::spill(self.spill.as_deref(), registry.store())
     }
 
     /// See [`Options::cache`].
@@ -103,11 +96,11 @@ pub fn run(
     registry: &Arc<RecorderRegistry>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Option<RecordBatch>>> {
-    let (limits, spill) = (options.limits()?, options.spill(registry)?);
+    let limits = options.limits()?;
     registry.begin(limits)?;
     let cache = Cache::alone(Store::with_recorder(REQUESTS, registry.store()));
     let planned = plan(document, constants, &cache, limits.threads, cancel);
-    let result = planned.and_then(|planned| execute(planned, cache, limits, &spill, registry, cancel));
+    let result = planned.and_then(|planned| execute(planned, cache, limits, registry, cancel));
     // The runtime has said so already if it was reached.
     registry.finish(result.as_ref().err());
     result
@@ -126,8 +119,7 @@ pub fn explain_with_cancel(
     let limits = options.limits()?;
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
     let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
-    let mut planned = plan(document, constants, &cache, limits.threads, cancel)?;
-    memory::fit(&mut planned.physical, None, limits.memory)?;
+    let planned = plan(document, constants, &cache, limits.threads, cancel)?;
     explain::explain(&planned.physical, planned.leader, limits, headers(recorder.as_deref()))
 }
 
@@ -181,19 +173,18 @@ fn execute(
     planned: Planned,
     cache: Cache,
     limits: Limits,
-    spill: &Arc<dyn Spill>,
     registry: &Arc<RecorderRegistry>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Option<RecordBatch>>> {
     let mut plan = planned.physical;
     // Measured now, so that the headers that were read and the plan itself are in it.
-    let need = memory::fit(&mut plan, None, limits.memory)?;
+    let need = Need::of(&plan, None)?;
     need.check(limits.memory)?;
     registry.opens(|| explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref())))?;
     for output in &mut plan.outputs {
         output.sink.open()?;
     }
-    nautilus_runtime::run(graph(plan, need.fixed(), cache, spill)?, limits, registry, cancel)
+    nautilus_runtime::run(graph(plan, need.fixed(), cache)?, limits, registry, cancel)
 }
 
 /// The graph that runs a plan, with `fixed_bytes` set aside before the first read. The sinks must be open, unless the
@@ -202,7 +193,7 @@ fn execute(
 /// The graph is that of one process by itself. For a part of a run on several, the caller of this adds
 /// [`Graph::remote`], which this leaves empty: the stages can fail to build, and a process that fails before it has
 /// connections to the others has nobody to tell.
-fn graph(plan: PhysicalPlan, fixed_bytes: u64, cache: Cache, spill: &Arc<dyn Spill>) -> Result<Graph> {
+fn graph(plan: PhysicalPlan, fixed_bytes: u64, cache: Cache) -> Result<Graph> {
     let output = |(number, output): (usize, &PhysicalOutput)| GraphOutput {
         name: output.name.clone(),
         groups: nautilus_operators::groups(output) + merged(plan.share.as_ref(), number),
@@ -216,7 +207,6 @@ fn graph(plan: PhysicalPlan, fixed_bytes: u64, cache: Cache, spill: &Arc<dyn Spi
         plan.instances,
         plan.splits.len(),
         plan.share.as_ref(),
-        spill,
     )?;
     Ok(Graph { splits: plan.splits, stages, closes, state: plan.state, fixed_bytes, outputs, cache, remote: None })
 }

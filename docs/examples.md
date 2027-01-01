@@ -34,8 +34,8 @@ result = (
 
 `group_by(...).agg(...)` groups by one or more keys and reduces each group. Each keyword names an output
 column as `col(input_column).function()`, where the function is one of `sum`, `count`, `mean`, `min`, or
-`max`. A row with a null key is left out. A key of a table is a column of integers, so the
-cities have numbers here.
+`max`. A row with a null key is left out. A key of a table is a column of integers in a narrow range, so
+the cities have numbers here.
 
 ```python
 readings = pa.table({"city": [1, 1, 2, None], "temp": [10.0, 20.0, 30.0, 40.0]})

@@ -45,7 +45,7 @@ flowchart LR
 ```
 
 State is paid for in the same way, with the first split of its group, and given back when the group's result
-has been written. Only the reader ever waits for memory: the threads that compute can always finish what they have begun,
+has been written. Only the reader ever waits: the threads that compute can always finish what they have begun,
 and that is what frees memory. You need to configure nothing; the limit is half of the machine's memory unless
 you set another, such as `memory="2GB"`.
 
@@ -76,8 +76,7 @@ what every machine of a run needs.
 Whatever the width, the graph you wrote is unchanged. A stateless step like `filter` processes different
 splits on different threads. A **keyed** step, `group_by`, needs every cell with the same key in one place, and
 how it gets there depends on the size of the state. Small state, such as a sum per field, is folded by each
-instance of the scan for itself, and a **merger** adds the parts up. For an integer column with many different
-values there are several mergers, each with its share of the values. One value per pixel is too much to hold
+instance of the scan for itself, and a **merger** adds the parts up. One value per pixel is too much to hold
 several times, so every **block** of the image has one **owner**, and the scan sends it the cells.
 
 ```mermaid

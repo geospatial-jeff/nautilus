@@ -233,16 +233,14 @@ def run_once(
     memory: int | None,
     tier: Tier,
     daemons: list[tuple[str, int]] | None = None,
-    spill: str | None = None,
 ) -> RunResult:
     """Run an already-loaded pipeline. The CLI's ``run`` and this bench harness share it, so the two cannot
-    drift. ``daemons`` and ``spill`` are those of :func:`nautilus.run`; only the CLI passes them, because a throughput
-    that the harness records is that of this machine in memory."""
-    outputs = [Output(loaded, "collect")] if isinstance(loaded, Dataset) else loaded
+    drift. ``daemons`` is that of :func:`nautilus.run`; only the CLI passes it, because a throughput that the harness
+    records is that of this machine."""
     config = TelemetryConfig(tier=tier)
-    return nautilus.run(
-        outputs, threads=threads, memory=memory, spill=spill, telemetry=config, daemons=daemons
-    )
+    if isinstance(loaded, Dataset):
+        return loaded.run(threads=threads, memory=memory, telemetry=config, daemons=daemons)
+    return nautilus.run(loaded, threads=threads, memory=memory, telemetry=config, daemons=daemons)
 
 
 def _trial(

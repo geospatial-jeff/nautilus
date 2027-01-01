@@ -479,7 +479,7 @@ fn a_daemon_with_too_little_memory_refuses_with_its_sizes() {
     let out = tempfile::tempdir().unwrap();
     let target = out.path().join("sums.parquet");
     let document = weather.sums(&["month"], json!({"write_parquet": {"path": target}}));
-    let small = Options { threads: Some(2), memory: Some(1 << 20), ..Options::default() };
+    let small = Options { threads: Some(2), memory: Some(1 << 20), cache: None };
     let daemons = Daemons::with(&[options(), small], Security::default());
 
     let error = run_on(&document, &[], options(), &daemons.cluster(), &registry(), &mut || false).unwrap_err();

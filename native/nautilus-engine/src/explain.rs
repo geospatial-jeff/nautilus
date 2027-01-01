@@ -156,7 +156,7 @@ fn write(
     writeln!(to, "stages{of} on {}", many(limits.threads, "thread"))?;
     let folds = plan.outputs.iter().any(|output| matches!(output.held, HeldBy::Scan { .. }));
     let owners = |output: &PhysicalOutput| match &output.held {
-        HeldBy::Scan { .. } => output.reduction.kept_at().len(),
+        HeldBy::Scan { .. } => 1,
         HeldBy::Owners { closes } => closes.len(),
     };
     let work = if folds { "decode, filter, compute, fold small state" } else { "decode, filter, compute" };
@@ -180,7 +180,7 @@ fn write(
         writeln!(to, "  sink      {}: write, and make an output visible at the end", instances(plan.outputs.len()))?;
     }
 
-    for output in 0..plan.outputs.len() {
+    for output in &plan.outputs {
         describe(to, plan, output)?;
     }
 
@@ -214,8 +214,7 @@ fn merged(share: &Share) -> (usize, usize) {
     (here, away)
 }
 
-fn describe(to: &mut String, plan: &PhysicalPlan, number: usize) -> std::fmt::Result {
-    let output = &plan.outputs[number];
+fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> std::fmt::Result {
     let spec = &output.reduction;
     writeln!(to, "output {}", output.name)?;
     if let Some(filter) = &output.columns.filter {
@@ -236,12 +235,6 @@ fn describe(to: &mut String, plan: &PhysicalPlan, number: usize) -> std::fmt::Re
             KeyLayout::Range { low, len, .. } => {
                 format!("an array indexed by value, from {low} to {}", low + i64::from(*len) - 1)
             }
-            KeyLayout::Hashed { buckets, most, .. } => {
-                format!(
-                    "a hash table in {buckets} buckets, with room for about {} values in memory",
-                    most * *buckets as usize
-                )
-            }
         };
         writeln!(to, "  key       {name}: {how}")?;
     }
@@ -250,23 +243,17 @@ fn describe(to: &mut String, plan: &PhysicalPlan, number: usize) -> std::fmt::Re
         let function = format!("{function:?}").to_lowercase();
         writeln!(to, "  compute   {name}: {function} of {of}, as {}", result.name())?;
     }
-    let state = memory::costs_of(plan, number).unwrap_or_default();
+    let state = nautilus_operators::state_costs(std::slice::from_ref(output), &plan.splits, plan.instances);
+    let state = state.unwrap_or_default();
     let each = mb(state.iter().map(|cost| cost.bytes).max().unwrap_or(0));
     let open = order::open_state(plan.splits.len(), &state).into_iter().max().unwrap_or(0);
     match &output.held {
         HeldBy::Scan { .. } => {
-            let (instances, is_hashed) = (plan.instances, spec.kept_at().len() > 1);
-            let copies = match (is_hashed, &plan.share) {
-                (false, _) => format!("{} copies, one per instance and a merged one", instances + 1),
-                (true, None) => format!("{} copies, one per instance and a merged one in buckets", instances + 1),
-                (true, Some(_)) => {
-                    format!(
-                        "{}, one per instance; the processes merge them, each its buckets",
-                        many(instances, "table")
-                    )
-                }
-            };
-            writeln!(to, "  state     held by the scan: {each} a group for {copies}")?;
+            let copies = plan.instances + 1;
+            writeln!(
+                to,
+                "  state     held by the scan: {each} a group for {copies} copies, one per instance and a merged one"
+            )?;
         }
         HeldBy::Owners { closes } => {
             writeln!(

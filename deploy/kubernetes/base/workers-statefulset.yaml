@@ -60,8 +60,7 @@ spec:
           # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half
           # of the memory of the node. --cache: how much of it keeps what the daemons have read from a bucket or over
           # HTTP. Each keeps what it has read itself, so all of them together hold as many times this as there are daemons.
-          # --spill: where state goes that does not fit into --memory.
-          args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB", "--cache", "1GB", "--spill", "/spill"]
+          args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB", "--cache", "1GB"]
           ports:
             - name: control
               containerPort: 9000
@@ -88,8 +87,6 @@ spec:
             - name: bench
               mountPath: /bench
               readOnly: true
-            - name: spill
-              mountPath: /spill
           resources:
             # Guaranteed QoS (requests == limits) so CPU throttling or eviction never skews a measurement. The daemon
             # starts one thread per whole CPU of limits.cpu. Size to your nodes; the node of the intra-node overlay
@@ -103,7 +100,3 @@ spec:
       volumes:
         - name: bench
           emptyDir: {}
-        # On the disk of the node. Kubernetes evicts a pod that exceeds the size, before the disk is full for all pods.
-        - name: spill
-          emptyDir:
-            sizeLimit: 20Gi

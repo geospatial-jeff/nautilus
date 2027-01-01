@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{Fault, How, Job, Order, Output, STAGES, Visit, graph, jobs, lock, operator, run, server};
-use nautilus_core::physical::{Place, StateCost};
+use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::{InstanceSnapshot, Value};
 use nautilus_core::{Error, ErrorKind, Out, Payload, ReadRange, To};
 use nautilus_runtime::{Graph, Limits, RecorderRegistry, Snapshot, Status};
@@ -307,13 +307,8 @@ fn an_operator_cannot_send_after_the_run_has_failed() {
     let scan = move |_, out: &dyn Out| {
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(20));
-            let state = nautilus_core::State {
-                group: 0,
-                place: Place::Whole,
-                columns: vec![],
-                keys: None,
-                lease: nautilus_core::Lease::none(),
-            };
+            let state =
+                nautilus_core::State { group: 0, block: None, columns: vec![], lease: nautilus_core::Lease::none() };
             out.send(To::Instance { stage: 1, instance: 0 }, 0, Payload::State(state))?;
             count.fetch_add(1, SeqCst);
         }

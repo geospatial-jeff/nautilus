@@ -341,12 +341,11 @@ fn every_process_finds_the_same_home_for_every_group() {
 
         let mut merged = 0;
         for (number, output) in plans[0].physical.outputs.iter().enumerate() {
-            let places: Vec<Place> = match &output.held {
-                HeldBy::Scan { .. } => output.reduction.kept_at(),
-                HeldBy::Owners { closes } => (0..closes.len() as u32).map(Place::Block).collect(),
+            let blocks: Vec<Option<u32>> = match &output.held {
+                HeldBy::Scan { .. } => vec![None],
+                HeldBy::Owners { closes } => (0..closes.len() as u32).map(Some).collect(),
             };
-            for (place, &kept_at) in places.iter().enumerate() {
-                let block = if let Place::Block(block) = kept_at { Some(block) } else { None };
+            for (place, &block) in blocks.iter().enumerate() {
                 for group in 0..output.reduction.groups {
                     let who = contributors(&deal, output, block, group);
                     let home = who.get((group as usize + place) % who.len().max(1)).copied();
@@ -367,7 +366,7 @@ fn every_process_finds_the_same_home_for_every_group() {
                         let Route::Merger { process: to, instance } = route else { panic!("{at}: not merged") };
                         assert_eq!(Some(to), home, "{at}");
                         let merger = &share(&plans[to as usize]).mergers[instance as usize];
-                        let wanted = (number, kept_at, who.len() as u32);
+                        let wanted = (number, block.map_or(Place::Whole, Place::Block), who.len() as u32);
                         assert_eq!((merger.output, merger.place, merger.parts[group as usize]), wanted, "{at}");
                     }
                 }
@@ -377,12 +376,9 @@ fn every_process_finds_the_same_home_for_every_group() {
         // outputs and then of the places.
         assert_eq!(plans.iter().map(merged_here).sum::<usize>(), merged, "case {case}");
         for planned in &plans {
-            let number = |place| match place {
-                Place::Whole => 0,
-                Place::Block(number) | Place::Bucket(number) => number,
-            };
+            let block = |place: Place| if let Place::Block(block) = place { block } else { 0 };
             let mergers = share(planned).mergers.iter();
-            let order: Vec<_> = mergers.map(|merger| (merger.output, number(merger.place))).collect();
+            let order: Vec<_> = mergers.map(|merger| (merger.output, block(merger.place))).collect();
             assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "case {case}: {order:?}");
         }
     }

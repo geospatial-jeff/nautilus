@@ -27,10 +27,7 @@ use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
 use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
-use nautilus_core::{
-    BlockGrid, Chunk, Error, Fetch, Result, STRIP_CELLS, Sink, Source, Split, ValueType, Varies, Wanted,
-};
-use nautilus_expr::ResultColumn;
+use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
 use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files, Summary};
@@ -40,15 +37,8 @@ use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names};
 use crate::order::{self, Leader};
 
-/// The largest range of a key for which the state is an array indexed by it. A wider or unknown one is hashed.
-///
-/// Measured with 20 million rows and four aggregates: at this range the array takes 0.6 of the time of the table on 8
-/// threads and 0.4 on one. At four times the range the two are equal on 8 threads, and every thread has an array.
-const WIDEST_RANGE: i64 = 1 << 18;
-
-/// The buckets of a hashed key. As many threads of a run can merge at a time. With 16 and with 256 the time of 5 and of
-/// 20 million values was the same within the noise.
-pub(crate) const BUCKETS: u32 = 64;
+/// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
+const WIDEST_RANGE: i64 = 1 << 22;
 
 /// A plan that can run, and what `explain` has to know beside it.
 #[derive(Debug)]
@@ -74,7 +64,7 @@ pub struct Outline {
     wanted: Wanted,
     outputs: Vec<PhysicalOutput>,
     grid: Arc<BlockGrid>,
-    /// Bytes per cell that the scan sends on, for all outputs: to the owners, and at most what overflows.
+    /// Bytes per cell that the scan sends on, for all outputs.
     sent_bytes: u64,
     files: Option<Summary>,
 }
@@ -119,12 +109,9 @@ impl Outline {
         let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
         let used = stored.filter(|column| read.contains(&column.name.as_str()));
         let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
-        let mut sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
+        let sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
         let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
         let outputs = outputs.collect::<Result<Vec<_>>>()?;
-        for output in &outputs {
-            sent_bytes += nautilus_reduce::overflow_bytes(&output.reduction)?;
-        }
         drop(planner);
         Ok(Outline { source, verb, wanted, outputs, grid, sent_bytes, files })
     }
@@ -176,11 +163,10 @@ impl Outline {
         let mut splits = order::join(splits, &self.grid);
         let Outline { source, wanted, mut outputs, .. } = self;
         let leader = order::arrange(&mut splits, &mut outputs, blocks, instances)?;
+        let state = nautilus_operators::state_costs(&outputs, &splits, instances)?;
         let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
         let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
         let share = (deal.ranges.len() > 1).then(|| deal.share(&outputs, blocks, process));
-        let routes = share.as_ref().map(|share| &share.routes[..]);
-        let state = nautilus_operators::state_costs(&outputs, &splits, instances, routes)?;
         let source = Arc::from(source);
         let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share };
         Ok(Planned { physical, leader })
@@ -274,14 +260,6 @@ fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) 
     Ok(())
 }
 
-/// The most values of a hashed key that one bucket gets if there are `values`. The hash spreads them evenly but not
-/// exactly: a quarter more never happens by chance once a bucket has some hundreds. A bucket makes room for
-/// [`STRIP_CELLS`] more than it has.
-fn in_bucket(values: u64) -> usize {
-    let even = values.div_ceil(u64::from(BUCKETS));
-    values.min(even + even / 4 + STRIP_CELLS as u64) as usize
-}
-
 /// What is decided about an output before the splits are known.
 struct Draft {
     columns: OutputColumns,
@@ -290,8 +268,8 @@ struct Draft {
     groups: u32,
     keys: Vec<(String, KeyLayout)>,
     aggregates: Vec<Aggregate>,
-    /// What `columns` give.
-    results: Vec<ResultColumn>,
+    /// The types of `columns`.
+    types: Vec<ValueType>,
     grid: Arc<BlockGrid>,
     /// Bytes per cell that go to the owners; 0 if the scan holds the state.
     sent_bytes: u64,
@@ -365,7 +343,7 @@ impl Planner<'_> {
             groups: groups.count,
             keys: within,
             aggregates,
-            results,
+            types: results.iter().map(|column| column.value_type).collect(),
             grid: grid.clone(),
         })
     }
@@ -424,29 +402,26 @@ impl Planner<'_> {
             Meaning::Cells(value) => {
                 let read = OutputColumns { filter: None, columns: vec![value.clone()] };
                 let value_type = self.names.results(&read)?[0].value_type;
-                let range = self.range(name, value, value_type)?;
+                let (low, high) = self.range(name, value, value_type)?;
+                let width = high.checked_sub(low).filter(|width| *width < WIDEST_RANGE).ok_or_else(|| {
+                    Error::unsupported(format!(
+                        "the key {name} goes from {low} to {high}; a range of more than {WIDEST_RANGE} needs a hash \
+                         table, which is not built yet"
+                    ))
+                })?;
                 let column = place_of(columns, value.clone());
-                // `None` for more than 64 bits hold.
-                let values = range.and_then(|(low, high)| high.checked_sub(low)?.checked_add(1));
-                if let (Some((low, _)), Some(len @ ..=WIDEST_RANGE)) = (range, values) {
-                    return Ok(Key::Within(KeyLayout::Range { column, low, len: len as u32, value_type }));
-                }
-                let items = if grid.item_axis.is_some() { 1 } else { schema.items as u64 };
-                let rows = grid.window().iter().fold(items, |all, &cells| all.saturating_mul(cells));
-                let most = in_bucket(values.map_or(rows, |values| rows.min(values as u64)));
-                Key::Within(KeyLayout::Hashed { column, value_type, buckets: BUCKETS, most })
+                Key::Within(KeyLayout::Range { column, low, len: width as u32 + 1, value_type })
             }
         })
     }
 
-    /// The smallest and the largest value that a key can have: what the files say, or what its type can hold. `None` if
-    /// neither says it.
-    fn range(&self, name: &str, value: &Expr, value_type: ValueType) -> Result<Option<(i64, i64)>> {
+    /// The smallest and the largest value that a key can have: what the files say, or what its type can hold.
+    fn range(&self, name: &str, value: &Expr, value_type: ValueType) -> Result<(i64, i64)> {
         let stored = if let Expr::Column(stored) = value { self.source.schema().column(stored) } else { None };
         if let Some(range) = stored.and_then(|column| column.range) {
-            return Ok(Some(range));
+            return Ok(range);
         }
-        Ok(Some(match value_type {
+        Ok(match value_type {
             ValueType::Bool => (0, 1),
             ValueType::Int8 => (i8::MIN.into(), i8::MAX.into()),
             ValueType::UInt8 => (0, u8::MAX.into()),
@@ -456,25 +431,30 @@ impl Planner<'_> {
                 let of = format!("the key {name} of type {}; a key per cell must be an integer", value_type.name());
                 return Err(Error::unsupported(of));
             }
-            _ => return Ok(None),
-        }))
+            _ => {
+                let why = if stored.is_some() { "the files do not state its range" } else { "it is computed" };
+                return Err(Error::unsupported(format!(
+                    "the key {name} of type {}: {why}, and a key without a known range needs a hash table, which is \
+                     not built yet",
+                    value_type.name()
+                )));
+            }
+        })
     }
 
     fn output(&self, output: &Output, draft: Draft) -> Result<PhysicalOutput> {
-        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, results, grid, .. } = draft;
+        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, types, grid, .. } = draft;
         let reduction = ReductionSpec {
             group_of_item: group_of_item.into(),
             group_keys,
             groups,
             keys,
-            columns: results.iter().map(|column| column.value_type).collect(),
-            missing: results.iter().map(|column| column.missing).collect(),
+            columns: types,
             aggregates,
             grid,
         };
         let names = |keys: &[(String, KeyLayout)]| keys.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-        let schema = reduction.table_schema();
-        let has_cells = schema.is_none();
+        let has_cells = reduction.table_schema().is_none();
         let place = if has_cells { Place::Block(0) } else { Place::Whole };
         nautilus_reduce::state_bytes(&reduction, place)
             .map_err(|e| e.at(format!("group_by {}", names(&reduction.keys).join(", "))))?;
@@ -484,14 +464,12 @@ impl Planner<'_> {
             let keys = names(&reduction.keys).join(", ");
             Err(Error::unsupported(format!("{verb}: the result has one value per {keys}; use write_zarr")))
         };
-        let (name, sink): (_, Box<dyn Sink>) = match (&output.sink, schema) {
-            (SinkCall::Collect, None) => return per_cell("collect"),
-            (SinkCall::WriteParquet { .. }, None) => return per_cell("write_parquet"),
-            (SinkCall::Collect, Some(schema)) => ("collect".to_string(), Box::new(Collect::new(schema))),
-            (SinkCall::WriteParquet { path }, Some(schema)) => {
-                (path.clone(), Box::new(FileWriter::new(Path::new(path), schema)))
-            }
-            (SinkCall::WriteZarr { path }, _) => {
+        let (name, sink): (_, Box<dyn Sink>) = match &output.sink {
+            SinkCall::Collect if has_cells => return per_cell("collect"),
+            SinkCall::WriteParquet { .. } if has_cells => return per_cell("write_parquet"),
+            SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
+            SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(Path::new(path)))),
+            SinkCall::WriteZarr { path } => {
                 let mut dimensions = self.source.schema().dimensions.clone();
                 if !has_cells {
                     return Err(Error::invalid(format!(

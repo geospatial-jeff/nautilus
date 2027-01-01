@@ -243,7 +243,6 @@ impl Encoder for Elsewhere {
 #[derive(Default)]
 struct Ledger {
     paid: u64,
-    owed: AtomicU64,
     taken: AtomicU64,
     returned: Arc<Returned>,
 }
@@ -256,7 +255,6 @@ impl Account for Returned {
 }
 
 /// A payload that a call sends to another process, as [`Out::send_away`] gets it.
-#[derive(Debug)]
 pub struct Away {
     pub process: usize,
     pub to: To,
@@ -281,11 +279,6 @@ impl Out for Call<'_> {
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()> {
         self.away.borrow_mut().push(Away { process, to, output, payload, lease });
         Ok(())
-    }
-    fn owe(&self, bytes: u64) -> Lease {
-        // As if it had been paid for, so that the sums of the ledger still tell whether all of it comes back.
-        self.ledger.owed.fetch_add(bytes, Relaxed);
-        self.lease(bytes)
     }
     fn lease(&self, bytes: u64) -> Lease {
         self.ledger.taken.fetch_add(bytes, Relaxed);
@@ -539,7 +532,7 @@ pub fn run(processes: &mut [Process], random: &mut Random) -> Vec<RecordBatch> {
                     );
                     match &payload {
                         Payload::State(state) => assert_eq!(state.lease.bytes(), 0, "a state crossed with its lease"),
-                        Payload::EndOfPart { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {}
+                        Payload::NoState { .. } | Payload::Encoded(Encoded::Files { .. } | Encoded::Table(_)) => {}
                         other => panic!("{other:?} cannot cross to another process"),
                     }
                     sent_away += 1;
@@ -571,15 +564,13 @@ pub fn run(processes: &mut [Process], random: &mut Random) -> Vec<RecordBatch> {
             }
         }
         for side in &sides {
-            let paid = side.ledger.paid + side.ledger.owed.load(Relaxed);
-            assert!(side.ledger.returned.0.load(Relaxed) <= paid, "more came back than was paid");
+            assert!(side.ledger.returned.0.load(Relaxed) <= side.ledger.paid, "more came back than was paid");
         }
     }
     assert!(frames.is_empty() && held.is_empty(), "the run hangs");
     for (process, side) in processes.iter().zip(sides) {
         assert!(side.next == side.end && side.told.iter().all(|mark| *mark == Some(side.end)), "the run hangs");
-        let Ledger { paid, owed, taken, returned } = side.ledger;
-        let paid = paid + owed.into_inner();
+        let Ledger { paid, taken, returned } = side.ledger;
         assert_eq!((paid, paid), (taken.into_inner(), returned.0.load(Relaxed)), "paid, taken over and given back");
         if let Some(recorded) = &process.recorded {
             assert_eq!(recorded.run.groups_open.value(), 0, "a group that the reader counted as open has not closed");
@@ -598,9 +589,9 @@ pub fn closes(splits: &[Split], group_of_item: &[u32], groups: u32, counts: impl
 }
 
 /// Every place where groups of an output close, with the closing ranks there, in the order of the state stage.
-fn places(output: &PhysicalOutput) -> Vec<(Place, &Arc<[Rank]>)> {
-    match &output.held {
-        HeldBy::Scan { closes } => output.reduction.kept_at().into_iter().map(|place| (place, closes)).collect(),
+fn places(held: &HeldBy) -> Vec<(Place, &Arc<[Rank]>)> {
+    match held {
+        HeldBy::Scan { closes } => vec![(Place::Whole, closes)],
         HeldBy::Owners { closes } => (0..).map(Place::Block).zip(closes).collect(),
     }
 }
@@ -617,7 +608,7 @@ pub fn shares(outputs: &[&[PhysicalOutput]]) -> Vec<Share> {
     let mut shares: Vec<Share> = (0..processes).map(share).collect();
     for (number, output) in outputs[0].iter().enumerate() {
         let groups = output.reduction.groups as usize;
-        let of_process: Vec<_> = outputs.iter().map(|outputs| places(&outputs[number])).collect();
+        let of_process: Vec<_> = outputs.iter().map(|outputs| places(&outputs[number].held)).collect();
         let mut routes = vec![vec![]; processes];
         for (index, (place, _)) in of_process[0].iter().enumerate() {
             let closes = |process: usize, group: usize| of_process[process][index].1[group] != NEVER;
@@ -674,8 +665,7 @@ pub fn processes(source: &Memory, parts: Vec<Part>, records: bool) -> Vec<Proces
     let shares: Vec<Option<Share>> =
         if parts.len() > 1 { shares(&outputs).into_iter().map(Some).collect() } else { vec![None] };
     let build = |(number, (mut part, share)): (usize, (Part, Option<Share>))| {
-        let routes = share.as_ref().map(|share| &share.routes[..]);
-        let state = nautilus_operators::state_costs(&part.outputs, &part.splits, part.instances, routes).unwrap();
+        let state = nautilus_operators::state_costs(&part.outputs, &part.splits, part.instances).unwrap();
         let closes = nautilus_operators::closing_ranks(&part.outputs);
         // A group whose home is here closes once more, in its merger.
         let merged = |output: usize| {
@@ -688,9 +678,7 @@ pub fn processes(source: &Memory, parts: Vec<Part>, records: bool) -> Vec<Proces
             part.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
         }
         let splits = part.splits.len();
-        let spill = nautilus_store::spill(None, None).unwrap();
-        let stages =
-            nautilus_operators::stages(&source, &wanted, part.outputs, part.instances, splits, share.as_ref(), &spill);
+        let stages = nautilus_operators::stages(&source, &wanted, part.outputs, part.instances, splits, share.as_ref());
         let stages = stages.unwrap();
         let recorded = records.then(|| {
             let log = Arc::new(EventLog::new(Tier::CountersPlusEvents, 1 << 16));

@@ -53,7 +53,7 @@ mod _native {
 
 /// Runs a plan and returns when its outputs are complete, with the table of each output that is collected.
 #[pyfunction]
-#[pyo3(signature = (document, constants, threads, memory, spill, registry, daemons = None, secret = None, tls = None))]
+#[pyo3(signature = (document, constants, threads, memory, registry, daemons = None, secret = None, tls = None))]
 #[allow(clippy::too_many_arguments)]
 fn run(
     py: Python<'_>,
@@ -61,7 +61,6 @@ fn run(
     constants: Vec<Bound<'_, PyAny>>,
     threads: Option<usize>,
     memory: Option<u64>,
-    spill: Option<String>,
     registry: &Bound<'_, RecorderRegistry>,
     daemons: Option<Vec<(String, u16)>>,
     secret: Option<Vec<u8>>,
@@ -69,7 +68,7 @@ fn run(
 ) -> PyResult<Vec<Option<PyTable>>> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
     let (options, RecorderRegistry { recorders, others, cancelled }) =
-        (Options { threads, memory, cache: None, spill }, registry.get());
+        (Options { threads, memory, cache: None }, registry.get());
     let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: others.clone() });
     let tables = without_lock(py, |signalled| {
         let mut cancel = || cancelled.load(Relaxed) || signalled();
@@ -228,7 +227,7 @@ fn explain(
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
 ) -> PyResult<String> {
     let constants = constants.iter().map(constant).collect::<PyResult<Vec<_>>>()?;
-    let options = Options { threads, memory, ..Options::default() };
+    let options = Options { threads, memory, cache: None };
     // Nobody reads the figures of an `explain`, which starts nothing on the daemons.
     let cluster = daemons.map(|daemons| Cluster { daemons, security: security(secret, tls), figures: Arc::default() });
     without_lock(py, |cancel| match cluster {
@@ -240,7 +239,7 @@ fn explain(
 /// Serves the runs of other processes until a signal handler raises. `src/nautilus/_native.pyi` has the contract.
 #[pyfunction]
 #[pyo3(signature = (
-    listen_host, listen_port, bind, advertise, threads, memory, cache, spill, secret, tls, sample = None, on_bound = None
+    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, sample = None, on_bound = None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
@@ -252,7 +251,6 @@ fn serve(
     threads: Option<usize>,
     memory: Option<u64>,
     cache: Option<u64>,
-    spill: Option<String>,
     secret: Option<Vec<u8>>,
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
     sample: Option<Py<PyAny>>,
@@ -265,7 +263,7 @@ fn serve(
         listen: (listen_host, listen_port),
         bind,
         advertise,
-        options: Options { threads, memory, cache, spill },
+        options: Options { threads, memory, cache },
         security: security(secret, tls),
         sample: sample.map(sampler),
         on_bound: on_bound.map(|on_bound| announcer(on_bound, raised.clone())),

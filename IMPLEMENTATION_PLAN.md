@@ -192,7 +192,7 @@ the operators, and whether it is worth that.
 
 1. **Results without grouping:** filter and compute, and write or collect the rows. The most basic pattern of the nine.
 2. **Further steps after a `group_by`:** a filter, a computation or a second `group_by` on its result.
-3. **Wider keys and aggregates:** two integer columns together, text, dates; sums of decimals.
+3. **Wider keys and aggregates:** two integer columns together, integers of any range, text, dates; sums of decimals.
 4. **Joins** of two inputs on equal keys.
 5. **Rows without a key as a group of their own.** `group_by` leaves them out, as xarray and pandas do and `main` does
    not.
@@ -201,7 +201,8 @@ the operators, and whether it is worth that.
 8. **Numbers of different types in one calculation,** which has to be written with a `cast` today.
 9. **One row per element of a list column.**
 
-`DESIGN.md` proposes DataFusion for joins and text keys.
+`DESIGN.md` proposes DataFusion for joins and text keys, and a hash table for integers of any range. `table/ints.rs`
+on the branch `moonshot` is a start for the latter; a probe with such a table took 2.5 thread-ns a row.
 
 The first prototype, on `moonshot`, had more that is undecided: skipping what a filter rules out; Zarr format 2,
 Icechunk, shards, packed cells and times; a window of a Zarr array by coordinates; GeoTIFFs without a window and with
@@ -209,31 +210,6 @@ masks; the expressions `when`, `abs`, `between` and `lit`; a weighted mean.
 
 Five patterns of `main` are gone for good, because no Python runs on the data and a row is one cell: a Python function
 per batch and per row, operators and state of your own, calls to outside services, and images or embeddings as cells.
-
-## Overly defensive code to remove
-
-The owner has asked for this as soon as possible. Much of the code checks for what cannot happen, because its types allow
-it: about 100 places return `Error::internal`, 17 of them in `nautilus-reduce/src/lib.rs` alone. Change the type, and the
-checks go. In this order:
-
-1. **`Encoded` is one type for what is sent and for what is written,** so `store` and `add` of each sink refuse the
-   forms that are not theirs.
-2. **A hashed key has an `Option` of a table** in each group, and `Layout` has one of its buckets. One enum for the two
-   kinds of layout replaces both.
-3. **`run_with_daemons` takes eight arguments** and silences the lint. They are one struct.
-4. **`nautilus-store/src/lib.rs` has 1,860 lines.** Divide it by what it does.
-
-Checks of what comes from a file, a user or another process stay.
-
-## Open after the work on `group_by`
-
-- **`address-traffic` on 4 pods became slower,** from 2.19 s before the spill (`6b55de5`) to about 2.3 s with it
-  (`91162f2`), medians of runs on different days or hours. The cause is not known.
-- **The times in `benchmarks/cluster/README.md` are from before the work on `group_by`,** and `address-traffic` has no row
-  there.
-- **The last two commits have not run on the cluster:** the keys of a state in a field of their own, and the removal of
-  the merging in a process before it sends. With four threads in each of three processes on one Mac that merging did gain
-  (300,000 keys: 0.27 to 0.20 s), so it is worth another look if pods get more threads.
 
 ## Known costs
 

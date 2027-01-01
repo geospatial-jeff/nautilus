@@ -46,6 +46,7 @@ impl Inputs {
         let table = Constant::Table(RecordBatch::try_from_iter(table).unwrap());
 
         let columns: Vec<(&str, ArrayRef)> = vec![
+            ("wide", Arc::new(Int64Array::from(vec![0, 10_000_000]))),
             ("narrow", Arc::new(Int64Array::from(vec![0, 7]))),
             ("text", Arc::new(StringArray::from(vec!["a", "b"]))),
             ("value", Arc::new(Float64Array::from(vec![0.5, 1.5]))),
@@ -101,7 +102,7 @@ impl Inputs {
     /// The error of a run, after which nothing may be there that was not there before.
     fn refused(&self, nodes: Vec<Value>, outputs: Vec<Value>, memory: Option<u64>) -> Error {
         let document = json!({"version": 2, "nodes": nodes, "outputs": outputs}).to_string();
-        let options = Options { threads: Some(2), memory, ..Options::default() };
+        let options = Options { threads: Some(2), memory, cache: None };
         let error =
             run(&document, &self.constants, options, &registry(), &mut || false).expect_err("the planner refuses this");
         println!("{:?}: {}", error.kind, error.message);
@@ -148,6 +149,24 @@ fn every_refusal_names_what_is_wrong() {
 
     let cases: Vec<Case> = vec![
         // Keys.
+        (
+            "a wide range",
+            vec![inputs.rows(), count(0, &["wide"])],
+            vec![collect(1)],
+            Unsupported,
+            &["group_by: ", "key wide", "0 to 10000000", "4194304"],
+        ),
+        (
+            "a computed key",
+            vec![
+                inputs.rows(),
+                select(json!([{"name": "next", "value": plus_one("narrow")}]), json!([])),
+                count(1, &["next"]),
+            ],
+            vec![collect(2)],
+            Unsupported,
+            &["group_by: ", "key next of type int64", "computed"],
+        ),
         (
             "text that varies by row",
             vec![inputs.rows(), count(0, &["text"])],
@@ -337,7 +356,7 @@ fn a_limit_that_is_too_small_is_refused_with_the_sizes() {
 
     // `explain` answers the same question and refuses nothing.
     let document = json!({"version": 2, "nodes": nodes(), "outputs": [inputs.zarr(1)]}).to_string();
-    let options = Options { threads: Some(2), memory: Some(1_000_000), ..Options::default() };
+    let options = Options { threads: Some(2), memory: Some(1_000_000), cache: None };
     let text = explain(&document, &inputs.constants, options).unwrap();
     assert!(text.contains("of the limit of 1.0 MB"), "{text}");
     assert_eq!(fs::read_dir(inputs.at("out")).unwrap().count(), 0);

@@ -19,7 +19,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use common::{PATIENCE, Proxy, SECRET, lock, net, operator, pair, pair_through, text, wait_until};
 use crossbeam_channel::{Receiver, unbounded};
 use nautilus_cache::Cache;
-use nautilus_core::physical::{Place, StateCost};
+use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::{Tier, TransportRecorder};
 use nautilus_core::{Error, ErrorKind, Lease, Native, Operator, Payload, Result, Split, Stage, State, To, Values};
 use nautilus_net::{Connection, Control, Links, LinksConfig, Net};
@@ -41,7 +41,7 @@ type Tables = Vec<Option<RecordBatch>>;
 /// A part: the process that made it, and its cells.
 fn part(process: usize, group: u32, cells: Vec<u64>, lease: Lease) -> Payload {
     let columns = vec![u64::values(vec![process as u64]), u64::values(cells)];
-    Payload::State(State { group, place: Place::Whole, columns, keys: None, lease })
+    Payload::State(State { group, block: None, columns, lease })
 }
 
 /// The group of a part, the process that made it, and its cells.

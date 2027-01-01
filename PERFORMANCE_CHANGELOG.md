@@ -47,44 +47,6 @@ starts from evidence, not a cold read.
 
 ---
 
-## 2026-12-31 — Long runs of a hashed key are added up as runs: up to 2.8× on sorted input
-
-- **Commit:** `45f4464`
-- **Change:** rows of one key that follow each other are added up together when the runs are four rows long on average
-  (`nautilus-reduce`), in place of one lookup for each row.
-- **Impact (20M rows, three aggregates, on a Mac with 1 thread):** runs of 8 rows 0.315 → 0.232 s, of 16 0.271 → 0.167 s
-  and of 1000 0.208 → 0.074 s. Keys without runs stay as they were. `network-traffic` on the EKS cluster gains 2%, which is within
-  the noise.
-- **Correctness:** six patterns of keys give what pyarrow computes, and the random reductions equal numpy.
-
----
-
-## 2026-12-31 — Every thread of every process compresses a Parquet output: 1.5× on 4 pods
-
-- **Commit:** `6b55de5`
-- **Change:** the row groups of a Parquet file are compressed in the encode stage of each process, and no longer by the one sink
-  (`nautilus-parquet/src/write.rs`).
-- **Impact:** `address-traffic` on the EKS cluster, one thread a pod, ten million keys: on 4 pods 3.11 → 2.03 s, on one
-  5.89 → 5.74 s. Writing 20M rows on a Mac with 8 threads 1.16 → 0.47 s.
-- **Correctness:** the file is the same whichever process compresses a part, and all Parquet tests passed.
-
----
-
-## 2026-12-31 — A key with a wide range has state only for the values that occur: 1.8× on 4 pods
-
-- **Commit:** `03100e0`
-- **Change:** a `group_by` over a column that spans more than 65,536 values held, sent and merged arrays with an entry
-  for every value of the range. Now a value gets its slot when it is first found (`nautilus-reduce`), so the state has
-  an entry for each value that occurs. It fits into the processor's caches, and the pod that merges receives only that.
-- **Impact (medians of 3, `network-traffic` of `benchmarks/cluster/run.py` on the EKS cluster of `infra/eks`, one thread
-  a pod, 100M rows, 89,907 keys in a range of 4.2M):** on 1, 2, 3 and 4 pods 2.82 → 2.23 s, 1.74 → 1.31 s,
-  1.52 → 0.98 s and 1.53 → 0.84 s. Four pods are 2.7 times as fast as one, before 1.8 times. The calling pod receives
-  6.5 MB in place of 415 MB.
-- **Correctness:** all 12 runs gave the expected result, which pyarrow computed. 4,000 random reductions equal numpy and
-  pyarrow, narrow and wide ranges among them.
-
----
-
 ## 2026-12-31 — The x86 image is compiled for AVX2: 1.1× to 1.2× on Parquet jobs
 
 - **Commit:** `dbf3aed`

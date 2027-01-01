@@ -115,7 +115,6 @@ def run(
     constants: list[pa.Table | Raster],
     threads: int | None,
     memory: int | None,
-    spill: str | None,
     registry: RecorderRegistry,
     daemons: list[tuple[str, int]] | None = None,
     secret: bytes | None = None,
@@ -124,8 +123,8 @@ def run(
     """Runs a plan. One entry per output: a table for one that is collected, else ``None``.
 
     ``daemons`` are the addresses, as host and port, of the processes that share the run; each of them must
-    :func:`serve` there. ``threads``, ``memory`` and ``spill``, the folder for state that does not fit into it, are
-    then those of this process, and a daemon has the ones it serves with. ``secret`` is the cluster secret, and ``tls`` the files of the certificate, the key and the CA in
+    :func:`serve` there. ``threads`` and ``memory`` are then those of this process, and a daemon has the ones it
+    serves with. ``secret`` is the cluster secret, and ``tls`` the files of the certificate, the key and the CA in
     PEM; neither is looked at without ``daemons``.
 
     Raises :class:`WorkerCrashed` if a daemon is gone or cannot be reached any more.
@@ -151,7 +150,6 @@ def serve(
     threads: int | None,
     memory: int | None,
     cache: int | None,
-    spill: str | None,
     secret: bytes | None,
     tls: tuple[str, str, str] | None,
     sample: Callable[[], str | None] | None = None,
@@ -159,7 +157,7 @@ def serve(
 ) -> None:
     """Makes this process a daemon: it takes part in the runs of the processes that name it in ``daemons``, one run at
     a time, with these ``threads`` and this ``memory``, of which ``cache`` bytes keep what it has read from distant
-    stores, an eighth if it is ``None``. ``spill`` is as in :func:`run`.
+    stores, an eighth if it is ``None``.
 
     Those processes reach it at ``listen_host`` and ``listen_port``; port 0 is any free one. The other daemons of a
     run reach it on a second port, which it opens on the interface ``bind`` and tells them together with the host

@@ -47,8 +47,6 @@
 //! A store records every request in the [`StoreRecorder`] that it was made with, if it was made with one: here is the
 //! one place that sends requests, so nobody else has to count them.
 
-mod spill;
-
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -79,8 +77,6 @@ use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, RetryConfig
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::time::{sleep, timeout};
-
-pub use spill::spill;
 
 /// Two ranges of an object with at most this many bytes between them are one request. The tiles of a cloud-optimized
 /// GeoTIFF have 8 bytes between them. Whoever joins blocks to a split so that they are one request uses the same number.

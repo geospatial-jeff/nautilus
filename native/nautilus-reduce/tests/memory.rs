@@ -66,7 +66,6 @@ fn spec(keys: Vec<(String, KeyLayout)>, columns: Vec<ValueType>, aggregates: Vec
         groups: 1,
         keys,
         aggregates,
-        missing: vec![true; columns.len()],
         columns,
         grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
     })
@@ -78,7 +77,7 @@ fn by_cell() -> Vec<(String, KeyLayout)> {
 
 /// Bytes held while the cells are folded, and until the result is finished. `None` if a value does not fit.
 fn measure(spec: &Arc<ReductionSpec>, place: Place, columns: &[Column<'static>]) -> Option<(i64, i64)> {
-    let mut reduction = build(spec, place, vec![1].into(), None).unwrap();
+    let mut reduction = build(spec, place, vec![1].into()).unwrap();
     let shape = Shape::new(&[HEIGHT as u32, WIDTH as u32]);
     let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(2), shape, selected: None, columns: vec![] };
     let before = LIVE.get();
@@ -117,13 +116,10 @@ fn no_reduction_allocates_more_than_state_bytes() {
 
         let len = (HEIGHT * WIDTH) as u32;
         let key = KeyLayout::Range { column: 2, low: 0, len, value_type: ValueType::Int64 };
-        let hashed = KeyLayout::Hashed { column: 2, value_type: ValueType::Int64, buckets: 4, most: len as usize };
-        for key in [key, hashed] {
-            let table = spec(vec![("key".into(), key)], types.clone(), aggregates.clone());
-            let paid = state_bytes(&table, Place::Whole).unwrap() as i64;
-            if let Some((folding, _)) = measure(&table, Place::Whole, &columns) {
-                assert!(folding <= paid + BUFFERS, "seed {seed}: {folding} bytes for {paid}: {:?}", table.aggregates);
-            }
+        let table = spec(vec![("key".into(), key)], types, aggregates);
+        let paid = state_bytes(&table, Place::Whole).unwrap() as i64;
+        if let Some((folding, _)) = measure(&table, Place::Whole, &columns) {
+            assert!(folding <= paid + BUFFERS, "seed {seed}: {folding} bytes for {paid}: {:?}", table.aggregates);
         }
     }
     assert!(measured > 200, "only {measured} cases fitted");
@@ -138,7 +134,7 @@ fn a_cast_count_sets_the_width_of_the_state() {
         let aggregates = vec![most.clone(), aggregate("clear_count", Function::Count, count)];
         let spec = spec(by_cell(), vec![ValueType::Float32], aggregates);
         assert_eq!(state_bytes(&spec, Place::Block(0)).unwrap() as usize, HEIGHT * WIDTH * (open + 1));
-        let mut reduction = build(&spec, Place::Block(0), vec![1].into(), None).unwrap();
+        let mut reduction = build(&spec, Place::Block(0), vec![1].into()).unwrap();
         let chunk = Chunk {
             item: 0,
             block: 0,

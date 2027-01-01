@@ -28,7 +28,7 @@ use bytes::Bytes;
 use nautilus_cache::{Cache, Kept};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
-use nautilus_core::{Error, ErrorKind, Result, Spill};
+use nautilus_core::{Error, ErrorKind, Result};
 use nautilus_net::{Connection, Control, Links, LinksConfig, Net, Security, encode_constants};
 use nautilus_runtime::{Graph, Limits, Peers, RecorderRegistry, Remote};
 use nautilus_store::Store;
@@ -37,7 +37,7 @@ use crate::connections::Connections;
 use crate::deal::Deal;
 use crate::explain::{self, Processes};
 use crate::figures::Others;
-use crate::memory;
+use crate::memory::Need;
 use crate::peers::{self, CacheLinks, Target, Use};
 use crate::planner::Outline;
 use crate::protocol::{self, Job, Message, VERSION};
@@ -102,11 +102,11 @@ pub fn run_on(
     if cluster.daemons.is_empty() {
         return crate::run(document, constants, options, registry, cancel);
     }
-    let (limits, spill) = (options.limits()?, options.spill(registry)?);
+    let limits = options.limits()?;
     registry.begin(limits)?;
     let mut cancel = Asked { cancel, is_asked: false };
     let kept = Arc::new(Kept::new(options.cache_bytes(limits)));
-    let result = run_with_daemons(document, constants, limits, &kept, &spill, cluster, registry, &mut cancel);
+    let result = run_with_daemons(document, constants, limits, &kept, cluster, registry, &mut cancel);
     // Said already if the run came as far as its connections being in use.
     registry.finish(result.as_ref().err());
     result
@@ -146,13 +146,11 @@ pub fn explain_on(
     explain::explain_several(&planned.physical, planned.leader, limits, headers, &team.processes(&deal), &kept)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_with_daemons(
     document: &str,
     constants: &[Constant],
     limits: Limits,
     kept: &Arc<Kept>,
-    spill: &Arc<dyn Spill>,
     cluster: &Cluster,
     registry: &Arc<RecorderRegistry>,
     cancel: &mut Asked<'_>,
@@ -192,7 +190,7 @@ fn run_with_daemons(
     // does before its first read.
     let planned = attended(&cache, &mut || cancel.ask(), || outline.plan(&cache, &deal, 0, limits.threads))?;
     let mut plan = planned.physical;
-    let need = memory::fit(&mut plan, Some(kept), limits.memory)?;
+    let need = Need::of(&plan, Some(kept))?;
     need.check(limits.memory)?;
     registry.opens(|| {
         let headers = headers(registry.store().as_deref());
@@ -206,7 +204,7 @@ fn run_with_daemons(
     registry.waited_for_others(waiting.elapsed());
     registry.event(Tier::Counters, "run.ready", || vec![("micros", (waiting.elapsed().as_micros() as u64).into())]);
     // Before the connections are in use, so that an error here needs nobody to be told.
-    let graph = graph(plan, need.fixed(), cache, spill)?;
+    let graph = graph(plan, need.fixed(), cache)?;
 
     let workers = team.roster.len();
     let ended = Arc::new(Ended::new(workers));

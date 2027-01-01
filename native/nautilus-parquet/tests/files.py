@@ -116,12 +116,11 @@ def write(folder: pathlib.Path) -> None:
 
 
 def check(file: pathlib.Path) -> None:
-    """The rows that `python.rs` writes, in any order."""
+    """The table that `written.rs` makes."""
     expected = json.loads(file.with_suffix(".json").read_text())
     table = pq.read_table(file)
     assert {f.name: str(f.type) for f in table.schema} == expected["types"], table.schema
-    keys = [(name, "ascending") for name in ("month", "key")]
-    assert table.sort_by(keys).to_pydict() == expected["columns"]
+    assert table.to_pydict() == expected["columns"]
 
 
 if __name__ == "__main__":

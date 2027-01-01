@@ -342,8 +342,5 @@ fn layout(key: &KeyLayout) -> String {
         KeyLayout::Range { column, low, len, value_type } => {
             format!("column {column} from {low} on, {len} values of {}", value_type.name())
         }
-        KeyLayout::Hashed { column, value_type, buckets, most } => {
-            format!("column {column} of {}, hashed into {buckets} buckets of at most {most} values", value_type.name())
-        }
     }
 }

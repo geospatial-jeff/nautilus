@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::{mix, operator, run};
 use nautilus_cache::Cache;
-use nautilus_core::physical::{Place, StateCost};
+use nautilus_core::physical::StateCost;
 use nautilus_core::{
     Error, ErrorKind, FetchedBlock, Lease, Native, Out, Payload, Rank, Result, Split, Stage, State, To,
 };
@@ -31,7 +31,7 @@ const STATE: usize = 4 << 20;
 const LIMIT: u64 = 600_000_000;
 
 fn state(group: u32, bytes: Vec<u8>, lease: Lease) -> Payload {
-    Payload::State(State { group, place: Place::Whole, columns: vec![u8::values(bytes)], keys: None, lease })
+    Payload::State(State { group, block: None, columns: vec![u8::values(bytes)], lease })
 }
 
 /// From 40 KB to 8 MB, so that blocks of every kind come and go: small, counted and mapped ones.

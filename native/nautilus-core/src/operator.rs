@@ -6,9 +6,9 @@
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
-//! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance and when [`Reduction::overflow`] has some |
-//! | state | an owner per block, or a keeper, or one per bucket | `Chunk` or `State` | [`Payload::Result`] on an advance |
-//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`], one or, for [`Finished::Tables`], several |
+//! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance |
+//! | state | an owner per block, or one keeper | `Chunk` or `State` | [`Payload::Result`] on an advance |
+//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
 //!
 //! A run on several processes has a fifth, between state and encode, and only the process that called the run has the
@@ -16,10 +16,9 @@
 //!
 //! | Stage | Instances | Receives | Sends on |
 //! |---|---|---|---|
-//! | merge | one per output and place with a group that is merged in this process | from each process that has splits of the group its part: a `State` or [`Payload::EndOfPart`], or for a bucket any number of `State` and then an `EndOfPart` | `Result`, when the last part is complete |
+//! | merge | one per output and place with a group that is merged in this process | `State` or [`Payload::NoState`], one from each process that has splits of the group | `Result`, when the last of them has arrived |
 //!
-//! There the state stage sends the closed state of such a group to its merger, and that of a bucket as it comes from the
-//! scan, which may be in another process
+//! There the state stage sends the closed state of such a group to its merger, which may be in another process
 //! ([`Out::send_away`]), and the encode stage of a process without sinks sends what it has compressed to the process
 //! that has them.
 //!
@@ -44,9 +43,7 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 use crate::telemetry::InstanceRecorder;
-use crate::{
-    Chunk, Column, Encoded, Error, Finished, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip,
-};
+use crate::{Chunk, Column, Encoded, Error, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip};
 
 /// The compiled expressions of all outputs of a plan. One per instance of the scan, so it may keep its temporaries.
 /// `nautilus-expr` implements it.
@@ -72,17 +69,9 @@ pub trait Reduction: Send {
     /// Folds a strip. A cell counts if `selected` keeps it and its key is not missing; an aggregate of a column then
     /// skips it if its value is missing.
     fn update(&mut self, strip: &Strip<'_>) -> Result<()>;
-    /// Takes out what it holds, divided by bucket, if that is as much as an instance of the scan may hold. Asked for
-    /// after every [`Reduction::update`]. The keepers get it, and the instance goes on with nothing, so its state has a
-    /// size that is known however many values a key has. The states are as those of [`Reduction::close`].
-    fn overflow(&mut self) -> Vec<State> {
-        vec![]
-    }
-    /// Adds what another instance of the same spec has folded, in the same place or, for a bucket, in the scan. The lease
-    /// of `state` is dropped. What a bucket has no room for is written out ([`Spill`](crate::Spill)).
+    /// Adds what another instance of the same spec and place has folded. The lease of `state` is dropped.
     fn merge(&mut self, state: State) -> Result<()>;
-    /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before. An
-    /// instance of the scan has a state per bucket that it has seen a key of.
+    /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before.
     /// Groups of which it has seen nothing are left out, but see [`Reduction::finish`] for blocks. The states have
     /// [`Lease::none`]; the operator puts in the lease.
     fn close(&mut self, mark: Rank) -> Result<Vec<State>>;
@@ -90,9 +79,9 @@ pub trait Reduction: Send {
     /// merger of several processes, which closes a group when the last part has arrived and not at a mark. The state
     /// has [`Lease::none`].
     fn take(&mut self, group: u32) -> Option<State>;
-    /// Turns a state that it has closed or taken out into a result, together with what it has written out of the same
-    /// group. Only owners, the keeper and mergers call this, after everything has been merged.
-    fn finish(&mut self, state: State) -> Result<Finished>;
+    /// Turns a closed state into a result. Only owners, the keeper and mergers call this, after everything has been
+    /// merged.
+    fn finish(&self, state: State) -> Result<ResultPart>;
     /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
     /// See [`Operator::save`].
@@ -118,9 +107,8 @@ pub trait Sink: Debug + Send {
     /// An encoder for one instance of the encode stage. Called after [`Sink::open`].
     fn encoder(&self) -> Result<Box<dyn Encoder>>;
     /// An encoder for a process that does not have this sink, in a run on several processes. It compresses and writes
-    /// nothing: what [`Sink::encoder`] would write comes back as [`Encoded::Files`], [`Encoded::Rows`] or
-    /// [`Encoded::Table`], and [`Encoder::store`] writes it in the process of the sink. The sink need not be open, and
-    /// nothing of its place is touched.
+    /// nothing: what [`Sink::encoder`] would write comes back as [`Encoded::Files`], and [`Encoder::store`] writes it
+    /// in the process of the sink. The sink need not be open, and nothing of its place is touched.
     fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>>;
     /// The most bytes that such an encoder keeps from one part to the next. No object of an [`Encoded::Files`] is
     /// larger, because the planner sizes with it the room that the sink's process keeps for parts of the others.
@@ -129,9 +117,9 @@ pub trait Sink: Debug + Send {
     fn add(&mut self, part: Encoded) -> Result<()>;
     /// Makes the output visible, in one step. Returns the table if the output is one that `collect` returns.
     ///
-    /// What has no rows may never have arrived. A table of which nothing did has its columns and no rows, so the sink must
-    /// know them from the start. If the result is one value per cell, a reader must find the cells of a group and a block
-    /// without a split missing.
+    /// If the result is a table, [`Sink::add`] has been called at least once: a result without rows arrives as a table
+    /// that has the columns and no rows. If it is one value per cell, the chunks of a group and a block without a split
+    /// have never arrived, and a reader must find their cells missing.
     fn commit(&mut self) -> Result<Option<RecordBatch>>;
     /// Bytes that this sink itself has written to files so far, for telemetry. What an encoder has written, it says in
     /// [`Encoded::Written`].
@@ -150,12 +138,12 @@ pub trait Sink: Debug + Send {
 
 /// Compresses finished parts on any thread. One per instance of the encode stage, so it may reuse its buffer.
 pub trait Encoder: Send {
-    /// Compresses a part and writes it. Drops the lease of the part as soon as its cells are no longer needed. Of
-    /// [`Finished::Tables`] it gets one table after the other.
+    /// Compresses a part, and writes it if it is an object of its own, such as a Zarr chunk. Drops the lease of the
+    /// part as soon as its cells are no longer needed.
     fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
     /// Takes in a part that an encoder of another process has made ([`Sink::encoder_elsewhere`]), and returns what
-    /// [`Encoder::encode`] would have returned here: it writes the part and returns [`Encoded::Written`]. The default
-    /// returns it as it is, for a sink that returns its rows.
+    /// [`Encoder::encode`] would have returned here: it writes [`Encoded::Files`] and returns
+    /// [`Encoded::Written`]. A table is returned as it is, which is what the default does.
     fn store(&mut self, part: Encoded) -> Result<Encoded> {
         Ok(part)
     }
@@ -183,13 +171,12 @@ pub enum Payload {
         rows: u64,
     },
     State(State),
-    /// For a merger of several processes: the part that the sender has of the group is complete. It had seen no cell, or
-    /// it has sent this many states of a bucket before, which may arrive later than this.
-    EndOfPart {
+    /// In place of a `State` for a merger of several processes: the sender has splits of the group and has seen no
+    /// cell of it. The merger counts it as that process's part.
+    NoState {
         group: u32,
-        pieces: u32,
     },
-    Result(Finished),
+    Result(ResultPart),
     Encoded(Encoded),
 }
 
@@ -197,16 +184,16 @@ impl Payload {
     /// The rows that telemetry counts, without a look at the cells. What a row is changes on the way: a cell that the
     /// filter keeps, then an entry of the array of partial results, whether it holds anything or not, and last a row
     /// of the result, or a cell if the result is an array. Those of a fetched block are 0, because nobody knows them before it
-    /// is decoded, and those of [`Finished::Tables`], because they are not made yet.
+    /// is decoded.
     pub fn rows(&self) -> u64 {
         match self {
-            Payload::Block(_) | Payload::EndOfPart { .. } => 0,
+            Payload::Block(_) | Payload::NoState { .. } => 0,
             Payload::Chunk { rows, .. } => *rows,
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
-            Payload::Result(part) => part.rows().unwrap_or(0),
+            Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
             Payload::Encoded(Encoded::Written { cells, .. } | Encoded::Files { cells, .. }) => *cells,
-            Payload::Encoded(Encoded::Rows { rows, .. }) => *rows,
-            Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
+            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
+            | Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
         }
     }
 
@@ -220,15 +207,14 @@ impl Payload {
                 let selected = chunk.selected.as_ref().map_or(0, |selected| selected.len() as u64);
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
-            Payload::State(state) => state.bytes(),
-            Payload::EndOfPart { .. } | Payload::Result(Finished::Tables { .. }) => 0,
-            Payload::Result(Finished::Part(ResultPart { data: ResultData::Block { columns, .. }, .. })) => {
+            Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
+            Payload::NoState { .. } => 0,
+            Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
                 columns.iter().map(of_column).sum()
             }
             Payload::Encoded(Encoded::Written { bytes, .. }) => *bytes,
-            Payload::Encoded(Encoded::Rows { bytes, .. }) => bytes.len() as u64,
             Payload::Encoded(Encoded::Files { files, .. }) => files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
-            Payload::Result(Finished::Part(ResultPart { data: ResultData::Table(table), .. }))
+            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
             | Payload::Encoded(Encoded::Table(table)) => table.get_array_memory_size() as u64,
         }
     }
@@ -248,8 +234,8 @@ pub enum To {
 
 /// What the runtime runs: one instance of one stage.
 ///
-/// - An instance handles one call at a time, each on any thread. It never waits for memory or for the work of another
-///   instance; it computes, sends and returns. It may wait for a disk, and for a lock whose holder only writes to one.
+/// - An instance handles one call at a time, each on any thread. It never waits, neither for memory nor for another
+///   instance; it computes, sends and returns.
 /// - Payloads arrive in no promised order. What depends on order has to use advances.
 /// - After an error or a panic the instance is called no more.
 pub trait Operator: Send {
@@ -286,15 +272,11 @@ pub trait Out {
     ///
     /// `lease` is what the reader paid for the cells of the payload. It is given back when the other process has
     /// taken the payload in, so the payload itself must carry none: a [`State`] goes with [`Lease::none`], and its own
-    /// lease goes here. Only [`Payload::State`], [`Payload::EndOfPart`] and [`Payload::Encoded`] without
+    /// lease goes here. Only [`Payload::State`], [`Payload::NoState`] and [`Payload::Encoded`] without
     /// [`Encoded::Written`] can cross, and the stage that receives must not be an earlier one than the stage that
     /// sends. The ticket is not kept: the stage is done with an advance when all it sent away is in line. Gives an
     /// error as [`Out::send`] does, and if the run has no such process.
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()>;
-    /// Takes `bytes` that nobody has paid for, for a payload that is sent away: a state before its group closes, whose
-    /// split gets its own bytes back when its ticket is gone, or a part of [`Finished::Tables`]. The payload may then
-    /// still wait in line. Never waits: the reader does, until they are given back. After the last split nobody does.
-    fn owe(&self, bytes: u64) -> Lease;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
     ///
     /// All leases of a run together must be exactly what [`StateCost`](crate::physical::StateCost) lists, also for

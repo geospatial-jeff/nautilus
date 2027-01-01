@@ -13,10 +13,6 @@ workspace = true
 [dependencies]
 nautilus-core.workspace = true
 arrow.workspace = true
-bytes.workspace = true
-
-[dev-dependencies]
-nautilus-store.workspace = true
 
 [[bench]]
 name = "against_probe"

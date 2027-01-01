@@ -203,7 +203,8 @@ class Dataset:
           ``"y", "x"``, which gives one value per pixel for ``write_zarr``.
 
         A key that changes from cell to cell is an integer column, a raster, or a coordinate such as ``latitude``. An
-        integer column can have more different values than fit into memory; see ``spill`` of ``nautilus.run``.
+        integer column can span at most 4,194,304 values from its smallest to its largest, which the headers must state.
+        No header states the range of a computed key, so cast it to an integer type of 8 or 16 bits.
 
         A float column raises ``ValueError`` here if its type is known. Any other key that cannot be used raises
         ``NotImplementedError`` when the plan is run.
@@ -261,7 +262,6 @@ class Dataset:
         *,
         threads: int | None = None,
         memory: int | str | None = None,
-        spill: str | os.PathLike[str] | None = None,
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
@@ -272,7 +272,6 @@ class Dataset:
             [Output(self, "collect")],
             threads=threads,
             memory=memory,
-            spill=spill,
             telemetry=telemetry,
             sink=sink,
             registry=registry,
@@ -284,7 +283,6 @@ class Dataset:
         *,
         threads: int | None = None,
         memory: int | str | None = None,
-        spill: str | os.PathLike[str] | None = None,
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
@@ -299,7 +297,6 @@ class Dataset:
         result = self.run(
             threads=threads,
             memory=memory,
-            spill=spill,
             telemetry=telemetry,
             sink=sink,
             registry=registry,
@@ -312,7 +309,6 @@ class Dataset:
         *,
         threads: int | None = None,
         memory: int | str | None = None,
-        spill: str | os.PathLike[str] | None = None,
         telemetry: TelemetryConfig | None = None,
         sink: Sink | None = None,
         registry: RecorderRegistry | None = None,
@@ -323,7 +319,6 @@ class Dataset:
             [Output(self, "collect")],
             threads=threads,
             memory=memory,
-            spill=spill,
             telemetry=telemetry,
             sink=sink,
             registry=registry,
@@ -584,7 +579,7 @@ def _is_big_endian(array: Any) -> bool:
     """Whether these are integers whose bytes the engine would take in the wrong order."""
     try:
         order, kind = memoryview(array).format[:1], memoryview(array).format[1:]
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return False  # It is no array, which the engine says better.
     return order in (">", "!") and kind in tuple("hilqHILQ")
 
@@ -594,7 +589,6 @@ def run(
     *,
     threads: int | None = None,
     memory: int | str | None = None,
-    spill: str | os.PathLike[str] | None = None,
     telemetry: TelemetryConfig | None = None,
     sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
@@ -608,14 +602,12 @@ def run(
 
     ``threads`` is the number of threads that compute in this process; one per core if left out. ``memory`` is a limit
     on the whole of this process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
-    ``spill`` is a local folder for state that does not fit into it, which only a ``group_by`` with very many different
-    integers has; the system's folder for temporary files if left out. Nothing stays there after the run.
 
     ``daemons`` divides the run among this process and worker daemons, which ``nautilus worker`` starts: a list of the
     ``(host, port)`` that each listens on. The plan goes to them with the tables and rasters in it, and every process
     reads its part of the input itself. So each must find the inputs under the paths and URLs that the plan names, and
     a relative path is a file in the working folder of each. Only this process writes the outputs. A daemon keeps the
-    threads, the memory limit and the ``spill`` folder that it was started with. The connections are protected by the secret in
+    threads and the memory limit that it was started with. The connections are protected by the secret in
     ``NAUTILUS_CLUSTER_SECRET`` and by the certificates in ``NAUTILUS_CLUSTER_TLS_CERT``, ``_KEY`` and ``_CA``, if they
     are set; the daemons must have the same settings.
 
@@ -631,12 +623,11 @@ def run(
     Raises:
         TypeError: An argument is of the wrong kind.
         ValueError: The plan is wrong, such as a column that the files do not have; an output exists already; a file
-            is damaged; a sum or a count does not fit its type; ``spill`` is no folder; ``daemons`` is empty; or a daemon has another secret,
+            is damaged; a sum or a count does not fit its type; ``daemons`` is empty; or a daemon has another secret,
             or finds inputs of another layout than this process.
         NotImplementedError: The engine cannot do this yet, outputs from different inputs included.
         MemoryError: The plan cannot stay inside ``memory``, or the part of a daemon inside the limit of that daemon.
-            Raised before any data is read, with a list of what it needs. Also if a ``group_by`` has so many different
-            integers that not even a small part of their state fits.
+            Raised before any data is read, with a list of what it needs.
         OSError: A file or an address cannot be read or written, or a daemon does not answer.
         nautilus.cluster.WorkerCrashed: A daemon, or the connection to it, was lost during the run; a daemon did not
             answer in time; or a daemon is busy: it takes part in one run at a time. It is a ``RuntimeError``.
@@ -654,9 +645,7 @@ def run(
     try:
         if sampler is not None:
             sampler.start()
-        tables = _native.run(
-            document, constants, threads, limit, _folder(spill), recorder, roster, secret, tls
-        )
+        tables = _native.run(document, constants, threads, limit, recorder, roster, secret, tls)
     except BaseException as error:
         if sampler is not None:
             sampler.stop()
@@ -681,7 +670,6 @@ async def run_async(
     *,
     threads: int | None = None,
     memory: int | str | None = None,
-    spill: str | os.PathLike[str] | None = None,
     telemetry: TelemetryConfig | None = None,
     sink: Sink | None = None,
     registry: RecorderRegistry | None = None,
@@ -702,7 +690,6 @@ async def run_async(
             outputs,
             threads=threads,
             memory=memory,
-            spill=spill,
             telemetry=telemetry,
             sink=sink,
             registry=registry,
@@ -894,10 +881,6 @@ def _cluster(
     from nautilus.security import cluster_secret, tls_from_env
 
     return roster, cluster_secret(), tls_from_env()
-
-
-def _folder(spill: str | os.PathLike[str] | None) -> str | None:
-    return None if spill is None else os.fspath(spill)
 
 
 def _bytes(memory: int | str | None, name: str = "memory") -> int | None:

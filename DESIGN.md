@@ -41,8 +41,8 @@ engine does follows from where the key varies:
 | the cell's place in a block | `y`, `x`, or the coordinates of all these dimensions together | a dense array per block |
 | the place along one axis | `latitude` alone | an array along that axis |
 | a raster given by the user | `field_id` | an array indexed by label |
-| an integer column with a narrow range, by its headers or because its type has 8 or 16 bits | `key` | an array indexed by value |
-| any other integer column | `user_id`, a computed key of 64 bits | a hash table of the values that occur, in buckets |
+| a table column of integers in a narrow range | `key` | an array indexed by value |
+| any other integer column | | none yet: the planner refuses it |
 
 The planner makes this choice, and it is the largest one it makes: an array indexed by key counted 1,776M rows/s where
 a hash table reached 1,279M. A key that is constant within a split may have any type, because the planner turns it
@@ -100,12 +100,7 @@ so progress and memory are counted per split as if it had come at once.
 **Decoding belongs to no one; state has one owner.** Each stage consists of **instances**. The scan has no key, so
 any free instance decodes any split. State too large to keep per thread, which means one value per pixel, is divided
 by block, and each block has one instance that owns it. Small state, such as sums per field, is folded inside the
-scan, where each instance has its own copy, and merged when its group closes. A hashed key can have as many values as
-the input has rows, so there a copy has a largest size. An instance whose table is full sends it on and starts anew,
-and a hash of the value divides what it sends into buckets, each merged by one instance. So no thread and no process
-has to merge everything. DuckDB and ClickHouse divide a `group_by` in the same way. They, Trino and DataFusion also stop
-looking keys up in the first table when nearly all of them are new. Here that gained nothing: with a key that is different
-in almost every row a run took 2% longer, because a table of that size stays in the cache of a core. So state needs no locks, and a window
+scan, where each instance has its own copy, and merged when its group closes. So state needs no locks, and a window
 of one tile still uses every core. The obvious alternative, the owner of a block also decoding it, saves passing
 decoded pixels between threads, but allows no more threads than the window has blocks. Measured on the season: a
 one-tile window took 0.38 s with free decoding and 0.78 s with owners decoding. On the whole window both took 3.8 to
@@ -115,13 +110,10 @@ most 65,536 cells, whose memory the allocator can use again (see rule 4 of the m
 **Compression belongs to no one either.** A sink has one instance, because one place must make an output visible. If
 it also compressed, one core would do this for the whole run: with one compressing instance per month the season took
 4.8 to 5.0 s, and 4.2 to 4.5 s when any thread did it. So any free instance of the encode stage compresses a finished
-block and writes it as a chunk, and the sink only learns that it exists. A Parquet file is one
-file in which the row groups follow each other. There the instances compress their row groups at the same time and take
-turns to append the bytes, as the threads of DuckDB do. If they gave the bytes to the sink to write, a large result could
-wait in front of it in memory that nobody has paid for.
+block and writes it as a chunk, and the sink only learns that it exists.
 
 **An instance runs one frame at a time on whichever thread is free.** Threads belong to no operator, and an operator
-never waits for memory or for the work of another operator. Frames arrive in no promised order, because several scan
+never waits, neither for memory nor for another operator. Frames arrive in no promised order, because several scan
 instances work at once: what depends on order must use ranks and advances.
 
 **A free thread takes an instance of the last stage that has a frame waiting.** What the scan has sent is then folded,
@@ -181,8 +173,8 @@ believes it uses.
 
 1. **Fixed bytes are taken before the first read:** what the process already holds, measured at that moment, with the
    Python interpreter, the rasters and the headers in it; the buffers of each thread; and those of the open requests.
-2. **Only the reader waits.** A split pays for its compressed bytes and for what the scan can send on of it before the
-   request is sent, in rank order, and gets both back when its ticket is gone. Queues between operators therefore need no limit
+2. **Only the reader waits.** A split pays for its compressed bytes and its decoded output before the request is
+   sent, in rank order, and gets both back when its ticket is gone. Queues between operators therefore need no limit
    of their own. If nothing is under way that could give bytes back and the next split still does not fit, the run
    ends with an error; it does not wait for ever.
 3. **State is paid for when a group's first split is admitted;** if the scan holds it, once per instance and once for
@@ -190,10 +182,7 @@ believes it uses.
    not when it leaves its owner. The planner knows the order and the size of the states, so it computes the largest
    amount open at once. If the fixed bytes, that amount and one split do not fit, `run` refuses before it reads, and
    names the sizes. This is also why a plan that was accepted does not meet the error of rule 2: once the splits
-   admitted before have finished, no more is open than the planner computed. How many values a hashed key has is not
-   known before the end. So its room is settled before the run too, from the rows of the input and the limit. Taking
-   the bytes when they are needed would not help: a group gives its bytes back only after its last split, and the splits
-   before that are what needs more. What a run finds beyond that room is written to a disk, see the next section.
+   admitted before have finished, no more is open than the planner computed.
 4. **Blocks of 64 KiB and more come straight from the operating system,** because the allocator keeps blocks that
    another thread frees: with blocks up to 1 MiB left to it, a test graph of the runtime with a limit of 400 MB had
    520 to 560 MB resident. A freed block waits for the next block of its size where that is safe, because one that
@@ -215,24 +204,6 @@ believes it uses.
 for each output the one that reads group by group and within a group block row by block row. It takes the one that needs
 the fewest bytes at once. The season then has a few rows of tiles open and not whole months: what a checkpoint would
 save is 5 to 53 MB, where reading scene by scene makes it up to 232 MB, in the same time.
-
-## State that does not fit into memory
-
-Only a hashed key can have state whose size nobody knows before the run. **A bucket that is full is written out, and its
-group is finished in pieces.** What is written is in the order of divisions of the hash. When the group closes, the
-divisions are read back and merged, a few at a time, and each time gives one table of the result. Equal values are in the same division of every piece, so no value comes twice. It is
-what ClickHouse does, with the buckets of the whole table in the place of divisions. DuckDB and DataFusion write out too:
-DuckDB its partitions, and DataFusion sorted runs that it merges. Sorting costs more than dividing by a hash, and its
-gain, a result in order, is promised by nobody here.
-
-**It is on unless the disk refuses,** as in DuckDB and DataFusion, because a run that takes longer is better than one that
-fails after an hour. Trino has it off by default. The system's folder for temporary files is used unless the user names
-another one. A process writes to one file without a name, so the system frees the space also when the process is killed.
-
-**`group_by` knows a store and not a disk.** It hands over an object and gets a number for it, and later reads ranges of
-objects. An object is never changed and is written in one call. That is what a file and an object store can both do: on S3
-an object is one upload and a range is one request. So a bucket as the place for state needs a second implementation in
-`nautilus-store`, and nothing in `group_by` changes.
 
 ## A run on several processes
 
@@ -289,15 +260,9 @@ block on one machine, but then every group would be in every process.
 **A group that the deal cuts is merged in one of the processes that have a part of it.** Which one follows from the
 deal by a rule, so every process knows it without a message, and the merging is spread over the processes. Each
 process closes its part at its own mark and sends it there. The merger does not wait for a mark: it knows from the
-deal how many processes have splits of the group, each of them completes exactly one part, also if it found no cell, and
-the group is finished when the last part is in. A group with a hashed key is merged by bucket, and the buckets are
-spread over the processes that have a part of the group. Of a bucket that is merged elsewhere a process holds nothing:
-when a table of its scan is full, what it found goes to the home at once, and its part is complete when it has said
-in how many pieces it came. So each process needs room only for the values that it merges, and every further process
-adds room for more. Trino and Spark do the same. The price is that a value that many tables have found is sent once from
-each, where a process that merged first would send it once. Merging first was built and taken out (`528d1af`): with
-two threads in each of four pods, 90,000 network ids took 0.53 s either way, and 9.8 million addresses 1.54 s in place of
-1.46 s. This is the one place where an operator counts its inputs. It is safe where barriers were not, because the number is fixed before the first read, and because a process sends its part only
+deal how many processes have splits of the group, each of them sends exactly one part, also if it found no cell, and
+the group is finished when the last part is in. This is the one place where an operator counts its inputs. It is safe
+where barriers were not, because the number is fixed before the first read, and because a process sends its part only
 when its own tickets say that the part is complete. A part that never comes leaves the group unfinished, and the run
 then fails instead of writing less.
 
@@ -319,8 +284,7 @@ ends.
 
 **All sinks are in the calling process.** One place must make an output visible, a local path exists only where the
 call was made, and `collect` returns its table there. The other processes compress the parts they finish and send
-them; the calling process writes them. In Spark and Trino every worker writes files of its own, which needs a store that
-all of them reach. The price is that every byte of the results passes through one process. For
+them; the calling process writes them. The price is that every byte of the results passes through one process. For
 the tables and arrays of groups that the target jobs write this is little beside the input. For an array as large as
 its input it is the limit of scaling out, and "What attaches later" says how it goes away.
 
@@ -518,7 +482,7 @@ same byte ranges.
 bring joins, sorts, spill and SQL. But its operators know no unit smaller than their whole input: they finish at its
 end, cannot wait for memory, and count only the bytes they declare. Arrays, shared scans, the memory limit, arriving
 data and checkpoints would all be built around it, and then it runs one aggregate. It adds 21 MB, and 105 s to a clean
-build. *Reconsider* when a job needs a join, a sort, SQL or text keys: a table step can
+build. *Reconsider* when a job needs a join, a sort, SQL, text keys or a grouping larger than memory: a table step can
 call DataFusion from one operator, behind one crate, whose input ends at each checkpoint. Do not write those operators
 here.
 
@@ -543,7 +507,7 @@ now.
 
 | Later | Where it attaches |
 |---|---|
-| **State that is written to a bucket** | A second implementation of `Spill` in `nautilus-store`, which the address of the folder selects |
+| **Integer keys without a narrow range** | A hash table held in the scan, with one merger per range of hashes. Its size is not known beforehand, so it takes the bytes it needs and the reader pauses until they are given back. If it alone exceeds the limit the run fails and names it; there is no spill to disk |
 | **Array outputs for any window** | A step between state and encode that glues chunks from neighbouring blocks. What it holds is paid for like state |
 | **Resume a killed run** | A manifest names the last saved rank, the state files and the finished outputs. A restarted run loads them and starts its list of splits at that rank. The plan must be the same, so a plan can be written to a file and compared |
 | **Scenes that arrive over time** | The list of splits grows, and ranks are given in order of arrival. The operators do not change. More blocks stay open, so the state and the checkpoint are larger |
@@ -565,11 +529,7 @@ now.
   run on one process and on several.
 - In a run on several processes every process must reach the inputs under the same address, every result passes
   through the calling process, and a daemon serves one run at a time.
-- What a run collects is in memory as a whole, also if the state of its groups did not fit.
-- State that does not fit into memory can only be written to a local disk. In a run on several processes a daemon then
-  compresses its tables as fast as it can, and keeps those that the calling process has not taken in yet. So it can exceed
-  its limit, by at most its part of the compressed result. And every piece that was written keeps 1 KB in memory until
-  its group is finished, which adds up if a small limit meets billions of rows.
+- One thread writes a Parquet output, its compression included. That is enough for tables of groups, not for large ones.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.
 - Only the result of a `group_by` can be written or collected, and nothing but a `cast` can be applied to an aggregate.

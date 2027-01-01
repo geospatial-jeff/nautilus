@@ -32,7 +32,7 @@ PREPARE = {
         "airport-pickups",
         "congestion-surcharge",
     ],
-    ("traffic.py", "prepare"): ["network-traffic", "address-traffic"],
+    ("traffic.py", "prepare"): ["network-traffic"],
     ("climate.py", "prepare"): ["zonal-temperature", "temperature-extremes"],
     ("satellite.py", "prepare", DATA): ["satellite-images"],
     ("moisture.py", "prepare"): ["crop-moisture"],

@@ -129,7 +129,7 @@ pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32
     for leader in std::iter::once(Leader::Source).chain((0..outputs.len()).map(Leader::Output)) {
         sort(splits, outputs, leader);
         close(splits, outputs, blocks);
-        let needed = largest(splits, &nautilus_operators::state_costs(outputs, splits, instances, None)?).needed();
+        let needed = largest(splits, &nautilus_operators::state_costs(outputs, splits, instances)?).needed();
         if needed < best.1 {
             best = (leader, needed);
         }

@@ -107,7 +107,7 @@ def totals(source: str | pathlib.Path, least: float = 0) -> nt.Dataset:
 def run(
     outputs: list[nt.Output], registry: _native.RecorderRegistry, threads: int = 3
 ) -> list[Any]:
-    return _native.run(*_dataset._plan(outputs), threads, None, None, registry)
+    return _native.run(*_dataset._plan(outputs), threads, None, registry)
 
 
 def total(record: _native.Snapshot, operator: str, name: str, **labels: str) -> int:

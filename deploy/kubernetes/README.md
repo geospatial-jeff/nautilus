@@ -153,7 +153,6 @@ so it needs no Service and no token.
 | threads | `limits.cpu` of each pod | one per whole CPU of the limit; without a limit one per core of the node |
 | memory | `--memory` and `limits.memory` of each pod | keep `--memory` about a quarter below the limit |
 | cache | `--cache` of the daemons | the part of `--memory` in which a daemon keeps what it has read from a bucket or over HTTP, mostly for later runs. The pods find each other by the names in `NAUTILUS_DAEMONS`; nothing else has to be set |
-| spill | `--spill` and the volume `spill` of each pod | disk for a `group_by` with more different integers than fit into `--memory`. A pod that exceeds the `sizeLimit` is evicted, so set it to a few times the size of the largest result |
 | workload size of the smoke test | `NAUTILUS_BENCH_ROWS` / `_KEYS` in `base/kustomization.yaml` | bigger `_ROWS` = longer, steadier run |
 
 Kubernetes kills a pod that exceeds `limits.memory`, and that limit also counts things outside the engine, such as files

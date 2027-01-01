@@ -119,8 +119,8 @@ pub struct Split {
     /// of [`Source::outline`](crate::Source::outline) has none.
     pub reads: Vec<ReadRange>,
     /// What the reader pays for the decoded cells of all blocks. A source gives the size of the wanted columns; the
-    /// planner replaces it by the size of the columns that the scan sends on, the filter's mask included. If
-    /// the scan folds them it is 0, or for a hashed key the most state that the cells can make overflow.
+    /// planner replaces it by the size of the columns that the scan sends on, the filter's mask included, or by 0 if
+    /// the scan folds them.
     pub decoded_bytes: u64,
 }
 

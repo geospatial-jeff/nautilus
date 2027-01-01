@@ -28,11 +28,10 @@ fn reduction(shape: &[usize], key: KeyLayout, columns: Vec<ValueType>, of: [Aggr
         groups: 1,
         keys: vec![("key".into(), key)],
         aggregates: of.into(),
-        missing: vec![false; columns.len()],
         columns,
         grid: Arc::new(BlockGrid { axes, item_axis: None }),
     };
-    build(&Arc::new(spec), Place::Whole, vec![1].into(), None).unwrap()
+    build(&Arc::new(spec), Place::Whole, vec![1].into()).unwrap()
 }
 
 fn fold(into: &mut dyn Reduction, shape: Shape, selected: Option<&[u8]>, columns: &[Column<'_>]) {

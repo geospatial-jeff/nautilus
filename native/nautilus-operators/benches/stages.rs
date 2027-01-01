@@ -16,7 +16,7 @@ use nautilus_cache::Cache;
 use nautilus_core::physical::{HeldBy, Labels, PhysicalPlan, Place};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{
-    Account, Error, FetchedBlock, Finished, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
+    Account, Error, FetchedBlock, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
 };
 use nautilus_engine::planner;
 use nautilus_store::Store;
@@ -109,8 +109,7 @@ fn by_loop(plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let mut reductions: Vec<Vec<Box<dyn Reduction>>> = vec![];
     let mut sinks = vec![];
     for mut output in plan.outputs {
-        let build =
-            |place, closes: &Arc<[Rank]>| nautilus_reduce::build(&output.reduction, place, closes.clone(), None);
+        let build = |place, closes: &Arc<[Rank]>| nautilus_reduce::build(&output.reduction, place, closes.clone());
         reductions.push(match &output.held {
             HeldBy::Scan { closes } => vec![build(Place::Whole, closes).unwrap()],
             HeldBy::Owners { closes } => {
@@ -136,8 +135,7 @@ fn by_loop(plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
                 for (places, (encoder, sink)) in reductions.iter_mut().zip(&mut sinks) {
                     for reduction in places {
                         for state in reduction.close(mark)? {
-                            let Finished::Part(part) = reduction.finish(state)? else { unreachable!("nothing spills") };
-                            sink.add(encoder.encode(part)?)?;
+                            sink.add(encoder.encode(reduction.finish(state)?)?)?;
                         }
                     }
                 }
@@ -152,9 +150,7 @@ fn by_stages(mut plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let closes = nautilus_operators::closing_ranks(&plan.outputs);
     plan.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
     let (end, outputs) = (fetched.len(), plan.outputs.len());
-    let spill = nautilus_store::spill(None, None).unwrap();
-    let mut stages =
-        nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None, &spill).unwrap();
+    let mut stages = nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None).unwrap();
     let out = Recorder { sent: RefCell::default(), tables: RefCell::new(vec![None; outputs]), account: Arc::new(Free) };
     let (seconds, done) = timed(|| -> Result<()> {
         for (rank, (split, blocks)) in fetched.into_iter().enumerate() {
@@ -212,9 +208,6 @@ impl Out for Recorder {
     fn send_away(&self, process: usize, _: To, _: usize, _: Payload, _: Lease) -> Result<()> {
         // The stages are built without a share, and then nothing leaves the process.
         Err(Error::internal(format!("a run on one process sends to process {process}")))
-    }
-    fn owe(&self, bytes: u64) -> Lease {
-        self.lease(bytes)
     }
     fn lease(&self, bytes: u64) -> Lease {
         Lease::new(bytes, self.account.clone())

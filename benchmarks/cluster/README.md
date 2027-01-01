@@ -1,6 +1,6 @@
 # The cluster tests
 
-Tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
+Ten tests of a run that is divided among the pods of a Kubernetes cluster. Each runs one job on one pod and then
 divided among two, three and four pods with one CPU each. A run on N pods has N times the CPUs of a run on one, so
 the time on one pod divided by N is what a divided run would take if dividing it cost nothing. Every result is
 compared with an expected one, and a run with another result fails.
@@ -18,11 +18,11 @@ if it runs a part of the engine that no other does; what a verb means is tested 
 |---|---|
 | Input | Parquet (`zone-revenue` and others), GeoTIFF (`satellite-images`, `crop-moisture`, `monthly-means`), Zarr (`zonal-temperature`, `temperature-extremes`) |
 | Key with a few hundred values | the four on trip records |
-| Key with values anywhere among millions | `network-traffic` with 90,000 of them, `address-traffic` with ten million |
+| Key with millions of possible values | `network-traffic` |
 | Key that is the same for a whole image or chunk | `satellite-images`, `crop-moisture`, `monthly-means`, `zonal-temperature` |
 | Key that is a coordinate, a raster, the place of a cell | `zonal-temperature`; `satellite-images`, `crop-moisture`; `satellite-images`, `temperature-extremes` |
 | Filter with and, or, not | `crop-moisture` |
-| Output | a table in the calling process (most), Parquet (`network-traffic`, `address-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
+| Output | a table in the calling process (most), Parquet (`network-traffic`, `satellite-images`), Zarr (`temperature-extremes`, `satellite-images`) |
 
 ## The four tests on trip records
 
@@ -43,21 +43,17 @@ publishes them under the name "High Volume For-Hire Vehicle" trip records: 12 Pa
 The four jobs have one shape: read a few columns of every trip, keep some of the trips, and add them up by a key
 with a few hundred values. The result of `zone-revenue` has 262 rows, and on four pods each of the other three
 sends the calling pod 1.7 to 3.7 MB. So these tests show what reading from a shared store and dividing that
-reading cost, and not what sending many rows between pods costs. `address-traffic` below shows that. Nautilus cannot yet run the other jobs that such records are
-used for, such as writing out the trips that a filter keeps or counting the trips of each hour:
-`IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
+reading cost, and not what sending many rows between pods costs, which `network-traffic` shows. Nautilus cannot
+yet run the other jobs that such records are used for, such as writing out the trips that a filter keeps or
+counting the trips of each hour: `IMPLEMENTATION_PLAN.md`, step 5, has them as items 1 and 3.
 
-## The two tests on page views
+## The test on page views
 
 `network-traffic` counts the page views that came from each network, with their reloads and the mean width of the
 screens, and writes a Parquet file. The input is the 100 million page views of the ClickBench benchmark in 100 Parquet
-files with 14.7 GB. The numbers of the networks span four million values, of which 89,907 occur, in no order. So
-every pod meets most of them, and the pods merge them together, each its share.
-
-`address-traffic` computes the same for each address that a visitor came from. There are about ten million, most of them
-with a few views, so what the pods send each other and hold is large beside what they read.
-
-The expected results are what pyarrow computes.
+files with 14.7 GB. The numbers of the networks span almost the 4,194,304 values that a key may span, and lie in no
+order. So every pod holds a state for all of them and sends it to the pod that merges: little is read and much is sent.
+The expected result is what pyarrow computes.
 
 ## The two tests on temperatures
 
@@ -164,13 +160,13 @@ three daemons read nothing from the bucket, and the run takes as long as before.
 
 | Test | 1 pod | 2 pods | 3 pods | 4 pods |
 |---|---|---|---|---|
-| `zone-revenue` | 9.14 | 4.63 (1.97) | 3.15 (2.90) | 2.41 (3.80) |
-| `trip-minutes` | 5.86 | 3.00 (1.95) | 2.16 (2.71) | 1.64 (3.57) |
-| `airport-pickups` | 8.40 | 4.29 (1.96) | 2.98 (2.82) | 2.27 (3.70) |
-| `congestion-surcharge` | 5.41 | 2.92 (1.85) | 1.99 (2.71) | 1.54 (3.50) |
-| `satellite-images` | 9.13 | 5.15 (1.77) | 3.71 (2.46) | 3.05 (2.99) |
-| `network-traffic` | 2.17 | 1.25 (1.74) | 0.97 (2.24) | 0.77 (2.83) |
-| `zonal-temperature` | 16.30 | 8.39 (1.94) | 5.82 (2.80) | 4.49 (3.63) |
-| `temperature-extremes` | 21.75 | 11.24 (1.93) | 7.57 (2.87) | 5.79 (3.76) |
-| `crop-moisture` | 12.71 | 6.96 (1.83) | 4.94 (2.57) | 3.80 (3.34) |
-| `monthly-means` | 17.62 | 9.09 (1.94) | 5.99 (2.94) | 4.69 (3.76) |
+| `zone-revenue` | 9.07 | 4.67 (1.94) | 3.10 (2.92) | 2.35 (3.85) |
+| `trip-minutes` | 5.94 | 3.18 (1.87) | 2.24 (2.65) | 1.70 (3.49) |
+| `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
+| `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
+| `satellite-images` | 9.66 | 5.27 (1.83) | 3.74 (2.58) | 3.01 (3.21) |
+| `network-traffic` | 2.82 | 1.74 (1.62) | 1.52 (1.86) | 1.53 (1.84) |
+| `zonal-temperature` | 16.09 | 8.73 (1.84) | 5.84 (2.75) | 4.56 (3.53) |
+| `temperature-extremes` | 21.66 | 11.19 (1.94) | 7.69 (2.82) | 5.96 (3.64) |
+| `crop-moisture` | 12.80 | 7.06 (1.81) | 4.93 (2.60) | 3.88 (3.30) |
+| `monthly-means` | 17.44 | 9.21 (1.89) | 5.97 (2.92) | 4.67 (3.74) |

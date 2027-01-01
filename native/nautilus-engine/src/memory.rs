@@ -6,68 +6,19 @@
 //! In a run on several processes this is the need of one of them: what its own splits take, and what it holds for
 //! the others. Every process checks its own limit.
 
-use std::sync::Arc;
-
 use nautilus_cache::Kept;
-use nautilus_core::physical::{KeyLayout, PhysicalPlan, StateCost};
+use nautilus_core::physical::PhysicalPlan;
 use nautilus_core::{Error, Result};
-use nautilus_reduce::SCAN_KEYS;
 use nautilus_store::{BYTES_PER_REQUEST, requests};
 
 use crate::REQUESTS;
 use crate::deal;
 use crate::order::{self, Largest};
-use crate::planner::BUCKETS;
 
 /// The room that a process of several keeps for payloads of other processes that have arrived and that no stage has
 /// taken in yet. A process whose room is full reads no further payload from its connections, so its senders wait.
 /// The room is larger only if one payload can be ([`deal::largest_payload`]).
 pub const ROOM_BYTES: u64 = 64 << 20;
-
-/// The values of a hashed key for which a bucket has room at any limit. With as many the tables of the scan have their full
-/// size, so from there on the need grows with the values as a line does.
-const LEAST_KEYS: usize = SCAN_KEYS / BUCKETS as usize;
-
-/// Settles for how many values of each hashed key a bucket has room in memory, and returns the need of the process, as [`Need::of`]
-/// does.
-///
-/// Each key gets room for as many values as its input can have at most. If all of that takes more than three quarters of
-/// what the limit leaves, the keys get those, and the rest stays for splits that are read ahead.
-pub fn fit(plan: &mut PhysicalPlan, kept: Option<&Kept>, limit: u64) -> Result<Need> {
-    let most: Vec<_> = hashed_keys(plan).map(|most| *most).collect();
-    if most.is_empty() {
-        return Need::of(plan, kept);
-    }
-    let all = Need::of(plan, kept)?.total();
-    set_keys(plan, &most.iter().map(|&most| most.min(LEAST_KEYS)).collect::<Vec<_>>())?;
-    let least = Need::of(plan, kept)?.total();
-    let share = (limit.saturating_sub(least) as f64 * 0.75 / all.saturating_sub(least).max(1) as f64).min(1.0);
-    let settled = most.iter().map(|&most| {
-        let least = most.min(LEAST_KEYS);
-        least + ((most - least) as f64 * share) as usize
-    });
-    set_keys(plan, &settled.collect::<Vec<_>>())?;
-    Need::of(plan, kept)
-}
-
-/// The number of values of each hashed key for which a bucket has room.
-fn hashed_keys(plan: &mut PhysicalPlan) -> impl Iterator<Item = &mut usize> {
-    let keys = plan.outputs.iter_mut().flat_map(|output| &mut Arc::make_mut(&mut output.reduction).keys);
-    keys.filter_map(|(_, key)| if let KeyLayout::Hashed { most, .. } = key { Some(most) } else { None })
-}
-
-fn set_keys(plan: &mut PhysicalPlan, settled: &[usize]) -> Result<()> {
-    hashed_keys(plan).zip(settled).for_each(|(most, settled)| *most = *settled);
-    let routes = plan.share.as_ref().map(|share| &share.routes[..]);
-    plan.state = nautilus_operators::state_costs(&plan.outputs, &plan.splits, plan.instances, routes)?;
-    Ok(())
-}
-
-/// The state that the reader of this process pays for, of one output.
-pub fn costs_of(plan: &PhysicalPlan, output: usize) -> Result<Vec<StateCost>> {
-    let routes = plan.share.as_ref().map(|share| std::slice::from_ref(&share.routes[output]));
-    nautilus_operators::state_costs(std::slice::from_ref(&plan.outputs[output]), &plan.splits, plan.instances, routes)
-}
 
 /// Bytes, by what needs them.
 pub struct Need {
@@ -101,9 +52,10 @@ impl Need {
         let requests = REQUESTS.min(sent) as u64;
         let largest = order::largest(&plan.splits, &plan.state);
         let mut state = vec![];
-        for (number, output) in plan.outputs.iter().enumerate() {
-            let costs = costs_of(plan, number)?;
-            let is_open = |cost: &&StateCost| (cost.opens..cost.closes).contains(&largest.rank);
+        for output in &plan.outputs {
+            let costs = nautilus_operators::state_costs(std::slice::from_ref(output), &plan.splits, plan.instances)?;
+            let is_open =
+                |cost: &&nautilus_core::physical::StateCost| (cost.opens..cost.closes).contains(&largest.rank);
             state.push((output.name.clone(), costs.iter().filter(is_open).map(|cost| cost.bytes).sum()));
         }
         let room = if plan.share.is_some() { ROOM_BYTES.max(deal::largest_payload(plan)?) } else { 0 };

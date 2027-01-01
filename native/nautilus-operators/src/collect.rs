@@ -2,21 +2,12 @@
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
-use arrow::datatypes::SchemaRef;
 use nautilus_core::{Encoded, Encoder, Error, Result, ResultData, ResultPart, Sink};
 
 /// Returns the rows to the caller. Only small results can take this way: nothing but the machine bounds them.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Collect {
-    schema: SchemaRef,
     parts: Vec<RecordBatch>,
-}
-
-impl Collect {
-    /// A table with these columns, which all parts must have.
-    pub fn new(schema: SchemaRef) -> Collect {
-        Collect { schema, parts: vec![] }
-    }
 }
 
 impl Sink for Collect {
@@ -39,7 +30,8 @@ impl Sink for Collect {
         Ok(())
     }
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
-        Ok(Some(concat_batches(&self.schema, &self.parts)?))
+        let first = self.parts.first().ok_or_else(|| Error::internal("collect got no part"))?;
+        Ok(Some(concat_batches(&first.schema(), &self.parts)?))
     }
 }
 

@@ -139,7 +139,6 @@ impl World {
             group_keys: vec![("group".into(), numbers)],
             groups: self.groups,
             columns: vec![ValueType::Float32, ValueType::Int64],
-            missing: vec![true; 2],
             keys,
             aggregates,
             grid: Arc::new(self.source.grid.clone()),
@@ -308,15 +307,11 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
         expected.push(world.expected(|place, _| Some(of_row[place[first]] as i64).filter(|at| *at < 3)));
     } else {
         let range = KeyLayout::Range { column: 1, low: -3, len: 7, value_type: ValueType::Int64 };
-        let hashed = KeyLayout::Hashed { column: 1, value_type: ValueType::Int64, buckets: 4, most: 7 };
         designs.push(("range", vec![("key".into(), range)]));
-        designs.push(("hashed", vec![("key".into(), hashed)]));
         let keys = &world.source.columns[2];
         let is_missing = |at: usize| keys.valid.as_ref().is_some_and(|valid| valid[at] == 0);
         let values = i64::slice(&keys.values).unwrap();
-        for _ in ["range", "hashed"] {
-            expected.push(world.expected(|_, at| (!is_missing(at)).then_some(values[at])));
-        }
+        expected.push(world.expected(|_, at| (!is_missing(at)).then_some(values[at])));
     }
 
     let names: Vec<_> = designs.iter().map(|(name, _)| *name).collect();
@@ -325,7 +320,12 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
     let found: Vec<_> = kept.iter().map(|kept| world.found(kept)).collect();
     for (at, name) in names.iter().enumerate() {
         assert_eq!(found[at], expected[at], "{name}");
-        assert_eq!(kept[at].added, kept[at].parts.len(), "{name}");
+        let least = schemas[at].is_some() as usize;
+        assert_eq!(
+            kept[at].added,
+            kept[at].parts.len().max(least),
+            "{name}: a table without rows only if nothing came"
+        );
         for part in &kept[at].parts {
             match part {
                 ResultData::Table(table) => assert_eq!(Some(table.schema()), schemas[at], "{name}"),
@@ -333,14 +333,14 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
             }
         }
     }
-    if schemas[1].is_none() {
+    if names.len() > 2 {
         assert_eq!(found[1], found[2], "owners and scan");
         // Also a block in which the filter dropped every cell.
         let group = |split: &Split| world.group_of_item[split.item as usize];
         let read = world.splits.iter().flat_map(|split| split.blocks.iter().map(move |&block| (group(split), block)));
         let written = kept[1].parts.iter().map(|part| match part {
             ResultData::Block { group, block, .. } => (*group, *block),
-            _ => panic!("owners give blocks"),
+            ResultData::Table(_) => panic!("owners give blocks"),
         });
         assert_eq!(written.collect::<BTreeSet<_>>(), read.collect(), "a block for each that was read");
     }
@@ -461,7 +461,7 @@ fn an_input_without_splits_gives_a_table_without_rows() {
     for count in 1..=3 {
         let part = |_: usize| {
             let mut output = world.output(&design, &[], Keep::default());
-            output.sink = Box::new(nautilus_operators::Collect::new(schema.clone()));
+            output.sink = Box::new(nautilus_operators::Collect::default());
             Part { splits: vec![], outputs: vec![output], instances: 3 }
         };
         let mut processes = common::processes(&world.source, (0..count).map(part).collect(), false);
@@ -500,32 +500,12 @@ fn a_range_of_the_splits_pays_for_and_closes_only_its_own_groups() {
             };
             let expected: Vec<StateCost> = ranks.iter().map(cost).collect();
             let outputs = [output];
-            let costs = nautilus_operators::state_costs(&outputs, splits, instances, None).unwrap();
+            let costs = nautilus_operators::state_costs(&outputs, splits, instances).unwrap();
             assert_eq!(costs, expected, "seed {seed}, {}", design.0);
             assert_eq!(nautilus_operators::groups(&outputs[0]), ranks.len() as u64, "seed {seed}, {}", design.0);
             let closes: BTreeSet<Rank> = ranks.values().map(|(_, closes)| *closes).collect();
             assert_eq!(nautilus_operators::closing_ranks(&outputs), closes, "seed {seed}, {}", design.0);
         }
-    }
-}
-
-/// A group of a hashed key closes in every bucket, and the reader has counted it as open once. That none is open at the
-/// end is checked by `common::run`.
-#[test]
-fn a_group_in_buckets_is_open_once_and_closes_in_each() {
-    for seed in 0..40 {
-        let mut random = Random(seed);
-        let world = World::new(Kind::Table.grid(&mut random), false, &mut random);
-        let hashed = KeyLayout::Hashed { column: 1, value_type: ValueType::Int64, buckets: 4, most: 7 };
-        let designs: [Design; 1] = [("hashed", vec![("key".into(), hashed)])];
-        let parts = world.parts(&designs, &[Keep::default()], 1, 3, &mut random);
-        let mut processes = common::processes(&world.source, parts, true);
-        common::run(&mut processes, &mut random);
-        let groups: BTreeSet<_> = world.splits.iter().map(|split| world.group_of_item[split.item as usize]).collect();
-        let read = processes[0].recorded.as_ref().unwrap().run.read();
-        let closed = read.iter().flat_map(|instance| &instance.counters);
-        let closed: u64 = closed.filter(|entry| is_of(entry, "output.groups_closed", 0)).map(|entry| entry.2).sum();
-        assert_eq!(closed, 4 * groups.len() as u64, "seed {seed}");
     }
 }
 

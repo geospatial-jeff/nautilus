@@ -64,8 +64,7 @@ pub struct OutputColumns {
 /// is [`NEVER`] for a group without a split.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldBy {
-    /// Every instance of the scan folds its own copy, and keepers add them up: one, or one per bucket of a
-    /// [`KeyLayout::Hashed`] ([`ReductionSpec::kept_at`]). For state that is smaller than its input.
+    /// Every instance of the scan folds its own copy, and one keeper adds them up. For state that is small.
     Scan {
         /// Per group.
         closes: Arc<[Rank]>,
@@ -99,10 +98,8 @@ pub struct ReductionSpec {
     pub group_keys: Vec<(String, ArrayRef)>,
     /// Number of groups.
     pub groups: u32,
-    /// The types of the strip's columns, which [`Aggregate::column`] and the keys name by their place.
+    /// The types of the strip's columns, which [`Aggregate::column`] and [`KeyLayout::Range`] name by their place.
     pub columns: Vec<ValueType>,
-    /// Whether each of them can have a mask. `false` promises that it never does.
-    pub missing: Vec<bool>,
     /// The keys that vary within a split. No keys means one value per group.
     pub keys: Vec<(String, KeyLayout)>,
     /// What is computed.
@@ -125,7 +122,7 @@ impl ReductionSpec {
                 KeyLayout::Cell { .. } => return None,
                 KeyLayout::Axis { values, .. } => values.data_type().clone(),
                 KeyLayout::Raster(labels) => labels.values.data_type().clone(),
-                KeyLayout::Range { value_type, .. } | KeyLayout::Hashed { value_type, .. } => value_type.arrow(),
+                KeyLayout::Range { value_type, .. } => value_type.arrow(),
             };
             fields.push(Field::new(name, data_type, false));
         }
@@ -134,14 +131,6 @@ impl ReductionSpec {
             fields.push(Field::new(&aggregate.name, aggregate.result.arrow(), aggregate.function != Function::Count));
         }
         Some(Arc::new(Schema::new(fields)))
-    }
-
-    /// The places where the states of the scan's instances come together: one, or one per bucket.
-    pub fn kept_at(&self) -> Vec<Place> {
-        match self.keys[..] {
-            [(_, KeyLayout::Hashed { buckets, .. })] => (0..buckets).map(Place::Bucket).collect(),
-            _ => vec![Place::Whole],
-        }
     }
 }
 
@@ -167,7 +156,7 @@ pub enum KeyLayout {
     },
     /// A raster of the window's last two dimensions, given by the user.
     Raster(Arc<Labels>),
-    /// An integer column whose values lie in a narrow range: the index is `value - low`.
+    /// An integer column whose values lie in a narrow range: the group is `value - low`.
     Range {
         /// Which of the strip's columns.
         column: usize,
@@ -178,32 +167,18 @@ pub enum KeyLayout {
         /// The type of the column, which is that of the key in the result.
         value_type: ValueType,
     },
-    /// Any other integer column: the index is the place of the value among those that have been found. A hash of the
-    /// value divides the state into *buckets*, each with a keeper of its own, so many threads and processes can merge.
-    Hashed {
-        /// Which of the strip's columns.
-        column: usize,
-        /// The type of the column, which is that of the key in the result.
-        value_type: ValueType,
-        /// How many buckets there are, a power of two. The same in every process of a run.
-        buckets: u32,
-        /// The most different values that a bucket of a group may have in the memory of this process. That many are
-        /// paid for, and what a bucket has beyond them goes to a [`Spill`](crate::Spill).
-        most: usize,
-    },
 }
 
 impl KeyLayout {
     /// The group of a place that belongs to none.
     pub const MISSING: u32 = u32::MAX;
-    /// The most values that this key can have in one place; `None` for [`KeyLayout::Cell`], where the block decides.
+    /// Number of groups that this key can have; `None` for [`KeyLayout::Cell`], where the block decides.
     pub fn group_count(&self) -> Option<usize> {
         match self {
             KeyLayout::Cell { .. } => None,
             KeyLayout::Axis { values, .. } => Some(values.len()),
             KeyLayout::Raster(labels) => Some(labels.values.len()),
             KeyLayout::Range { len, .. } => Some(*len as usize),
-            KeyLayout::Hashed { most, .. } => Some(*most),
         }
     }
 }
@@ -300,8 +275,6 @@ pub enum Place {
     Whole,
     /// The owner of this block.
     Block(BlockId),
-    /// The keeper of this bucket, for all blocks.
-    Bucket(u32),
 }
 
 /// What one process of a run on several processes has to know beside its own splits. The planner of every process
@@ -309,9 +282,7 @@ pub enum Place {
 ///
 /// A group whose splits all lie in one process is finished there, as in a run on one process. A group with splits in
 /// several is closed in each of them at that process's own mark, and merged in one, its *home*: every process that has
-/// splits of it sends the home's merger one part, its state or [`Payload::EndOfPart`](crate::Payload::EndOfPart). What it has
-/// of a bucket it does not hold until then: it sends on what the scan's tables have no room for, so only the home needs
-/// room for all values of a key.
+/// splits of it sends the home's merger one part, its state or [`Payload::NoState`](crate::Payload::NoState).
 #[derive(Clone, Debug)]
 pub struct Share {
     /// This process, counted from 0, the process that called the run and has the sinks.

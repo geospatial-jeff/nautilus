@@ -128,12 +128,10 @@ def difference(result: pa.Table, expected: pa.Table, keys: list[str]) -> str | N
         return f"columns {result.column_names}, expected {expected.column_names}"
     if result.num_rows != expected.num_rows:
         return f"{result.num_rows} rows, expected {expected.num_rows}"
-    by = [(key, "ascending") for key in keys]
-    got_order, want_order = pc.sort_indices(result, by), pc.sort_indices(expected, by)
+    order = [(key, "ascending") for key in keys]
+    result, expected = result.sort_by(order), expected.sort_by(order)
     for name in [*keys, *(name for name in expected.column_names if name not in keys)]:
-        # One column at a time: sorted copies of two tables of ten million rows do not fit into a pod.
-        got = result[name].combine_chunks().take(got_order)
-        want = expected[name].combine_chunks().take(want_order)
+        got, want = result[name].combine_chunks(), expected[name].combine_chunks()
         same = np.asarray(pc.equal(pc.is_null(got), pc.is_null(want)))
         if pa.types.is_floating(want.type) and name not in keys:
             a, b = (pc.fill_null(pc.cast(each, pa.float64()), 0.0) for each in (got, want))
@@ -143,7 +141,7 @@ def difference(result: pa.Table, expected: pa.Table, keys: list[str]) -> str | N
             same &= np.asarray(pc.fill_null(pc.equal(got, pc.cast(want, got.type)), True))
         if not same.all():
             at = int(np.argmin(same))
-            row = {key: expected[key][want_order[at].as_py()].as_py() for key in keys}
+            row = {key: expected[key][at].as_py() for key in keys}
             return f"{name} of {row}: {got[at].as_py()}, expected {want[at].as_py()}"
     return None
 

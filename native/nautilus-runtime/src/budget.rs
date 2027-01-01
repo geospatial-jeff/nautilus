@@ -127,16 +127,6 @@ impl Budget {
         Some(Lease::new(bytes, self.clone()))
     }
 
-    /// A lease of bytes that were not paid for. While there are splits to admit, the limit is not exceeded by more than
-    /// the admitted ones can send away, and their own bytes are not back before. After that nothing bounds it.
-    pub(crate) fn owe(self: &Arc<Self>, bytes: u64) -> Lease {
-        let mut paid = self.lock();
-        paid.now += bytes;
-        self.record(&paid);
-        drop(paid);
-        Lease::new(bytes, self.clone())
-    }
-
     /// Lets the reader go when the run has failed.
     pub(crate) fn close(&self) {
         self.lock().closed = true;
