@@ -15,10 +15,10 @@ name: bench-pinned
 # same-repo branches, so in practice every PR is gated; a fork PR would skip this job.
 on:
   pull_request:
-    paths: ["native/**", "src/**", "benchmarks/**", "pyproject.toml", "uv.lock"]
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", "src/**", "benchmarks/**", "pyproject.toml", "uv.lock"]
   push:
     branches: [main]
-    paths: ["native/**", "src/**", "benchmarks/**", "pyproject.toml", "uv.lock"]
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", "src/**", "benchmarks/**", "pyproject.toml", "uv.lock"]
   workflow_dispatch:
 
 concurrency:

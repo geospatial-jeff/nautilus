@@ -226,5 +226,5 @@ Only what a report shows to be the largest cost is worth a change, one at a time
 **One checkout, one environment and one build directory.** `maturin develop` writes the compiled module into
 `src/nautilus/`. Never share a build directory between checkouts: cargo takes the same crate in two checkouts for one
 and compares only times, so a build can finish at once with the other checkout's code in it. Copying one saves time
-and, on the Mac's file system, almost no disk: after `cp -cRp OTHER/native/target native/target` only our own crates
+and, on the Mac's file system, almost no disk: after `cp -cRp OTHER/target target` only our own crates
 are built again.

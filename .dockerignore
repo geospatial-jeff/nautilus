@@ -10,7 +10,7 @@
 .import_linter_cache
 .compose-out
 # The host's build of the engine: large, and the module is for another system but would be packed into the wheel.
-native/target
+target
 src/nautilus/_native*.so
 benchmarks
 tests

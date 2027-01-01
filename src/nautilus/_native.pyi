@@ -1,5 +1,5 @@
 # Owner: package 2 (Python API and binding).
-"""The compiled module, ``native/nautilus-py``."""
+"""The compiled module, ``crates/nautilus-py``."""
 
 from collections.abc import Callable
 from typing import Any, TypedDict

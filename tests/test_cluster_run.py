@@ -2,7 +2,7 @@
 do their part of it, and that it ends in every process when one of them fails or the run is stopped.
 
 The daemons are those of ``tests/test_cluster_daemon.py``: processes of their own on this machine. How the processes
-talk to each other has its tests in ``native/``; here is what a caller of ``nautilus.run`` sees.
+talk to each other has its tests in ``crates/``; here is what a caller of ``nautilus.run`` sees.
 """
 
 from __future__ import annotations

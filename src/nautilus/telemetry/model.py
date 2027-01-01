@@ -1,6 +1,6 @@
 """Telemetry value types — what the engine hands over when it is asked what it has recorded.
 
-The engine counts in ``native/nautilus-runtime`` and gives a plain dict, whose form ``RecorderRegistry.snapshot`` in
+The engine counts in ``crates/nautilus-runtime`` and gives a plain dict, whose form ``RecorderRegistry.snapshot`` in
 ``_native.pyi`` states. :func:`read_snapshot` turns it into the frozen, picklable :class:`Snapshot`, which the report
 layer reads. The only instrument that is written from Python is the :class:`Gauge`, for the hardware figures.
 """

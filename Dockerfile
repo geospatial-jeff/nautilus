@@ -30,16 +30,17 @@ RUN if [ "$TARGETARCH" != "$BUILDARCH" ]; then rustup target add "$(cat /cpu)-un
 WORKDIR /src
 # Only what the wheel build (maturin) reads: the metadata, the README it references, the engine, and the package.
 COPY pyproject.toml README.md ./
-COPY native ./native
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
-# --locked: build what native/Cargo.lock names, or fail. The two caches keep the crates that were downloaded and what
+# --locked: build what Cargo.lock names, or fail. The two caches keep the crates that were downloaded and what
 # cargo compiled from one build to the next on the same machine, so that a change to the engine compiles the crates it
 # touches and not all of them. What cargo compiled is kept for each architecture, because one would overwrite the
 # other's. The variables tell cargo, and the crates that compile C, what to compile for and with which compiler.
 # x86-64-v3 is the processors with AVX2, which servers have had since about 2013. Without it the loops over pixels get
 # the vectors of 2003, half as wide. The image does not run on older processors.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cargo-target-$TARGETARCH,target=/src/native/target \
+    --mount=type=cache,id=cargo-target-$TARGETARCH,target=/src/target \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
       cpu=$(cat /cpu); target=$cpu-unknown-linux-gnu; name=$(echo "$target" | tr - _); \
       export CARGO_BUILD_TARGET="$target"; \

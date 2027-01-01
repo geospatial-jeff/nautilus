@@ -1,7 +1,7 @@
 """The declarative catalog of nautilus metrics and events.
 
 Every metric and event nautilus emits is declared here exactly once. The engine records them by these names in
-``native/``, and a test runs jobs and fails if one of them is not declared here or has another kind or other labels
+``crates/``, and a test runs jobs and fails if one of them is not declared here or has another kind or other labels
 than declared, so the report schema can never drift from the data. For each number it states what it measures (a
 fact) and which other metrics relate to it — never what a value indicates, never a cause, never a remedy. A unit test
 checks every metric/event name, meaning, and derivation string against :data:`BANNED_ANALYSIS_WORDS`, so analysis
@@ -48,7 +48,7 @@ class Tier(IntEnum):
     FULL = 3  # + byte accounting of payloads, and an event per split
 
 
-# Fixed histogram boundaries (upper-inclusive edges). ``native/`` has the same ones. Power-of-two range covers µs..~1s
+# Fixed histogram boundaries (upper-inclusive edges). ``crates/`` has the same ones. Power-of-two range covers µs..~1s
 # and 1..16M rows.
 DURATION_US_BUCKETS: tuple[int, ...] = (
     1,

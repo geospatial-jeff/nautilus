@@ -131,10 +131,10 @@ export PYO3_PYTHON=$PWD/.venv/bin/python; unset CONDA_PREFIX    # maturin refuse
 
 uv run maturin develop --release                    # builds the engine into src/nautilus/
 uv run pytest -q                                    # tests of the Python side, through the engine
-cargo test --manifest-path native/Cargo.toml        # tests of the engine
+cargo test                                         # tests of the engine
 ```
 
-Build again after every change in `native/`, and after `uv sync`, which removes the engine from the environment. Changes
+Build again after every change in `crates/`, and after `uv sync`, which removes the engine from the environment. Changes
 in `src/nautilus/` need no build. CI also runs the formatters, clippy and mypy, as
 [`ci.yml`](.github/workflows/ci.yml) lists them.
 

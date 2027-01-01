@@ -41,7 +41,7 @@ docs = ["mkdocs-material>=9.5", "mkdocstrings[python]>=0.24", "black>=24"]
 package = false
 
 [tool.maturin]
-manifest-path = "native/nautilus-py/Cargo.toml"
+manifest-path = "crates/nautilus-py/Cargo.toml"
 python-source = "src"
 module-name = "nautilus._native"
 

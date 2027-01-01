@@ -17,7 +17,7 @@ import nautilus as nt
 from nautilus import _dataset, col
 
 # The planner's tests in the engine start from the same files.
-PLANS = pathlib.Path(__file__).parents[1] / "native/nautilus-core/tests/plans"
+PLANS = pathlib.Path(__file__).parents[1] / "crates/nautilus-core/tests/plans"
 
 SCENES = pa.table(
     {

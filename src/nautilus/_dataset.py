@@ -2,7 +2,7 @@
 """The verbs, and the plan document they build.
 
 A ``Dataset`` is a node and the nodes before it. ``_plan`` numbers the nodes of all outputs, and a node that
-two outputs use gets one number, which is what makes them share one scan. ``native/nautilus-core/tests/plans/`` has the
+two outputs use gets one number, which is what makes them share one scan. ``crates/nautilus-core/tests/plans/`` has the
 documents of the three target jobs.
 
 No verb opens a file. Each checks what can be known without one and begins its message with its own name; the planner

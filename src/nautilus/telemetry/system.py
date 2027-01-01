@@ -36,7 +36,7 @@ class SystemSampler:
 
     A registry makes one for its run. A worker daemon makes one for all its runs, so the lowest and highest level of
     a gauge there can be from before a run. The calling process does not show those: ``Others::set`` in
-    ``native/nautilus-engine/src/figures.rs`` says what it shows in their place.
+    ``crates/nautilus-engine/src/figures.rs`` says what it shows in their place.
     """
 
     def __init__(
@@ -89,7 +89,7 @@ class SystemSampler:
     def row_json(self) -> str | None:
         """:meth:`snapshot` as JSON, for the argument ``sample`` of ``_native.serve``; ``None`` if no reading succeeds.
 
-        The engine reads the text as a ``Row`` of ``native/nautilus-engine/src/figures.rs``, so the keys are the
+        The engine reads the text as a ``Row`` of ``crates/nautilus-engine/src/figures.rs``, so the keys are the
         fields of that struct, and every level is rounded to a whole number, which is all a ``Row`` holds. The row
         has no node: the engine knows which process it comes from.
         """

@@ -107,7 +107,7 @@ def test_the_row_for_a_worker_daemon_is_json_with_whole_numbers() -> None:
     text = sampler.row_json()
     assert text is not None
     row = json.loads(text)
-    # The fields of `Row` in native/nautilus-engine/src/figures.rs, which reads this text.
+    # The fields of `Row` in crates/nautilus-engine/src/figures.rs, which reads this text.
     gauges = {name: (labels, levels) for name, labels, levels in row.pop("gauges")}
     about = {"operator_id": "process", "op_class": "SystemSampler", "kind": "process"}
     assert row == about | {"subtask_index": 0, "counters": [], "histograms": []}

@@ -16,7 +16,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## The job graph
 
-*Source: `plan.rs`, `source.rs`, `data.rs` and `operator.rs` in `native/nautilus-core/src`.*
+*Source: `plan.rs`, `source.rs`, `data.rs` and `operator.rs` in `crates/nautilus-core/src`.*
 
 - **Dataflow graph (topology)** — The directed graph of verbs that specifies
   the computation (`Plan`). It is fixed before the run starts and does not change while running.
@@ -62,7 +62,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## From graph to run (compile)
 
-*Source: `src/nautilus/_dataset.py`, `native/nautilus-engine`.* How a described job becomes a runnable artifact.
+*Source: `src/nautilus/_dataset.py`, `crates/nautilus-engine`.* How a described job becomes a runnable artifact.
 
 - **Dataset** — The fluent builder (`nautilus.Dataset`): an immutable handle on a dataflow under
   construction. Each *verb* returns a new Dataset that adds one node; a *terminal* executes it. It
@@ -93,8 +93,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## Frames — what moves between stages
 
-*Source: `data.rs`, `values.rs` and `operator.rs` in `native/nautilus-core/src`; `threads.rs` and `track.rs` in
-`native/nautilus-runtime/src`.* Every frame carries either a **payload** or an **advance**, and a **ticket**.
+*Source: `data.rs`, `values.rs` and `operator.rs` in `crates/nautilus-core/src`; `threads.rs` and `track.rs` in
+`crates/nautilus-runtime/src`.* Every frame carries either a **payload** or an **advance**, and a **ticket**.
 
 - **Frame** — What an instance handles in one call (`Frame`).
 - **Payload (data frame)** — The data of a frame (`Payload`): a block whose bytes have arrived, a chunk of
@@ -127,7 +127,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## Time
 
-*Source: `native/nautilus-runtime/src`.*
+*Source: `crates/nautilus-runtime/src`.*
 
 - **Processing time** — Wall-clock time on the machine running the job.
   Used for the figures of the report; no verb can read it.
@@ -137,7 +137,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## State
 
-*Source: `state.rs` and `physical.rs` in `native/nautilus-core/src`; `native/nautilus-reduce`.*
+*Source: `state.rs` and `physical.rs` in `crates/nautilus-core/src`; `crates/nautilus-reduce`.*
 
 - **Keyed state** — What `group_by` keeps per key while cells arrive (for example, a running sum and
   count per station, from which the mean is made at the end) (`State`).
@@ -174,7 +174,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## Execution and flow control
 
-*Source: `native/nautilus-runtime` (the data path), `native/nautilus-engine` (the call that runs it).*
+*Source: `crates/nautilus-runtime` (the data path), `crates/nautilus-engine` (the call that runs it).*
 
 - **Compute thread** — One of the `threads` of a process. It takes an instance that has a frame waiting, lets
   it handle the frame, and looks for the next. No thread belongs to an operator.

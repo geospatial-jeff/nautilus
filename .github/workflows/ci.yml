@@ -14,9 +14,9 @@ jobs:
       - run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt && rustup default 1.101.0
       - run: uv venv --python '>=3.14' && uv sync --locked
       - run: echo "PYO3_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
-      - run: cargo fmt --manifest-path native/Cargo.toml --all --check
-      - run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --manifest-path native/Cargo.toml --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --locked
       - run: uv run maturin develop --release --locked
       - run: uv run pytest -q
       - run: uv run mypy

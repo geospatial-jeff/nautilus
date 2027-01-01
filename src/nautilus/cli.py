@@ -517,7 +517,7 @@ def _agent_prompt(description: str, report: RunReport | None) -> str:
         "- `DESIGN.md` — architecture and the telemetry design",
         "- `IMPLEMENTATION_PLAN.md` — staged plan and current status",
         "- `src/nautilus/` — the verbs, the telemetry and this command, in Python",
-        "- `native/` — the engine, in Rust",
+        "- `crates/` — the engine, in Rust",
         "- `docs/telemetry-reference.md` — every metric nautilus records, defined",
         "",
         "## How to work",
