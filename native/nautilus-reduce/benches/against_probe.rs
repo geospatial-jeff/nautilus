@@ -32,7 +32,7 @@ fn reduction(shape: &[usize], key: KeyLayout, columns: Vec<ValueType>, of: [Aggr
         columns,
         grid: Arc::new(BlockGrid { axes, item_axis: None }),
     };
-    build(&Arc::new(spec), Place::Whole, vec![1].into()).unwrap()
+    build(&Arc::new(spec), Place::Whole, vec![1].into(), None).unwrap()
 }
 
 fn fold(into: &mut dyn Reduction, shape: Shape, selected: Option<&[u8]>, columns: &[Column<'_>]) {

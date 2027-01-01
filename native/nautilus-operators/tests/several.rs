@@ -73,7 +73,8 @@ impl Rows {
         let output = PhysicalOutput { name: "sums".into(), columns, reduction: self.spec.clone(), held, sink };
         let source: Arc<dyn Source> = Arc::new(self.source.clone());
         let wanted = Wanted { columns: ["value"].map(String::from).into() };
-        nautilus_operators::stages(&source, &wanted, vec![output], 1, splits.len(), share)
+        let spill = nautilus_store::spill(None, None).unwrap();
+        nautilus_operators::stages(&source, &wanted, vec![output], 1, splits.len(), share, &spill)
     }
 
     fn stages(&self, splits: &[Split], sink: Box<dyn Sink>, share: Option<&Share>) -> Vec<Stage> {

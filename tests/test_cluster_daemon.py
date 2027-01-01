@@ -191,11 +191,11 @@ def test_the_engine_gets_the_addresses_the_limits_and_the_settings(
     files = ("node.crt", "node.key", "ca.crt")
     for name, file in zip(SETTINGS[1:4], files, strict=True):
         monkeypatch.setenv(name, file)
-    limits: dict[str, Any] = {"threads": 3, "memory": "1GB", "cache": "250MB"}
+    limits: dict[str, Any] = {"threads": 3, "memory": "1GB", "cache": "250MB", "spill": "/scratch"}
     cluster.run_daemon("0.0.0.0", 9000, "0.0.0.0", "worker-1", on_bound=print, **limits)
 
     (alone, _), (given, named) = served
-    assert alone == ("127.0.0.1", 0, "127.0.0.1", "worker-0", None, None, None, None, None)
+    assert alone == ("127.0.0.1", 0, "127.0.0.1", "worker-0", None, None, None, None, None, None)
     assert given == (
         "0.0.0.0",
         9000,
@@ -204,6 +204,7 @@ def test_the_engine_gets_the_addresses_the_limits_and_the_settings(
         3,
         10**9,
         250 * 10**6,
+        "/scratch",
         SECRET.encode(),
         files,
     )

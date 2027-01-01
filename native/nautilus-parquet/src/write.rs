@@ -1,11 +1,16 @@
 //! Tables as one Parquet file.
 //!
-//! Any thread of any process compresses a part, as a small Parquet file in memory. The sink copies the column chunks of
-//! those files into the output as they are, and makes only a footer, which says where each chunk lies.
+//! Any thread of any process compresses a part, as a small Parquet file in memory. An encoder of the sink's process copies
+//! the column chunks of that file into the output as they are, and the sink makes only a footer, which says where each
+//! chunk lies.
+//!
+//! One encoder at a time can copy, and the others that want to wait for it.
 
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
@@ -20,7 +25,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 
-/// The fewest rows of a row group, except for the last. The sink puts smaller parts together. With this size DuckDB reads a
+/// The fewest rows of a row group, except for the last. Smaller parts are put together. With this size DuckDB reads a
 /// file 3% slower than with the best one, and with a quarter of it 10% slower
 /// (<https://duckdb.org/docs/2.0/guides/performance/file_formats>).
 const LEAST_ROWS: usize = 61_440;
@@ -47,18 +52,35 @@ fn compress(table: &RecordBatch) -> Result<Bytes> {
     made.map(Bytes::from).map_err(|e| Error::internal(format!("compressing {} rows: {e}", table.num_rows())))
 }
 
+/// Compresses a part, or leaves it as it is if it is too small for a row group.
+fn compress_part(part: ResultPart) -> Result<Encoded> {
+    match part.data {
+        ResultData::Table(table) if table.num_rows() < LEAST_ROWS => Ok(Encoded::Table(table)),
+        ResultData::Table(table) => Ok(Encoded::Rows { rows: table.num_rows() as u64, bytes: compress(&table)? }),
+        ResultData::Block { .. } => Err(Error::unsupported("writing one value per cell as Parquet; use Zarr")),
+        ResultData::Tables(_) => Err(Error::internal("an encoder got a table that is not made")),
+    }
+}
+
 /// Writes the rows in no promised order: parts arrive in any, and small ones wait until they fill a row group.
 pub struct FileWriter {
     target: PathBuf,
     staged: PathBuf,
     schema: SchemaRef,
-    /// From [`Sink::open`] until [`Sink::commit`] has succeeded.
-    file: Option<SerializedFileWriter<File>>,
+    /// From [`Sink::open`] until [`Sink::commit`] has succeeded. Shared with the encoders.
+    output: Arc<Mutex<Option<Output>>>,
+    /// What the sink itself has written once the output is complete.
+    written: u64,
+}
+
+/// The file while it is written.
+struct Output {
+    file: SerializedFileWriter<File>,
     /// Parts that are too small for a row group of their own, and their rows.
     small: Vec<RecordBatch>,
     rows: usize,
-    /// The size of the file once it is closed.
-    written: u64,
+    /// The bytes that encoders have written.
+    by_encoders: u64,
 }
 
 impl std::fmt::Debug for FileWriter {
@@ -72,31 +94,23 @@ impl FileWriter {
     pub fn new(target: &Path, schema: SchemaRef) -> FileWriter {
         let mut staged = target.as_os_str().to_owned();
         staged.push(".partial");
-        let (target, staged) = (target.to_owned(), staged.into());
-        FileWriter { target, staged, schema, file: None, small: vec![], rows: 0, written: 0 }
+        FileWriter { target: target.to_owned(), staged: staged.into(), schema, output: Arc::default(), written: 0 }
     }
 
-    fn failed(&self, error: impl std::fmt::Display) -> Error {
-        Error::io(format!("{}: {error}", self.target.display()))
-    }
-
-    /// Copies the row groups of a file that [`compress`] has made, here or in another process.
-    fn append(&mut self, made: &Bytes) -> Result<()> {
-        let Some(file) = &mut self.file else { return Err(self.failed("is not open")) };
-        append(file, made).map_err(|e| self.failed(e))
-    }
-
-    /// Writes the parts that are still here.
-    fn flush(&mut self) -> Result<()> {
-        if self.rows == 0 {
-            return Ok(());
-        }
-        let table = concat_batches(&self.schema, &self.small)?;
-        (self.small, self.rows) = (vec![], 0);
-        self.append(&compress(&table)?)
+    fn failed(&self, error: impl Display) -> Error {
+        failed(&self.target, error)
     }
 }
 
+fn failed(target: &Path, error: impl Display) -> Error {
+    Error::io(format!("{}: {error}", target.display()))
+}
+
+fn lock(output: &Mutex<Option<Output>>) -> MutexGuard<'_, Option<Output>> {
+    output.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Copies the row groups of a file that [`compress`] has made, here or in another process.
 fn append(file: &mut SerializedFileWriter<impl Write + Send>, made: &Bytes) -> ParquetResult<()> {
     let footer =
         ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(made)?;
@@ -130,12 +144,14 @@ impl Sink for FileWriter {
         // Before the run, so that it does not begin if the place cannot be written to. Replaces what a killed run left.
         let file = File::create(&self.staged).map_err(|e| self.failed(e))?;
         let made = writer(file, &self.schema).and_then(ArrowWriter::into_serialized_writer);
-        self.file = Some(made.map_err(|e| self.failed(e))?.0);
+        let (file, _) = made.map_err(|e| self.failed(e))?;
+        *lock(&self.output) = Some(Output { file, small: vec![], rows: 0, by_encoders: 0 });
         Ok(())
     }
 
     fn encoder(&self) -> Result<Box<dyn Encoder>> {
-        Ok(Box::new(Compress))
+        let (target, schema, output) = (self.target.clone(), self.schema.clone(), self.output.clone());
+        Ok(Box::new(RowGroups { target, schema, output }))
     }
 
     fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>> {
@@ -148,53 +164,108 @@ impl Sink for FileWriter {
 
     fn add(&mut self, part: Encoded) -> Result<()> {
         match part {
-            Encoded::Rows { bytes, .. } => self.append(&bytes),
-            Encoded::Table(table) => {
-                self.rows += table.num_rows();
-                self.small.push(table);
-                if self.rows >= LEAST_ROWS { self.flush() } else { Ok(()) }
-            }
-            Encoded::Written { .. } | Encoded::Files { .. } => {
-                Err(Error::internal("a Parquet file got a part that is no table"))
-            }
+            Encoded::Written { .. } => Ok(()),
+            _ => Err(Error::internal("the sink of a Parquet file got a part that is not written")),
         }
     }
 
     fn commit(&mut self) -> Result<Option<RecordBatch>> {
-        self.flush()?;
-        let Some(file) = &mut self.file else { return Err(self.failed("is not open")) };
+        let mut output = lock(&self.output);
+        let Some(Output { file, small, by_encoders, .. }) = &mut *output else {
+            return Err(self.failed("is not open"));
+        };
+        if !small.is_empty() {
+            append(file, &compress(&concat_batches(&self.schema, &*small)?)?).map_err(|e| self.failed(e))?;
+        }
         // Writes the footer and what the writer has buffered. Dropping it would hide an error of that.
-        let closed = file.finish().map(|_| file.bytes_written() as u64);
-        self.written = closed.map_err(|e| self.failed(e))?;
+        file.finish().map_err(|e| self.failed(e))?;
+        self.written = file.bytes_written() as u64 - *by_encoders;
         fs::rename(&self.staged, &self.target).map_err(|e| self.failed(e))?;
-        self.file = None;
+        *output = None;
         Ok(None)
     }
 
     fn bytes_written(&self) -> u64 {
-        self.file.as_ref().map_or(self.written, |file| file.bytes_written() as u64)
+        self.written
     }
 }
 
 impl Drop for FileWriter {
     fn drop(&mut self) {
-        if self.file.is_some() {
+        if lock(&self.output).is_some() {
             // Nothing can be done about an error here, and what is left has another name than the output.
             let _ = fs::remove_file(&self.staged);
         }
     }
 }
 
-/// The encoder of every process of a run, with the sink or without it. A part that is too small for a row group goes to
-/// the sink as it is.
+/// The encoder of the process that has the sink.
+struct RowGroups {
+    target: PathBuf,
+    schema: SchemaRef,
+    output: Arc<Mutex<Option<Output>>>,
+}
+
+impl RowGroups {
+    fn with_output<T>(&self, work: impl FnOnce(&mut Output) -> ParquetResult<T>) -> Result<T> {
+        let mut output = lock(&self.output);
+        let Some(output) = &mut *output else { return Err(failed(&self.target, "is not open")) };
+        work(output).map_err(|e| failed(&self.target, e))
+    }
+
+    /// Keeps a small part, or takes all of them if they fill a row group together.
+    fn gather(&self, table: RecordBatch) -> Result<Option<Vec<RecordBatch>>> {
+        self.with_output(|of| {
+            of.rows += table.num_rows();
+            of.small.push(table);
+            let is_full = of.rows >= LEAST_ROWS;
+            Ok(is_full.then(|| {
+                of.rows = 0;
+                std::mem::take(&mut of.small)
+            }))
+        })
+    }
+}
+
+impl Encoder for RowGroups {
+    fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
+        self.store(compress_part(part)?)
+    }
+
+    fn store(&mut self, part: Encoded) -> Result<Encoded> {
+        let (rows, made) = match part {
+            Encoded::Rows { rows, bytes } => (rows, Some(bytes)),
+            Encoded::Table(table) => {
+                let rows = table.num_rows() as u64;
+                // Compressed without the lock.
+                let full = self.gather(table)?.map(|small| compress(&concat_batches(&self.schema, &small)?));
+                (rows, full.transpose()?)
+            }
+            _ => return Err(Error::internal("a Parquet file got a part that is no table")),
+        };
+        let bytes = made.map_or(Ok(0), |made| {
+            self.with_output(|of| {
+                let before = of.file.bytes_written();
+                append(&mut of.file, &made)?;
+                let bytes = (of.file.bytes_written() - before) as u64;
+                of.by_encoders += bytes;
+                Ok(bytes)
+            })
+        });
+        Ok(Encoded::Written { name: self.target.display().to_string(), bytes: bytes?, cells: rows })
+    }
+}
+
+/// The encoder of a process that does not have the sink.
 struct Compress;
 
 impl Encoder for Compress {
     fn encode(&mut self, part: ResultPart) -> Result<Encoded> {
-        match part.data {
-            ResultData::Table(table) if table.num_rows() < LEAST_ROWS => Ok(Encoded::Table(table)),
-            ResultData::Table(table) => Ok(Encoded::Rows { rows: table.num_rows() as u64, bytes: compress(&table)? }),
-            ResultData::Block { .. } => Err(Error::unsupported("writing one value per cell as Parquet; use Zarr")),
-        }
+        compress_part(part)
+    }
+
+    /// Always an error, because this process has no place to write to.
+    fn store(&mut self, _part: Encoded) -> Result<Encoded> {
+        Err(Error::internal("a process without the sink of a Parquet file was asked to store a part of it"))
     }
 }

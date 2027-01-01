@@ -78,7 +78,7 @@ fn by_cell() -> Vec<(String, KeyLayout)> {
 
 /// Bytes held while the cells are folded, and until the result is finished. `None` if a value does not fit.
 fn measure(spec: &Arc<ReductionSpec>, place: Place, columns: &[Column<'static>]) -> Option<(i64, i64)> {
-    let mut reduction = build(spec, place, vec![1].into()).unwrap();
+    let mut reduction = build(spec, place, vec![1].into(), None).unwrap();
     let shape = Shape::new(&[HEIGHT as u32, WIDTH as u32]);
     let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(2), shape, selected: None, columns: vec![] };
     let before = LIVE.get();
@@ -138,7 +138,7 @@ fn a_cast_count_sets_the_width_of_the_state() {
         let aggregates = vec![most.clone(), aggregate("clear_count", Function::Count, count)];
         let spec = spec(by_cell(), vec![ValueType::Float32], aggregates);
         assert_eq!(state_bytes(&spec, Place::Block(0)).unwrap() as usize, HEIGHT * WIDTH * (open + 1));
-        let mut reduction = build(&spec, Place::Block(0), vec![1].into()).unwrap();
+        let mut reduction = build(&spec, Place::Block(0), vec![1].into(), None).unwrap();
         let chunk = Chunk {
             item: 0,
             block: 0,

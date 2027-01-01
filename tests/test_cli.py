@@ -216,6 +216,20 @@ def test_run_with_every_tier_threads_and_memory(tier: str) -> None:
 
 @pytest.mark.usefixtures("pipelines")
 @pytest.mark.parametrize(
+    ("place", "message"),
+    [
+        ("/no/such/folder", "spill: /no/such/folder is no folder"),
+        ("s3://bucket/spill", "spill: s3://bucket/spill: only a local folder can be used"),
+    ],
+)
+def test_run_hands_on_where_to_spill(place: str, message: str) -> None:
+    result = runner.invoke(app, ["run", "jobs:totals", "--spill", place])
+    assert result.exit_code == 1
+    assert message in _norm(result.stderr)
+
+
+@pytest.mark.usefixtures("pipelines")
+@pytest.mark.parametrize(
     ("spec", "message"),
     [
         ("does-not-exist", "or 'module:function'"),
@@ -638,14 +652,15 @@ def test_worker_serves_with_its_options_and_prints_where_it_listens(
     monkeypatch.setattr(_native, "serve", serve)
     monkeypatch.setenv("NAUTILUS_ADVERTISE_HOST", "worker-7")
     local = ["worker", "--listen", "127.0.0.1:0", "--bind", "127.0.0.1"]
-    result = runner.invoke(app, [*local, "--threads", "3", "--memory", "1GB", "--cache", "250MB"])
+    limits = ["--threads", "3", "--memory", "1GB", "--cache", "250MB", "--spill", "/scratch"]
+    result = runner.invoke(app, [*local, *limits])
     assert result.exit_code == 0, result.output
     assert result.stdout == "listening on 127.0.0.1:4711\n"
     # The option comes before the environment.
     assert runner.invoke(app, [*local, "--advertise", "worker-8"]).exit_code == 0
     assert calls == [
-        ("127.0.0.1", 0, "127.0.0.1", "worker-7", 3, 10**9, 250 * 10**6, None, None),
-        ("127.0.0.1", 0, "127.0.0.1", "worker-8", None, None, None, None, None),
+        ("127.0.0.1", 0, "127.0.0.1", "worker-7", 3, 10**9, 250 * 10**6, "/scratch", None, None),
+        ("127.0.0.1", 0, "127.0.0.1", "worker-8", None, None, None, None, None, None),
     ]
 
     def taken(*given: Any, **named: Any) -> None:
@@ -710,7 +725,12 @@ def test_importing_nautilus_does_not_import_the_command() -> None:
 
 
 #: The defaults that the reference page says in words.
-_BY_MACHINE = ("one per core", "half of the machine's memory", "an eighth of the memory limit")
+_BY_MACHINE = (
+    "the system's folder for temporary files",
+    "one per core",
+    "half of the machine's memory",
+    "an eighth of the memory limit",
+)
 
 
 def test_the_reference_page_lists_the_commands_and_options_of_the_program() -> None:
@@ -740,9 +760,9 @@ def test_the_reference_page_lists_the_commands_and_options_of_the_program() -> N
     assert (listed["bench"].pop("--label"), found["bench"].pop("--label")) == ("the pipeline", "")
     # A default that depends on the machine is said in words.
     for options in listed.values():
-        for option in {"--threads", "--memory", "--cache"} & set(options):
+        for option in {"--threads", "--memory", "--cache", "--spill"} & set(options):
             assert options.pop(option) in _BY_MACHINE
     for options in found.values():
-        for option in {"--threads", "--memory", "--cache"} & set(options):
+        for option in {"--threads", "--memory", "--cache", "--spill"} & set(options):
             assert options.pop(option) == "none"
     assert listed == found

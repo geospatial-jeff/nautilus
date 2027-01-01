@@ -27,7 +27,9 @@ use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
 use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
-use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
+use nautilus_core::{
+    BlockGrid, Chunk, Error, Fetch, Result, STRIP_CELLS, Sink, Source, Split, ValueType, Varies, Wanted,
+};
 use nautilus_expr::ResultColumn;
 use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
@@ -273,10 +275,11 @@ fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) 
 }
 
 /// The most values of a hashed key that one bucket gets if there are `values`. The hash spreads them evenly but not
-/// exactly: a quarter more never happens by chance once a bucket has some hundreds.
+/// exactly: a quarter more never happens by chance once a bucket has some hundreds. A bucket makes room for
+/// [`STRIP_CELLS`] more than it has.
 fn in_bucket(values: u64) -> usize {
     let even = values.div_ceil(u64::from(BUCKETS));
-    values.min(even + even / 4 + 1000) as usize
+    values.min(even + even / 4 + STRIP_CELLS as u64) as usize
 }
 
 /// What is decided about an output before the splits are known.

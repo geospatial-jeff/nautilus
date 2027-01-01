@@ -24,11 +24,11 @@ use crate::planner::BUCKETS;
 /// The room is larger only if one payload can be ([`deal::largest_payload`]).
 pub const ROOM_BYTES: u64 = 64 << 20;
 
-/// The values that a bucket of a hashed key can have at any limit. With as many the tables of the scan have their full
+/// The values of a hashed key for which a bucket has room at any limit. With as many the tables of the scan have their full
 /// size, so from there on the need grows with the values as a line does.
 const LEAST_KEYS: usize = SCAN_KEYS / BUCKETS as usize;
 
-/// Settles how many values each hashed key of the plan may have, and returns the need of the process, as [`Need::of`]
+/// Settles for how many values of each hashed key a bucket has room in memory, and returns the need of the process, as [`Need::of`]
 /// does.
 ///
 /// Each key gets room for as many values as its input can have at most. If all of that takes more than three quarters of
@@ -50,7 +50,7 @@ pub fn fit(plan: &mut PhysicalPlan, kept: Option<&Kept>, limit: u64) -> Result<N
     Need::of(plan, kept)
 }
 
-/// The most values that each hashed key of the plan may have in a bucket.
+/// The number of values of each hashed key for which a bucket has room.
 fn hashed_keys(plan: &mut PhysicalPlan) -> impl Iterator<Item = &mut usize> {
     let keys = plan.outputs.iter_mut().flat_map(|output| &mut Arc::make_mut(&mut output.reduction).keys);
     keys.filter_map(|(_, key)| if let KeyLayout::Hashed { most, .. } = key { Some(most) } else { None })

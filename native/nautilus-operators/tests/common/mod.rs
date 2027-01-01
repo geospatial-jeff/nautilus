@@ -230,6 +230,7 @@ impl Encoder for Elsewhere {
         let cells = match &part.data {
             ResultData::Table(table) => table.num_rows(),
             ResultData::Block { shape, .. } => shape.cells(),
+            ResultData::Tables(_) => panic!("an encoder gets tables that are made"),
         };
         let mut kept = self.0.lock().unwrap();
         kept.encoded_elsewhere += 1;
@@ -688,7 +689,9 @@ pub fn processes(source: &Memory, parts: Vec<Part>, records: bool) -> Vec<Proces
             part.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
         }
         let splits = part.splits.len();
-        let stages = nautilus_operators::stages(&source, &wanted, part.outputs, part.instances, splits, share.as_ref());
+        let spill = nautilus_store::spill(None, None).unwrap();
+        let stages =
+            nautilus_operators::stages(&source, &wanted, part.outputs, part.instances, splits, share.as_ref(), &spill);
         let stages = stages.unwrap();
         let recorded = records.then(|| {
             let log = Arc::new(EventLog::new(Tier::CountersPlusEvents, 1 << 16));

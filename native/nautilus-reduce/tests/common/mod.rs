@@ -5,7 +5,8 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Int32Array, StringArray};
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Labels, NEVER, Place, ReductionSpec};
 use nautilus_core::{
-    Axis, BlockGrid, Chunk, Column, Rank, Reduction, Result, ResultPart, Shape, Strip, ValueType, Values, each_type,
+    Axis, BlockGrid, Chunk, Column, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, Spill, Strip,
+    ValueType, Values, each_type,
 };
 use nautilus_reduce::{build, result_type};
 
@@ -177,8 +178,9 @@ impl Case {
     /// Each group is merged in one of the two ways there are: in an instance that closes it at its mark, or in one
     /// that no mark closes and that gives it up by its number, as the merger of several processes does.
     ///
-    /// A hashed key is folded in the scan and merged in one keeper per bucket.
-    pub fn run(&self, random: &mut Random) -> Result<Vec<ResultPart>> {
+    /// A hashed key is folded in the scan and merged in one keeper per bucket, which has the states of all groups before
+    /// the first one closes, and writes to `spill` what is too much for it.
+    pub fn run(&self, random: &mut Random, spill: &Arc<dyn Spill>) -> Result<Vec<ResultPart>> {
         // Group `g` closes at mark `g + 1`.
         let closes: Arc<[Rank]> = (1..=self.spec.groups as Rank).collect();
         let never: Arc<[Rank]> = vec![NEVER; self.spec.groups as usize].into();
@@ -187,7 +189,7 @@ impl Case {
             false => vec![Place::Whole],
         };
         if self.spec.kept_at() != [Place::Whole] {
-            return self.run_in_buckets(random, closes);
+            return self.run_in_buckets(random, closes, spill);
         }
         let mut results = vec![];
         for place in places {
@@ -198,14 +200,14 @@ impl Case {
             random.shuffle(&mut splits);
             let mut instances = vec![];
             for _ in 0..1 + random.below(4) {
-                instances.push(build(&self.spec, place, closes.clone())?);
+                instances.push(build(&self.spec, place, closes.clone(), None)?);
             }
             for (item, block) in splits {
                 let instance = random.below(instances.len());
                 self.fold(random, item, block, &mut *instances[instance])?;
             }
             let mut last = instances.pop().unwrap_or_else(|| unreachable!());
-            let mut by_number = build(&self.spec, place, never.clone())?;
+            let mut by_number = build(&self.spec, place, never.clone(), None)?;
             for mark in 1..=self.spec.groups as Rank {
                 random.shuffle(&mut instances);
                 if random.one_in(2) {
@@ -239,31 +241,45 @@ impl Case {
 }
 
 impl Case {
-    fn run_in_buckets(&self, random: &mut Random, closes: Arc<[Rank]>) -> Result<Vec<ResultPart>> {
-        let build = |place| build(&self.spec, place, closes.clone());
-        let mut scan = (0..1 + random.below(4)).map(|_| build(Place::Whole)).collect::<Result<Vec<_>>>()?;
-        let mut keepers = self.spec.kept_at().into_iter().map(build).collect::<Result<Vec<_>>>()?;
+    fn run_in_buckets(
+        &self,
+        random: &mut Random,
+        closes: Arc<[Rank]>,
+        spill: &Arc<dyn Spill>,
+    ) -> Result<Vec<ResultPart>> {
+        let build = |place, spill| build(&self.spec, place, closes.clone(), spill);
+        let mut scan = (0..1 + random.below(4)).map(|_| build(Place::Whole, None)).collect::<Result<Vec<_>>>()?;
+        let keepers = self.spec.kept_at().into_iter().map(|place| build(place, Some(spill.clone())));
+        let mut keepers = keepers.collect::<Result<Vec<_>>>()?;
         let mut splits: Vec<_> = self.blocks().collect();
         random.shuffle(&mut splits);
         for (item, block) in splits {
             let instance = random.below(scan.len());
             self.fold(random, item, block, &mut *scan[instance])?;
         }
+        let marks = 1..=self.spec.groups as Rank;
+        let mut states = vec![];
+        for instance in &mut scan {
+            states.extend(instance.close(*marks.end())?);
+        }
+        random.shuffle(&mut states);
+        for state in states {
+            let Place::Bucket(bucket) = state.place else { panic!("a state of {:?}", state.place) };
+            keepers[bucket as usize].merge(state)?;
+        }
         let mut results = vec![];
-        for mark in 1..=self.spec.groups as Rank {
-            let mut states = vec![];
-            for instance in &mut scan {
-                states.extend(instance.close(mark)?);
-            }
-            random.shuffle(&mut states);
-            for state in states {
-                let Place::Bucket(bucket) = state.place else { panic!("a state of {:?}", state.place) };
-                keepers[bucket as usize].merge(state)?;
-            }
+        for mark in marks {
             for keeper in &mut keepers {
                 for state in keeper.close(mark)? {
                     assert_eq!(state.group as Rank, mark - 1);
-                    results.push(keeper.finish(state)?);
+                    let part = keeper.finish(state)?;
+                    let ResultData::Tables(mut tables) = part.data else {
+                        results.push(part);
+                        continue;
+                    };
+                    while let Some(table) = tables.next()? {
+                        results.push(ResultPart { data: ResultData::Table(table), lease: Lease::none() });
+                    }
                 }
             }
         }

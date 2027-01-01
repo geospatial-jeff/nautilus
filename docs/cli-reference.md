@@ -100,6 +100,7 @@ nautilus run PIPELINE [options]
 | `--head` | `5` | rows of pipeline output to preview: of the dataset, or of each Parquet file that was written (`0` for none) |
 | `--threads` | one per core | threads that compute in this process |
 | `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
+| `--spill PATH` | the system's folder for temporary files | local folder for the state of a `group_by` whose integer key has more values than fit into `--memory`; nothing stays there after the run |
 | `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process, which writes the outputs |
 
 With `--show json`, stdout holds only the JSON; the preview goes to stderr. The figures of the machine and the process, such as
@@ -151,6 +152,7 @@ nautilus worker [options]
 | `--threads` | one per core | threads that compute in this process, in every run that it takes part in |
 | `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
 | `--cache` | an eighth of the memory limit | how much of `--memory` keeps what was read from distant stores, mostly for later runs; `0` keeps nothing |
+| `--spill PATH` | the system's folder for temporary files | local folder for the state of a `group_by` whose integer key has more values than fit into `--memory`; nothing stays there after a run |
 
 The defaults of `--listen` and `--bind` are `0.0.0.0`: every IPv4 address of the machine, and no IPv6 address. A daemon
 refuses to listen there without `NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is to reach need no secret: give them `127.0.0.1` as the host

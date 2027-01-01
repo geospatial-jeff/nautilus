@@ -51,7 +51,8 @@ spec:
           image: nautilus:latest # override to your registry via the kustomization `images:` transformer
           # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half of
           # the memory of the node. It limits this pod; each daemon has a limit of its own.
-          args: ["run", "bench-keyed", "--memory", "3GB", "--show", "summary"]
+          # --spill: where state goes that does not fit into --memory.
+          args: ["run", "bench-keyed", "--memory", "3GB", "--spill", "/spill", "--show", "summary"]
           env:
             # The same secret as the daemons have.
             - name: NAUTILUS_CLUSTER_SECRET
@@ -69,6 +70,8 @@ spec:
           volumeMounts:
             - name: bench
               mountPath: /bench
+            - name: spill
+              mountPath: /spill
           resources:
             # Guaranteed QoS (requests == limits) so CPU throttling or eviction never skews a measurement. The engine
             # starts one thread per whole CPU of limits.cpu.
@@ -81,3 +84,7 @@ spec:
       volumes:
         - name: bench
           emptyDir: {}
+        # As in the pods of the daemons.
+        - name: spill
+          emptyDir:
+            sizeLimit: 20Gi

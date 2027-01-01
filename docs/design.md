@@ -45,7 +45,7 @@ flowchart LR
 ```
 
 State is paid for in the same way, with the first split of its group, and given back when the group's result
-has been written. Only the reader ever waits: the threads that compute can always finish what they have begun,
+has been written. Only the reader ever waits for memory: the threads that compute can always finish what they have begun,
 and that is what frees memory. You need to configure nothing; the limit is half of the machine's memory unless
 you set another, such as `memory="2GB"`.
 

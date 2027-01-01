@@ -10,7 +10,7 @@ use std::time::Duration;
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use common::{Disk, Random, killed_after, read_all, step, target_of_child};
-use nautilus_core::{Encoded, Result, Sink, Source, Values};
+use nautilus_core::{Lease, Result, ResultData, ResultPart, Sink, Source, Values};
 use nautilus_parquet::{FileWriter, Files};
 
 const PARTS: i64 = 60;
@@ -22,10 +22,12 @@ fn write(target: &Path, step: fn()) -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
     let mut writer = FileWriter::new(target, schema.clone());
     writer.open()?;
+    let mut encoder = writer.encoder()?;
     step();
     for part in 0..PARTS {
         let numbers = Int64Array::from_iter_values(part * ROWS..(part + 1) * ROWS);
-        writer.add(Encoded::Table(RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers)])?))?;
+        let data = ResultData::Table(RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers)])?);
+        writer.add(encoder.encode(ResultPart { data, lease: Lease::none() })?)?;
         step();
     }
     writer.commit()?;

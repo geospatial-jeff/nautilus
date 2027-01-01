@@ -244,7 +244,7 @@ pub fn merger_bytes(plan: &PhysicalPlan) -> Result<u64> {
 /// The most bytes of one payload that another process can send this one: the state of a group that a merger here is
 /// the home of, and in process 0 also a finished part of any output. 0 for a run on one process.
 ///
-/// A process settles from its own limit how many values a hashed key may have, so one with a larger limit can send more.
+/// A process settles from its own limit for how many values of a hashed key it has room, so one with a larger limit can send more.
 /// Such a payload is taken in when no other is there.
 ///
 /// It counts cells and not the frame around them, which is small beside the room that a process keeps in any case.

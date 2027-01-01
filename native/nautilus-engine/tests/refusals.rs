@@ -101,7 +101,7 @@ impl Inputs {
     /// The error of a run, after which nothing may be there that was not there before.
     fn refused(&self, nodes: Vec<Value>, outputs: Vec<Value>, memory: Option<u64>) -> Error {
         let document = json!({"version": 2, "nodes": nodes, "outputs": outputs}).to_string();
-        let options = Options { threads: Some(2), memory, cache: None };
+        let options = Options { threads: Some(2), memory, ..Options::default() };
         let error =
             run(&document, &self.constants, options, &registry(), &mut || false).expect_err("the planner refuses this");
         println!("{:?}: {}", error.kind, error.message);
@@ -337,7 +337,7 @@ fn a_limit_that_is_too_small_is_refused_with_the_sizes() {
 
     // `explain` answers the same question and refuses nothing.
     let document = json!({"version": 2, "nodes": nodes(), "outputs": [inputs.zarr(1)]}).to_string();
-    let options = Options { threads: Some(2), memory: Some(1_000_000), cache: None };
+    let options = Options { threads: Some(2), memory: Some(1_000_000), ..Options::default() };
     let text = explain(&document, &inputs.constants, options).unwrap();
     assert!(text.contains("of the limit of 1.0 MB"), "{text}");
     assert_eq!(fs::read_dir(inputs.at("out")).unwrap().count(), 0);

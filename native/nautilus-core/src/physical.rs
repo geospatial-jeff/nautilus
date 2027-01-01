@@ -187,8 +187,8 @@ pub enum KeyLayout {
         value_type: ValueType,
         /// How many buckets there are, a power of two. The same in every process of a run.
         buckets: u32,
-        /// The most different values that a bucket of a group may have in this process. More are an error, because
-        /// nobody has paid for them.
+        /// The most different values that a bucket of a group may have in the memory of this process. That many are
+        /// paid for, and what a bucket has beyond them goes to a [`Spill`](crate::Spill).
         most: usize,
     },
 }

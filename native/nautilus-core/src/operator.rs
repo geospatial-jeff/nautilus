@@ -8,7 +8,7 @@
 //! |---|---|---|---|
 //! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance and when [`Reduction::overflow`] has some |
 //! | state | an owner per block, or a keeper, or one per bucket | `Chunk` or `State` | [`Payload::Result`] on an advance |
-//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`] |
+//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`], one or, for [`ResultData::Tables`], several |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
 //!
 //! A run on several processes has a fifth, between state and encode, and only the process that called the run has the
@@ -77,7 +77,7 @@ pub trait Reduction: Send {
         vec![]
     }
     /// Adds what another instance of the same spec has folded, in the same place or, for a bucket, in the scan. The lease
-    /// of `state` is dropped.
+    /// of `state` is dropped. What a bucket has no room for is written out ([`Spill`](crate::Spill)).
     fn merge(&mut self, state: State) -> Result<()>;
     /// Takes out what it holds of the groups that close at or before `mark`, and that it has not taken out before. An
     /// instance of the scan has a state per bucket that it has seen a key of.
@@ -88,9 +88,9 @@ pub trait Reduction: Send {
     /// merger of several processes, which closes a group when the last part has arrived and not at a mark. The state
     /// has [`Lease::none`].
     fn take(&mut self, group: u32) -> Option<State>;
-    /// Turns a closed state into a result. Only owners, the keeper and mergers call this, after everything has been
-    /// merged.
-    fn finish(&self, state: State) -> Result<ResultPart>;
+    /// Turns a state that it has closed or taken out into a result, together with what it has written out of the same
+    /// group. Only owners, the keeper and mergers call this, after everything has been merged.
+    fn finish(&mut self, state: State) -> Result<ResultPart>;
     /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
     /// See [`Operator::save`].
@@ -116,8 +116,9 @@ pub trait Sink: Debug + Send {
     /// An encoder for one instance of the encode stage. Called after [`Sink::open`].
     fn encoder(&self) -> Result<Box<dyn Encoder>>;
     /// An encoder for a process that does not have this sink, in a run on several processes. It compresses and writes
-    /// nothing: what [`Sink::encoder`] would write comes back as [`Encoded::Files`], and [`Encoder::store`] writes it
-    /// in the process of the sink. The sink need not be open, and nothing of its place is touched.
+    /// nothing: what [`Sink::encoder`] would write comes back as [`Encoded::Files`], [`Encoded::Rows`] or
+    /// [`Encoded::Table`], and [`Encoder::store`] writes it in the process of the sink. The sink need not be open, and
+    /// nothing of its place is touched.
     fn encoder_elsewhere(&self) -> Result<Box<dyn Encoder>>;
     /// The most bytes that such an encoder keeps from one part to the next. No object of an [`Encoded::Files`] is
     /// larger, because the planner sizes with it the room that the sink's process keeps for parts of the others.
@@ -147,12 +148,12 @@ pub trait Sink: Debug + Send {
 
 /// Compresses finished parts on any thread. One per instance of the encode stage, so it may reuse its buffer.
 pub trait Encoder: Send {
-    /// Compresses a part, and writes it if it is an object of its own, such as a Zarr chunk. Drops the lease of the
-    /// part as soon as its cells are no longer needed.
+    /// Compresses a part and writes it. Drops the lease of the part as soon as its cells are no longer needed. It never
+    /// gets [`ResultData::Tables`], of which the encode stage gives it one table after the other.
     fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
     /// Takes in a part that an encoder of another process has made ([`Sink::encoder_elsewhere`]), and returns what
-    /// [`Encoder::encode`] would have returned here: it writes [`Encoded::Files`] and returns
-    /// [`Encoded::Written`]. Rows are returned as they are, which is what the default does.
+    /// [`Encoder::encode`] would have returned here: it writes the part and returns [`Encoded::Written`]. The default
+    /// returns it as it is, for a sink that returns its rows.
     fn store(&mut self, part: Encoded) -> Result<Encoded> {
         Ok(part)
     }
@@ -194,17 +195,16 @@ impl Payload {
     /// The rows that telemetry counts, without a look at the cells. What a row is changes on the way: a cell that the
     /// filter keeps, then an entry of the array of partial results, whether it holds anything or not, and last a row
     /// of the result, or a cell if the result is an array. Those of a fetched block are 0, because nobody knows them before it
-    /// is decoded.
+    /// is decoded, and those of [`ResultData::Tables`], because they are not made yet.
     pub fn rows(&self) -> u64 {
         match self {
             Payload::Block(_) | Payload::EndOfPart { .. } => 0,
             Payload::Chunk { rows, .. } => *rows,
             Payload::State(state) => state.columns.first().map_or(0, |part| part.len() as u64),
-            Payload::Result(ResultPart { data: ResultData::Block { shape, .. }, .. }) => shape.cells() as u64,
+            Payload::Result(part) => part.rows().unwrap_or(0),
             Payload::Encoded(Encoded::Written { cells, .. } | Encoded::Files { cells, .. }) => *cells,
             Payload::Encoded(Encoded::Rows { rows, .. }) => *rows,
-            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
-            | Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
+            Payload::Encoded(Encoded::Table(table)) => table.num_rows() as u64,
         }
     }
 
@@ -219,7 +219,7 @@ impl Payload {
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
             Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
-            Payload::EndOfPart { .. } => 0,
+            Payload::EndOfPart { .. } | Payload::Result(ResultPart { data: ResultData::Tables(_), .. }) => 0,
             Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
                 columns.iter().map(of_column).sum()
             }
@@ -246,8 +246,8 @@ pub enum To {
 
 /// What the runtime runs: one instance of one stage.
 ///
-/// - An instance handles one call at a time, each on any thread. It never waits, neither for memory nor for another
-///   instance; it computes, sends and returns.
+/// - An instance handles one call at a time, each on any thread. It never waits for memory or for the work of another
+///   instance; it computes, sends and returns. It may wait for a disk, and for a lock whose holder only writes to one.
 /// - Payloads arrive in no promised order. What depends on order has to use advances.
 /// - After an error or a panic the instance is called no more.
 pub trait Operator: Send {
@@ -289,9 +289,9 @@ pub trait Out {
     /// sends. The ticket is not kept: the stage is done with an advance when all it sent away is in line. Gives an
     /// error as [`Out::send`] does, and if the run has no such process.
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()>;
-    /// Takes `bytes` that nobody has paid for, for a payload that is sent away before its group closes. The split that it
-    /// came from gets its own bytes back when its ticket is gone, and the payload may then still wait in line. Never
-    /// waits: the reader does, until they are given back.
+    /// Takes `bytes` that nobody has paid for, for a payload that is sent away: a state before its group closes, whose
+    /// split gets its own bytes back when its ticket is gone, or a part of [`ResultData::Tables`]. The payload may then
+    /// still wait in line. Never waits: the reader does, until they are given back. After the last split nobody does.
     fn owe(&self, bytes: u64) -> Lease;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.
     ///

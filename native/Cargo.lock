@@ -1541,7 +1541,9 @@ name = "nautilus-reduce"
 version = "0.2.0"
 dependencies = [
  "arrow",
+ "bytes",
  "nautilus-core",
+ "nautilus-store",
 ]
 
 [[package]]
@@ -1567,6 +1569,7 @@ dependencies = [
  "futures",
  "nautilus-core",
  "object_store",
+ "tempfile",
  "tokio",
 ]
 

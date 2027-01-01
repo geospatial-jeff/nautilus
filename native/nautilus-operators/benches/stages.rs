@@ -109,7 +109,8 @@ fn by_loop(plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let mut reductions: Vec<Vec<Box<dyn Reduction>>> = vec![];
     let mut sinks = vec![];
     for mut output in plan.outputs {
-        let build = |place, closes: &Arc<[Rank]>| nautilus_reduce::build(&output.reduction, place, closes.clone());
+        let build =
+            |place, closes: &Arc<[Rank]>| nautilus_reduce::build(&output.reduction, place, closes.clone(), None);
         reductions.push(match &output.held {
             HeldBy::Scan { closes } => vec![build(Place::Whole, closes).unwrap()],
             HeldBy::Owners { closes } => {
@@ -150,7 +151,9 @@ fn by_stages(mut plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
     let closes = nautilus_operators::closing_ranks(&plan.outputs);
     plan.outputs.iter_mut().for_each(|output| output.sink.open().unwrap());
     let (end, outputs) = (fetched.len(), plan.outputs.len());
-    let mut stages = nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None).unwrap();
+    let spill = nautilus_store::spill(None, None).unwrap();
+    let mut stages =
+        nautilus_operators::stages(&plan.source, &plan.wanted, plan.outputs, 1, end, None, &spill).unwrap();
     let out = Recorder { sent: RefCell::default(), tables: RefCell::new(vec![None; outputs]), account: Arc::new(Free) };
     let (seconds, done) = timed(|| -> Result<()> {
         for (rank, (split, blocks)) in fetched.into_iter().enumerate() {

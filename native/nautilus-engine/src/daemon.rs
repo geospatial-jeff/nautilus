@@ -69,7 +69,7 @@ pub struct Daemon {
     pub bind: String,
     /// The host under which other daemons reach the data listener (`--advertise`).
     pub advertise: String,
-    /// The threads and the memory of this process, for every job.
+    /// The threads, the memory and the folder for spilled state of this process, for every job.
     pub options: Options,
     /// How the connections are protected. The callers and the other daemons must have the same.
     pub security: Security,
@@ -95,6 +95,8 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
     must_have_secret(&host, &security)?;
     must_have_secret(&bind, &security)?;
     let limits = options.limits()?;
+    // Every job gets its own. This one says before the first caller comes if the folder cannot be used.
+    nautilus_store::spill(options.spill.as_deref(), None)?;
     let net = Arc::new(Net::new(security)?);
     let callers = net.listen(&host, port)?;
     let data = net.listen(&bind, 0)?;
@@ -104,6 +106,7 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         advertise,
         limits,
         kept: Arc::new(Kept::new(options.cache_bytes(limits))),
+        options,
         sample,
         stopping: AtomicBool::new(false),
         busy: AtomicBool::new(false),
@@ -182,6 +185,7 @@ struct Shared {
     data: Listener,
     /// The host under which they reach it.
     advertise: String,
+    options: Options,
     limits: Limits,
     /// What the cache keeps, from job to job.
     kept: Arc<Kept>,
@@ -704,7 +708,12 @@ fn plan_part(
     need.check(limits.memory)?;
     // No text of the plan: the figures of a daemon carry none, and the caller has that of the whole run.
     registry.opens(|| Ok(String::new()))?;
-    Ok(Prepared { graph: graph(plan, need.fixed(), cache)?, room: need.room(), cache_links, registry })
+    Ok(Prepared {
+        graph: graph(plan, need.fixed(), cache, &shared.options.spill(&registry)?)?,
+        room: need.room(),
+        cache_links,
+        registry,
+    })
 }
 
 /// Runs this process's part of a job to its end, sends the caller the last figures, and closes the connections of
@@ -899,6 +908,7 @@ mod tests {
             data: net.listen("127.0.0.1", 0).unwrap(),
             net: net.clone(),
             advertise: String::new(),
+            options: Options::default(),
             limits: Limits { threads: 1, memory: 1 << 30 },
             kept: Arc::new(Kept::new(0)),
             visitors: Mutex::default(),

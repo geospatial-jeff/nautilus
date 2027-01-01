@@ -160,6 +160,10 @@ def test_what_cannot_run_is_refused_before_the_run(rows: tuple[str, pa.Table]) -
         totals(source).collect(memory="1MB")
     with pytest.raises(OSError, match="read_parquet: "):
         totals(source + "/none").collect()
+    with pytest.raises(ValueError, match="spill: /no/such/folder is no folder"):
+        totals(source).collect(spill="/no/such/folder")
+    with pytest.raises(NotImplementedError, match="only a local folder can be used"):
+        totals(source).collect(spill="s3://bucket/spill")
 
 
 # What only the files can tell: the mistake, the exception and its message, which begins with the verb.

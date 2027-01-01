@@ -237,7 +237,10 @@ fn describe(to: &mut String, plan: &PhysicalPlan, number: usize) -> std::fmt::Re
                 format!("an array indexed by value, from {low} to {}", low + i64::from(*len) - 1)
             }
             KeyLayout::Hashed { buckets, most, .. } => {
-                format!("a hash table in {buckets} buckets, with room for about {} values", most * *buckets as usize)
+                format!(
+                    "a hash table in {buckets} buckets, with room for about {} values in memory",
+                    most * *buckets as usize
+                )
             }
         };
         writeln!(to, "  key       {name}: {how}")?;

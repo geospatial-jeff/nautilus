@@ -24,7 +24,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   Zarr array, or a pixel of one image. The **dimensions** of an array or image, such as `y` and `x`,
   can be keys as its columns can.
 - **Operator** — A unit of computation in the engine. It handles one frame at a time, may keep
-  state, and sends frames to a later stage. It never waits (`Operator`).
+  state, and sends frames to a later stage. It never waits for memory or for another operator
+  (`Operator`).
 - **Source (source operator)** — An opened input: it has read the headers of the files, and describes
   their columns, blocks and splits. It does not read cells itself; the runtime fetches the bytes that a
   split names, and a `Decoder` turns them into cells (`Source`; e.g. `Files` for Parquet).
@@ -163,6 +164,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   (`MergerSpec`).
 - **Bucket** — The values of a hashed key whose hash begins alike (`KeyLayout::Hashed`). The state of such a
   key is divided into buckets so that several threads and processes can merge it.
+- **Spill** — To write the state of a bucket that is full to a temporary file, and to merge it from there
+  when its group closes (`Spill`, the `spill` argument). Only a hashed key needs it.
 - **Part** — What one process has folded of a group that the deal cut. A process closes it at its own
   mark and sends it to the home of the group. A process that found no cell of the group sends an empty
   part, so that the home can count. Of a **bucket** a process sends its part in pieces, as the tables of the

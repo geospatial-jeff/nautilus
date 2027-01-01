@@ -33,7 +33,11 @@ two worker daemons and the one that calls them. It leaves its report in `.compos
   container has. A pipeline that cannot stay inside it is refused before any data is read, with a list of what it
   needs; `nautilus explain jobs:write --memory 3GB` shows that list without a run.
 
-Both hold for a worker daemon as well, which takes the same two options. It has a third, `--cache`: how much of its
+- **Large results need disk.** A `group_by` with more different integers than fit into `--memory` writes the rest to a
+  temporary file, up to a few times the size of its result. In a container that is the writable layer, unless `--spill`
+  names a folder on a mounted volume. Do not use a folder in memory (`tmpfs`), which counts against the container.
+
+All three hold for a worker daemon as well, which takes the same options. It has one more, `--cache`: how much of its
 `--memory` keeps what was read from distant stores, an eighth if you do not set it. Each daemon
 keeps what it has read itself, so together they hold as many times that as there are daemons. The more it is, the less
 is left to compute with.

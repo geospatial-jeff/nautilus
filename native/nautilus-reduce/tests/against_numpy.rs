@@ -4,12 +4,14 @@ mod common;
 
 use std::fmt::Write;
 use std::process::Command;
+use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use common::{Case, Random};
 use nautilus_core::physical::{Function, KeyLayout};
+use nautilus_core::telemetry::{EventLog, StoreRecorder, Tier};
 use nautilus_core::{Result, ResultData, ResultPart, ValueType, Values, each_type};
 
 /// The keys of the group and the key that varies, as text; `None` where a cell has no key.
@@ -80,6 +82,7 @@ fn result(case: &Case, parts: &[ResultPart]) -> String {
                 });
                 ((0..table.num_rows()).map(row).collect::<Vec<_>>(), columns.collect::<Vec<_>>())
             }
+            ResultData::Tables(_) => panic!("a case gives tables that are made"),
             ResultData::Block { group, block, shape, columns } => {
                 assert!(spec.grid.item_axis.is_none_or(|axis| shape[axis] == 1));
                 let item = spec.group_of_item.iter().position(|of| of == group).unwrap() as u32;
@@ -140,12 +143,15 @@ fn random_reductions_equal_numpy_and_pyarrow() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let python = std::env::var("PYO3_PYTHON").unwrap_or(format!("{root}/.venv/bin/python"));
     let file = format!("{}/reductions-{}.jsonl", env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let recorder = Arc::new(StoreRecorder::new(Arc::new(EventLog::new(Tier::Off, 0))));
+    let spill = nautilus_store::spill(None, Some(recorder.clone())).unwrap();
     let mut out = String::new();
     for seed in first..first + cases {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let case = Case::random(&mut random);
-        write(&case, &case.run(&mut random), &mut out);
+        write(&case, &case.run(&mut random, &spill), &mut out);
     }
+    assert!(recorder.spill_bytes_written.value() > 0, "no bucket was written out");
     std::fs::write(&file, out).unwrap();
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/against_numpy.py");
     let status = Command::new(&python).args(["-P", script, &file, &first.to_string()]).status();

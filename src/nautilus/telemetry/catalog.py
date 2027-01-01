@@ -185,7 +185,8 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "Rows of the payloads received. For the scan a row is a cell of the input. For the state stage it is a "
             "cell that a filter kept, or an entry of the partial results that the scan folded itself. For the merge "
             "stage of a run on several processes it is an entry of the state that a process closed. After that it is "
-            "a row of a result table or a cell of a result array.",
+            "a row of a result table or a cell of a result array. The result of a group whose state was spilled counts "
+            "0 until the encode stage has made its rows.",
             relates_to=("operator.rows_out", "output.rows_kept"),
         ),
         MetricSpec(
@@ -237,7 +238,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             "microseconds",
             (),
             Reduction.SUM,
-            "Wall time of handling one data payload. Reading a local file is not in it.",
+            "Wall time of handling one data payload. Reading the input from a local file is not in it.",
             relates_to=("operator.batch_rows", "io.wait_micros"),
             boundaries=DURATION_US_BUCKETS,
         ),
@@ -279,7 +280,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
             (),
             Reduction.SUM,
             "Summed wall time a thread spent in the instance: its payloads and its advances. An instance has at most "
-            "one thread at a time, so this is at most the wall time of the run. Reading a local file is not in it.",
+            "one thread at a time, so this is at most the wall time of the run. Reading the input from a local file is not in it.",
             relates_to=("runtime.cpu_micros", "io.wait_micros", "runtime.idle_micros"),
         ),
         MetricSpec(
@@ -761,6 +762,43 @@ METRIC_SPECS: dict[str, MetricSpec] = {
                 "memory.resident_bytes",
             ),
         ),
+        # --- state that does not fit into memory -----------------------------------------------
+        MetricSpec(
+            "spill.bytes_written",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "State of a group_by that a process wrote to its spill folder, because it had more "
+            "different integers than its memory has room for. Rows that come again after that are "
+            "written again.",
+            relates_to=(
+                "spill.bytes_read",
+                "memory.paid_bytes",
+            ),
+        ),
+        MetricSpec(
+            "spill.bytes_read",
+            MetricKind.COUNTER,
+            "bytes",
+            (),
+            Reduction.SUM,
+            "Those of spill.bytes_written that were read again to merge them.",
+            relates_to=("spill.bytes_written",),
+        ),
+        MetricSpec(
+            "spill.wait_micros",
+            MetricKind.COUNTER,
+            "microseconds",
+            (),
+            Reduction.SUM,
+            "Time that the compute threads of a process took to write and read spilled state, added "
+            "up. It is a part of runtime.step_micros.",
+            relates_to=(
+                "spill.bytes_written",
+                "runtime.step_micros",
+            ),
+        ),
         # --- errors --------------------------------------------------------------------------
         MetricSpec(
             "operator.errors",
@@ -1014,7 +1052,8 @@ EVENT_SPECS: dict[str, EventSpec] = {
             "The state of a group was turned into a result, because every split up to the one given is done. key has "
             "the values of the group; block is there if the state is kept per block, and bucket if it is divided by a hash "
             "of the key. rows is the size of the result, 0 "
-            "for a group that got no row. In a run on several processes split counts within the splits of the "
+            "for a group that got no row, and is left out if state of the group was spilled, because its rows are made "
+            "later. In a run on several processes split counts within the splits of the "
             "process, and a group that was merged has none: it is done when the part of every process has arrived.",
             min_tier=Tier.COUNTERS_PLUS_EVENTS,
         ),

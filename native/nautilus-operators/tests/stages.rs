@@ -271,6 +271,7 @@ impl World {
                         }
                     }
                 }
+                ResultData::Tables(_) => panic!("everything fits into memory"),
             }
         }
         found
@@ -330,6 +331,7 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
             match part {
                 ResultData::Table(table) => assert_eq!(Some(table.schema()), schemas[at], "{name}"),
                 ResultData::Block { .. } => assert!(schemas[at].is_none(), "{name}"),
+                ResultData::Tables(_) => panic!("everything fits into memory"),
             }
         }
     }
@@ -340,7 +342,7 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
         let read = world.splits.iter().flat_map(|split| split.blocks.iter().map(move |&block| (group(split), block)));
         let written = kept[1].parts.iter().map(|part| match part {
             ResultData::Block { group, block, .. } => (*group, *block),
-            ResultData::Table(_) => panic!("owners give blocks"),
+            _ => panic!("owners give blocks"),
         });
         assert_eq!(written.collect::<BTreeSet<_>>(), read.collect(), "a block for each that was read");
     }

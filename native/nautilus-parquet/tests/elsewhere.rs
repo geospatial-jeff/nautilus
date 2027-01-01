@@ -35,21 +35,26 @@ fn written(target: &Path, parts: &[(i64, i64)], elsewhere: impl Fn(usize) -> boo
     // The sink as another process has it: never opened.
     let unopened = FileWriter::new(target, table(0, 0).schema());
     let (mut here, mut there) = (sink.encoder().unwrap(), unopened.encoder_elsewhere().unwrap());
+    let mut by_encoders = 0;
     for (at, &(first, rows)) in parts.iter().enumerate() {
         let encoded = match elsewhere(at) {
             true => here.store(there.encode(part(first, rows)).unwrap()),
             false => here.encode(part(first, rows)),
         };
-        sink.add(encoded.unwrap()).unwrap();
+        let encoded = encoded.unwrap();
+        let Encoded::Written { bytes, cells, .. } = &encoded else { panic!("{encoded:?} is not written") };
+        assert_eq!(*cells, rows as u64);
+        by_encoders += bytes;
+        sink.add(encoded).unwrap();
     }
     assert!(!target.exists(), "visible before the commit");
     sink.commit().unwrap();
     let bytes = std::fs::read(target).unwrap();
-    assert_eq!(sink.bytes_written(), bytes.len() as u64);
+    assert_eq!(by_encoders + sink.bytes_written(), bytes.len() as u64);
     bytes.into()
 }
 
-/// Parts of any size: some are a row group or more of their own, the sink puts the others together, and one has no rows.
+/// Parts of any size: some are a row group or more of their own, the others are put together, and one has no rows.
 #[test]
 fn a_file_is_the_same_whichever_process_encodes_a_part() {
     let folder = tempfile::tempdir().unwrap();
@@ -105,13 +110,17 @@ fn what_is_no_row_group_of_this_file_is_an_error() {
     let folder = tempfile::tempdir().unwrap();
     let mut sink = FileWriter::new(&folder.path().join("out.parquet"), table(0, 0).schema());
     sink.open().unwrap();
-    let error = sink.add(Encoded::Rows { rows: 1, bytes: Bytes::from_static(b"PAR1 no file PAR1") }).unwrap_err();
+    let mut encoder = sink.encoder().unwrap();
+    let wrong = || Encoded::Rows { rows: 1, bytes: Bytes::from_static(b"PAR1 no file PAR1") };
+    let error = encoder.store(wrong()).unwrap_err();
     assert!(error.message.contains("out.parquet: "), "{error}");
     let other =
         RecordBatch::try_from_iter([("other", Arc::new(Int64Array::from_iter_values(0..70_000)) as _)]).unwrap();
-    let made = sink.encoder().unwrap().encode(ResultPart { data: ResultData::Table(other), lease: Lease::none() });
-    assert!(sink.add(made.unwrap()).unwrap_err().message.contains("column descriptor mismatch"));
-    drop(sink);
+    let made = encoder.encode(ResultPart { data: ResultData::Table(other), lease: Lease::none() });
+    assert!(made.unwrap_err().message.contains("column descriptor mismatch"));
+    // Only what an encoder has written is for the sink.
+    assert_eq!(sink.add(wrong()).unwrap_err().kind, ErrorKind::Internal);
+    drop((encoder, sink));
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 }
 
@@ -128,6 +137,8 @@ fn an_encoder_elsewhere_needs_no_open_sink_and_touches_no_file() {
     let error = elsewhere.encode(ResultPart { data, lease: Lease::none() }).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
     assert!(error.message.contains("use Zarr"), "{error}");
+
+    assert_eq!(elsewhere.store(encoded).unwrap_err().kind, ErrorKind::Internal);
 
     drop((elsewhere, writer));
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);

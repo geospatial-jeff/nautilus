@@ -50,6 +50,7 @@ impl Encoder for Rows {
         match part.data {
             ResultData::Table(table) => Ok(Encoded::Table(table)),
             ResultData::Block { .. } => Err(Error::unsupported("collecting one value per cell; write it as Zarr")),
+            ResultData::Tables(_) => Err(Error::internal("an encoder got a table that is not made")),
         }
     }
 }

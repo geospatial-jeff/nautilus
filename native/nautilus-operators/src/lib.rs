@@ -35,7 +35,8 @@ use nautilus_core::physical::{
 use nautilus_core::telemetry::{InstanceRecorder, Tier, Value};
 use nautilus_core::{
     Chunk, Column, Decoder, Encoded, Encoder, Error, Lease, Operator, Out, Payload, Program, Rank, Reduction, Result,
-    STRIP_CELLS, Shape, Sink, Source, Split, Stage, State, Strip, To, ValueType, Values, Wanted,
+    ResultData, ResultPart, STRIP_CELLS, Shape, Sink, Source, Spill, Split, Stage, State, Strip, To, ValueType, Values,
+    Wanted,
 };
 
 pub use collect::Collect;
@@ -129,6 +130,8 @@ pub fn groups(output: &PhysicalOutput) -> u64 {
 /// `share` is `None` for a run on one process: four stages, and the sinks must be open. With a share there are five
 /// stages (scan, state, merge, encode, sink) in process 0, whose sinks must be open, and four (no sink stage) in every
 /// other process, whose sinks are not opened and only asked for [`Sink::encoder_elsewhere`].
+///
+/// The places where the states of a hashed key come together write to `spill` what they have no room for.
 pub fn stages(
     source: &Arc<dyn Source>,
     wanted: &Wanted,
@@ -136,6 +139,7 @@ pub fn stages(
     instances: usize,
     splits: usize,
     share: Option<&Share>,
+    spill: &Arc<dyn Spill>,
 ) -> Result<Vec<Stage>> {
     let mut columns = vec![];
     for name in &wanted.columns {
@@ -160,7 +164,7 @@ pub fn stages(
         for (index, (place, closes)) in places(output).into_iter().enumerate() {
             keepers.push(Box::new(Keeper {
                 output: number,
-                shares: Shares::new(output, place, closes)?,
+                shares: Shares::new(output, place, closes, Some(spill.clone()))?,
                 spec: output.reduction.clone(),
                 place,
                 routes: share.map(|share| share.routes[number][index].clone()),
@@ -172,7 +176,7 @@ pub fn stages(
     }
     let scan = |_| -> Result<Box<dyn Operator>> {
         let uses = outputs.iter().zip(&first).map(|(output, &first)| match &output.held {
-            HeldBy::Scan { closes } => Ok(Use::Fold(Shares::new(output, Place::Whole, closes)?, first)),
+            HeldBy::Scan { closes } => Ok(Use::Fold(Shares::new(output, Place::Whole, closes, None)?, first)),
             HeldBy::Owners { .. } => Ok(Use::PassOn(Pixels::default(), first)),
         });
         Ok(Box::new(Scan {
@@ -189,7 +193,7 @@ pub fn stages(
         Ok(Box::new(Merger {
             output: of.output,
             name: output.name.clone(),
-            reduction: nautilus_reduce::build(&output.reduction, of.place, never)?,
+            reduction: nautilus_reduce::build(&output.reduction, of.place, never, Some(spill.clone()))?,
             spec: output.reduction.clone(),
             place: of.place,
             left: of.parts.to_vec(),
@@ -277,9 +281,14 @@ struct Shares {
 }
 
 impl Shares {
-    fn new(output: &PhysicalOutput, place: Place, closes: &Arc<[Rank]>) -> Result<Shares> {
+    fn new(
+        output: &PhysicalOutput,
+        place: Place,
+        closes: &Arc<[Rank]>,
+        spill: Option<Arc<dyn Spill>>,
+    ) -> Result<Shares> {
         Ok(Shares {
-            reduction: nautilus_reduce::build(&output.reduction, place, closes.clone())?,
+            reduction: nautilus_reduce::build(&output.reduction, place, closes.clone(), spill)?,
             closes: closes.clone(),
             bytes: nautilus_reduce::state_bytes(&output.reduction, place)?,
             passed: 0,
@@ -539,15 +548,15 @@ impl Keeper {
     }
 }
 
-/// Records the event `group.closed` for a group whose result has `rows` rows. `mark` is the mark at which it closed;
-/// a merger has none, because the last part closes its group and no mark.
+/// Records the event `group.closed` for a group whose result has `rows` rows, if that is known. `mark` is the mark at
+/// which it closed; a merger has none, because the last part closes its group and no mark.
 fn record_closed(
     recorder: &InstanceRecorder,
     output: usize,
     spec: &ReductionSpec,
     place: Place,
     group: usize,
-    rows: u64,
+    rows: Option<u64>,
     mark: Option<Rank>,
 ) {
     recorder.event(Tier::CountersPlusEvents, "group.closed", || {
@@ -556,12 +565,9 @@ fn record_closed(
             format!("{name}={value}")
         };
         let keys: Vec<_> = spec.group_keys.iter().map(key).collect();
-        let mut fields: Vec<(_, Value)> = vec![
-            ("output", output.into()),
-            ("group", group.into()),
-            ("key", keys.join(", ").into()),
-            ("rows", rows.into()),
-        ];
+        let mut fields: Vec<(_, Value)> =
+            vec![("output", output.into()), ("group", group.into()), ("key", keys.join(", ").into())];
+        fields.extend(rows.map(|rows| ("rows", Value::from(rows))));
         fields.extend(mark.map(|mark| ("split", Value::from(mark))));
         match place {
             Place::Whole => {}
@@ -608,11 +614,11 @@ impl Operator for Keeper {
             let group = state.group;
             match self.route(group) {
                 Route::Here => {
-                    let part = Payload::Result(self.shares.reduction.finish(state)?);
+                    let part = self.shares.reduction.finish(state)?;
                     if records {
                         finished.insert(group as usize, part.rows());
                     }
-                    out.send(To::Any { stage: self.encode }, self.output, part)?;
+                    out.send(To::Any { stage: self.encode }, self.output, Payload::Result(part))?;
                 }
                 Route::Merger { process, instance } => {
                     self.send_part(process, instance, Payload::State(state), out)?;
@@ -624,7 +630,7 @@ impl Operator for Keeper {
                 Route::Here => {
                     // A group that got no cell has no result, and closes too.
                     if records {
-                        finished.insert(group as usize, 0);
+                        finished.insert(group as usize, Some(0));
                     }
                 }
                 Route::Merger { process, instance } => {
@@ -718,12 +724,12 @@ impl Operator for Merger {
             self.reduction.merge(state)?;
         }
         if is_last {
-            let mut rows = 0;
+            let mut rows = Some(0);
             // Nothing is held if every part was a `EndOfPart`: no process saw a cell, and the group has no result.
             if let Some(state) = self.reduction.take(group) {
-                let part = Payload::Result(self.reduction.finish(state)?);
+                let part = self.reduction.finish(state)?;
                 rows = part.rows();
-                out.send(To::Any { stage: self.encode }, self.output, part)?;
+                out.send(To::Any { stage: self.encode }, self.output, Payload::Result(part))?;
             }
             if let Some(recorder) = out.recorder() {
                 recorder.closed(self.output, 1);
@@ -771,26 +777,46 @@ enum After {
     Away(usize),
 }
 
+impl After {
+    /// Sends on what an encoder has made of a part, for whose cells `lease` was paid.
+    fn send(self, output: usize, encoded: Payload, lease: Lease, out: &dyn Out) -> Result<()> {
+        match self {
+            After::Sink(stage) => out.send(To::Instance { stage, instance: output }, output, encoded),
+            After::Away(stage) => out.send_away(0, To::Any { stage }, output, encoded, lease),
+        }
+    }
+}
+
 impl Operator for Encode {
     fn on_data(&mut self, output: usize, payload: Payload, out: &dyn Out) -> Result<()> {
         // The number may come from another process.
         let Some(encoder) = self.encoders.get_mut(output) else {
             return Err(Error::internal(format!("the encode stage got a part of output {output}, which has none")));
         };
-        let (sink, encoded) = match (self.after, payload) {
-            (After::Sink(sink), Payload::Result(part)) => (sink, encoder.encode(part)?),
-            // What a process without sinks has compressed.
-            (After::Sink(sink), Payload::Encoded(part)) => (sink, encoder.store(part)?),
-            (After::Away(encode), Payload::Result(mut part)) => {
-                // The encoder drops the lease of the part it gets. This one has to last longer: the compressed bytes
-                // stay in this process until process 0 has taken them in.
-                let lease = std::mem::replace(&mut part.lease, Lease::none());
-                let encoded = Payload::Encoded(encoder.encode(part)?);
-                return out.send_away(0, To::Any { stage: encode }, output, encoded, lease);
+        match (payload, self.after) {
+            (Payload::Result(ResultPart { data: ResultData::Tables(mut tables), lease }), after) => {
+                while let Some(table) = tables.next()? {
+                    let part = ResultPart { data: ResultData::Table(table), lease: Lease::none() };
+                    let encoded = Payload::Encoded(encoder.encode(part)?);
+                    // `lease` is for the next table, and this one may still be in line for process 0 when that is made.
+                    let waits = if let After::Away(_) = after { encoded.bytes() } else { 0 };
+                    after.send(output, encoded, out.owe(waits), out)?;
+                }
+                drop(lease);
+                Ok(())
             }
-            _ => return Err(unexpected("encode")),
-        };
-        out.send(To::Instance { stage: sink, instance: output }, output, Payload::Encoded(encoded))
+            (Payload::Result(mut part), after) => {
+                // The encoder drops the lease of the part it gets. This one has to last longer: the compressed bytes
+                // stay in this process until they are written, or until process 0 has taken them in.
+                let lease = std::mem::replace(&mut part.lease, Lease::none());
+                after.send(output, Payload::Encoded(encoder.encode(part)?), lease, out)
+            }
+            // What a process without sinks has compressed.
+            (Payload::Encoded(part), after @ After::Sink(_)) => {
+                after.send(output, Payload::Encoded(encoder.store(part)?), Lease::none(), out)
+            }
+            _ => Err(unexpected("encode")),
+        }
     }
 
     fn on_advance(&mut self, _: Rank, _: &dyn Out) -> Result<()> {

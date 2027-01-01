@@ -112,8 +112,9 @@ What a key can be depends on where its value changes. A key that cannot be used 
 | A raster | `field=nt.raster(fields)` | one |
 | An integer column, read or computed | `"station"` | one |
 
-The number of different values of an integer column is limited by memory alone. A run that finds more than it has room
-for ends with a `MemoryError` that names the key. Columns of the items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
+An integer column can have any number of different values. What does not fit into the memory limit is written to a
+temporary file during the run; the argument `spill` of `nautilus.run` names the folder. Write such a result with
+`.write_parquet`, because `.collect()` returns all of it in memory. Columns of the items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
 
 ## Joining
 

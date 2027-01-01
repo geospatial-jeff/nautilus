@@ -24,6 +24,15 @@ pub(crate) const MOST_BUCKETS: u32 = 1 << BUCKET_BITS;
 /// The bits of a hash that are for the bucket. A table does not look at them.
 const BUCKET_BITS: u32 = 8;
 
+/// The divisions of a bucket that is written out. ClickHouse has as many parts of a table that it writes to disk.
+pub(crate) const DIVISIONS: usize = 256;
+
+/// The division of a key. Its bits of the hash are neither those of the bucket nor the ones that a table uses, so the keys
+/// of one division spread over a whole table.
+pub(crate) fn division(key: u64) -> usize {
+    (hash(key) >> 16) as usize % DIVISIONS
+}
+
 /// A hash table with open addressing, which ClickHouse and DuckDB use too: a key whose place is taken goes to the next
 /// free one.
 pub(crate) struct Table {
@@ -84,16 +93,10 @@ impl Table {
                 slot
             }
         };
-        // In pieces, so that a state of many known keys does not make room for as many new ones.
-        for (at, piece) in keys.chunks(PIECE).enumerate() {
-            self.make_room(piece.len());
-            match kept {
-                None => out.extend(piece.iter().map(|&key| slot(self, key, true))),
-                Some(kept) => {
-                    let kept = &kept[at * PIECE..];
-                    out.extend(piece.iter().zip(kept).map(|(&key, &kept)| slot(self, key, kept != 0)));
-                }
-            }
+        self.make_room(keys.len());
+        match kept {
+            None => out.extend(keys.iter().map(|&key| slot(self, key, true))),
+            Some(kept) => out.extend(keys.iter().zip(kept).map(|(&key, &kept)| slot(self, key, kept != 0))),
         }
         runs
     }
@@ -132,8 +135,6 @@ impl Table {
     }
 }
 
-const PIECE: usize = 1024;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,8 +156,10 @@ mod tests {
         for keys in patterns() {
             let (mut table, mut slots) = (Table::with_capacity(0), vec![]);
             let twice: Vec<u64> = keys.iter().flat_map(|&key| [key, key]).collect();
-            table.number(&twice, None, &mut slots);
-            assert!(slots.iter().enumerate().all(|(at, &slot)| slot as usize == at / 2));
+            for (piece, at) in twice.chunks(1000).zip((0..).step_by(500)) {
+                table.number(piece, None, &mut slots);
+                assert!(slots.iter().zip(0..).all(|(&slot, in_piece)| slot == at + in_piece / 2));
+            }
             assert_eq!(table.keys(), keys);
             assert!(table.places.len() * size_of::<u32>() <= keys.len() * Table::BYTES_PER_KEY);
             table.clear();
@@ -181,6 +184,9 @@ mod tests {
                 let even = keys.len() / buckets as usize;
                 assert!(found.iter().all(|&found| found * 4 > even * 3 && found * 4 < even * 5), "{found:?}");
             }
+            let mut found = vec![0; DIVISIONS];
+            keys.iter().for_each(|&key| found[division(key)] += 1);
+            assert!(found.iter().all(|&found| (250..550).contains(&found)), "{found:?}");
         }
     }
 }

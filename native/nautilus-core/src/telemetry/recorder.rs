@@ -396,6 +396,12 @@ pub struct StoreRecorder {
     pub cache_peer_bytes: Counter,
     /// What the cache keeps.
     pub cache_bytes: Gauge,
+    /// Bytes of state that were written out because they did not fit into memory.
+    pub spill_bytes_written: Counter,
+    /// Bytes of it that were read again.
+    pub spill_bytes_read: Counter,
+    /// The time that the compute threads took for both.
+    pub spill_nanos: Counter,
     log: Arc<EventLog>,
 }
 
@@ -420,6 +426,9 @@ impl StoreRecorder {
             cache_peer_errors: Counter::default(),
             cache_peer_bytes: Counter::default(),
             cache_bytes: Gauge::default(),
+            spill_bytes_written: Counter::default(),
+            spill_bytes_read: Counter::default(),
+            spill_nanos: Counter::default(),
             log,
         }
     }
@@ -448,6 +457,9 @@ impl StoreRecorder {
         all.count("cache.peer_errors", self.cache_peer_errors.value());
         all.count("cache.peer_bytes", self.cache_peer_bytes.value());
         all.level("cache.bytes", &[], self.cache_bytes.data());
+        all.count("spill.bytes_written", self.spill_bytes_written.value());
+        all.count("spill.bytes_read", self.spill_bytes_read.value());
+        all.count("spill.wait_micros", self.spill_nanos.value() / 1000);
         all
     }
 }

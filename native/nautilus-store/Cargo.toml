@@ -15,4 +15,5 @@ nautilus-core.workspace = true
 bytes.workspace = true
 futures.workspace = true
 object_store.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

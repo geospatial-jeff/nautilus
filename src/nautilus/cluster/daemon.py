@@ -9,10 +9,11 @@ the engine.
 from __future__ import annotations
 
 import importlib.util
+import os
 from collections.abc import Callable
 
 from nautilus import _native
-from nautilus._dataset import _bytes
+from nautilus._dataset import _bytes, _folder
 from nautilus.security import cluster_secret, require_secret_for_bind, tls_from_env
 from nautilus.telemetry.system import SystemSampler
 
@@ -30,6 +31,7 @@ def run_daemon(
     threads: int | None = None,
     memory: int | str | None = None,
     cache: int | str | None = None,
+    spill: str | os.PathLike[str] | None = None,
     on_bound: Callable[[int], object] | None = None,
 ) -> None:
     """Make this process a worker daemon, which takes part in the runs that name it in ``daemons``, one run at a time.
@@ -38,8 +40,8 @@ def run_daemon(
 
     The process that starts a run dials ``listen_host`` and ``listen_port``; port 0 is any free one. The other daemons
     of a run dial a second port, which is opened on the interface ``bind_host`` and announced to them under
-    ``advertise_host``, so that must be a name by which the other machines reach this one. ``threads`` and ``memory``
-    are those of :func:`nautilus.run`, and they hold for every run that this daemon takes part in. ``cache`` is how much
+    ``advertise_host``, so that must be a name by which the other machines reach this one. ``threads``, ``memory`` and
+    ``spill`` are those of :func:`nautilus.run`, and they hold for every run that this daemon takes part in. ``cache`` is how much
     of ``memory`` keeps what was read from distant stores, an eighth if it is not given; 0 keeps nothing. ``on_bound`` is
     called once with the port that the daemon listens on, before the first run; what it raises ends the daemon.
 
@@ -53,8 +55,8 @@ def run_daemon(
         nautilus.security.secret.SecretError: An address is not on this machine alone and there is no secret, or the
             secret cannot be read or is too short.
         ValueError: Only some of the certificate files are set, or one of them cannot be read or used;
-            ``advertise_host`` names no machine, as ``0.0.0.0`` does; ``threads`` or ``memory`` is not what
-            :func:`nautilus.run` takes; or ``cache`` is no size.
+            ``advertise_host`` names no machine, as ``0.0.0.0`` does; ``threads``, ``memory`` or ``spill`` is not
+            what :func:`nautilus.run` takes; or ``cache`` is no size.
         OSError: An address cannot be listened on.
     """
     secret = cluster_secret()
@@ -81,6 +83,7 @@ def run_daemon(
             threads,
             limit,
             kept,
+            _folder(spill),
             secret,
             tls,
             sample=None if sampler is None else sampler.row_json,

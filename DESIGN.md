@@ -115,12 +115,13 @@ most 65,536 cells, whose memory the allocator can use again (see rule 4 of the m
 **Compression belongs to no one either.** A sink has one instance, because one place must make an output visible. If
 it also compressed, one core would do this for the whole run: with one compressing instance per month the season took
 4.8 to 5.0 s, and 4.2 to 4.5 s when any thread did it. So any free instance of the encode stage compresses a finished
-block and writes it as a chunk, and the sink only learns that it exists. A Parquet file is one object that only the sink
-can write to. There the encode stage makes the row groups, and the sink copies their bytes into the file, as DuckDB and
-DataFusion do for a single file.
+block and writes it as a chunk, and the sink only learns that it exists. A Parquet file is one
+file in which the row groups follow each other. There the instances compress their row groups at the same time and take
+turns to append the bytes, as the threads of DuckDB do. If they gave the bytes to the sink to write, a large result could
+wait in front of it in memory that nobody has paid for.
 
 **An instance runs one frame at a time on whichever thread is free.** Threads belong to no operator, and an operator
-never waits, neither for memory nor for another operator. Frames arrive in no promised order, because several scan
+never waits for memory or for the work of another operator. Frames arrive in no promised order, because several scan
 instances work at once: what depends on order must use ranks and advances.
 
 **A free thread takes an instance of the last stage that has a frame waiting.** What the scan has sent is then folded,
@@ -190,10 +191,9 @@ believes it uses.
    amount open at once. If the fixed bytes, that amount and one split do not fit, `run` refuses before it reads, and
    names the sizes. This is also why a plan that was accepted does not meet the error of rule 2: once the splits
    admitted before have finished, no more is open than the planner computed. How many values a hashed key has is not
-   known before the end. So its room is settled before the run too, from the rows of the input and the limit, and a run
-   that finds more values fails and names the key. Taking the bytes when they are needed would not help: a group gives
-   its bytes back only after its last split, and the splits before that are what needs more. DuckDB and ClickHouse can write state
-   to disk instead, and Nautilus cannot yet.
+   known before the end. So its room is settled before the run too, from the rows of the input and the limit. Taking
+   the bytes when they are needed would not help: a group gives its bytes back only after its last split, and the splits
+   before that are what needs more. What a run finds beyond that room is written to a disk, see the next section.
 4. **Blocks of 64 KiB and more come straight from the operating system,** because the allocator keeps blocks that
    another thread frees: with blocks up to 1 MiB left to it, a test graph of the runtime with a limit of 400 MB had
    520 to 560 MB resident. A freed block waits for the next block of its size where that is safe, because one that
@@ -215,6 +215,24 @@ believes it uses.
 for each output the one that reads group by group and within a group block row by block row. It takes the one that needs
 the fewest bytes at once. The season then has a few rows of tiles open and not whole months: what a checkpoint would
 save is 5 to 53 MB, where reading scene by scene makes it up to 232 MB, in the same time.
+
+## State that does not fit into memory
+
+Only a hashed key can have state whose size nobody knows before the run. **A bucket that is full is written out, and its
+group is finished in pieces.** What is written is in the order of divisions of the hash. When the group closes, the
+divisions are read back and merged, a few at a time, and each time gives one table of the result. Equal values are in the same division of every piece, so no value comes twice. It is
+what ClickHouse does, with the buckets of the whole table in the place of divisions. DuckDB and DataFusion write out too:
+DuckDB its partitions, and DataFusion sorted runs that it merges. Sorting costs more than dividing by a hash, and its
+gain, a result in order, is promised by nobody here.
+
+**It is on unless the disk refuses,** as in DuckDB and DataFusion, because a run that takes longer is better than one that
+fails after an hour. Trino has it off by default. The system's folder for temporary files is used unless the user names
+another one. A process writes to one file without a name, so the system frees the space also when the process is killed.
+
+**`group_by` knows a store and not a disk.** It hands over an object and gets a number for it, and later reads ranges of
+objects. An object is never changed and is written in one call. That is what a file and an object store can both do: on S3
+an object is one upload and a range is one request. So a bucket as the place for state needs a second implementation in
+`nautilus-store`, and nothing in `group_by` changes.
 
 ## A run on several processes
 
@@ -498,7 +516,7 @@ same byte ranges.
 bring joins, sorts, spill and SQL. But its operators know no unit smaller than their whole input: they finish at its
 end, cannot wait for memory, and count only the bytes they declare. Arrays, shared scans, the memory limit, arriving
 data and checkpoints would all be built around it, and then it runs one aggregate. It adds 21 MB, and 105 s to a clean
-build. *Reconsider* when a job needs a join, a sort, SQL, text keys or a grouping larger than memory: a table step can
+build. *Reconsider* when a job needs a join, a sort, SQL or text keys: a table step can
 call DataFusion from one operator, behind one crate, whose input ends at each checkpoint. Do not write those operators
 here.
 
@@ -523,7 +541,7 @@ now.
 
 | Later | Where it attaches |
 |---|---|
-| **More values of a hashed key than memory holds** | A keeper writes a full bucket to disk and merges its pieces at the end, one bucket after the other |
+| **State that is written to a bucket** | A second implementation of `Spill` in `nautilus-store`, which the address of the folder selects |
 | **Array outputs for any window** | A step between state and encode that glues chunks from neighbouring blocks. What it holds is paid for like state |
 | **Resume a killed run** | A manifest names the last saved rank, the state files and the finished outputs. A restarted run loads them and starts its list of splits at that rank. The plan must be the same, so a plan can be written to a file and compared |
 | **Scenes that arrive over time** | The list of splits grows, and ranks are given in order of arrival. The operators do not change. More blocks stay open, so the state and the checkpoint are larger |
@@ -545,6 +563,11 @@ now.
   run on one process and on several.
 - In a run on several processes every process must reach the inputs under the same address, every result passes
   through the calling process, and a daemon serves one run at a time.
+- What a run collects is in memory as a whole, also if the state of its groups did not fit.
+- State that does not fit into memory can only be written to a local disk. In a run on several processes a daemon then
+  compresses its tables as fast as it can, and keeps those that the calling process has not taken in yet. So it can exceed
+  its limit, by at most its part of the compressed result. And every piece that was written keeps 1 KB in memory until
+  its group is finished, which adds up if a small limit meets billions of rows.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.
 - Only the result of a `group_by` can be written or collected, and nothing but a `cast` can be applied to an aggregate.

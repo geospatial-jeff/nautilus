@@ -70,6 +70,7 @@ _THREADS_HELP = "Threads that compute in this process; defaults to one per core.
 _MEMORY_HELP = (
     "Limit on the whole process, in bytes or as '2GB'; defaults to half of the machine's memory."
 )
+_SPILL_HELP = "Folder for state that does not fit into --memory; defaults to the system's for temporary files."
 _DAEMONS_HELP = (
     "host:port,... of worker daemons to dial (or $NAUTILUS_DAEMONS); "
     "the run is divided among them and this process."
@@ -152,10 +153,13 @@ def _run(
     memory: int | None,
     save: Path | None = None,
     daemons: list[tuple[str, int]] | None = None,
+    spill: str | None = None,
 ) -> RunResult:
     """``save`` is where the report of a run that fails goes; that of another one is in the result."""
     try:
-        return run_once(loaded, threads=threads, memory=memory, tier=tier, daemons=daemons)
+        return run_once(
+            loaded, threads=threads, memory=memory, spill=spill, tier=tier, daemons=daemons
+        )
     except SecretError as e:  # It is a RuntimeError, so it must come first.
         raise _refused(e) from None
     except _ENGINE_ERRORS as e:
@@ -290,6 +294,7 @@ def run(
     head: int = typer.Option(5, help="Rows of pipeline output to preview."),
     threads: int | None = typer.Option(None, min=1, help=_THREADS_HELP),
     memory: str | None = typer.Option(None, help=_MEMORY_HELP),
+    spill: str | None = typer.Option(None, help=_SPILL_HELP),
     daemons: str | None = typer.Option(None, help=_DAEMONS_HELP),
 ) -> None:
     """Run a PIPELINE and show its output and telemetry."""
@@ -300,7 +305,7 @@ def run(
         raise typer.BadParameter(f"there is no directory {save.parent}", param_hint="--save")
     tier, limit, roster = _tier(telemetry), _memory(memory), _parse_daemons(daemons)
     loaded = _load(pipeline)
-    result = _run(pipeline, loaded, tier, threads, limit, save, roster)
+    result = _run(pipeline, loaded, tier, threads, limit, save, roster, spill)
     report = result.telemetry
     status = err_console if show == "json" else console
 
@@ -385,6 +390,7 @@ def worker(
         help="How much of --memory keeps what was read from distant stores, mostly for later runs; defaults to an "
         "eighth of it.",
     ),
+    spill: str | None = typer.Option(None, help=_SPILL_HELP),
 ) -> None:
     """Run a long-lived worker daemon, which takes part in the runs that name it in --daemons. It listens, prints
     'listening on HOST:PORT', and serves one run at a time until it is stopped.
@@ -427,6 +433,7 @@ def worker(
             threads=threads,
             memory=limit,
             cache=kept,
+            spill=spill,
             on_bound=announce,
         )
     except (SecretError, ValueError) as e:

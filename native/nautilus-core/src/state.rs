@@ -1,12 +1,13 @@
 //! What leaves the scan and the owners: folded state, finished results, and the bytes that were paid for them.
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 use crate::physical::Place;
-use crate::{BlockId, Column, Shape, Values};
+use crate::{BlockId, Column, Result, Shape, Values};
 
 /// Whoever counts the bytes of a run. The runtime implements it.
 pub trait Account: Send + Sync {
@@ -76,11 +77,32 @@ pub struct ResultPart {
     pub lease: Lease,
 }
 
-/// The two forms a result has, which follow from the keys that vary within a split.
+impl ResultPart {
+    /// Its rows, or its cells if it is an array. `None` if they are not made yet.
+    pub fn rows(&self) -> Option<u64> {
+        match &self.data {
+            ResultData::Table(table) => Some(table.num_rows() as u64),
+            ResultData::Block { shape, .. } => Some(shape.cells() as u64),
+            ResultData::Tables(_) => None,
+        }
+    }
+}
+
+/// Makes the parts of a table, in [`ResultData::Tables`].
+pub trait Tables: Debug + Send {
+    /// The next part, of the form of [`ResultData::Table`], and `None` after the last. It reads from a
+    /// [`Spill`](crate::Spill) and merges, so it takes as long as a split.
+    fn next(&mut self) -> Result<Option<RecordBatch>>;
+}
+
+/// The forms a result has, which follow from the keys that vary within a split and from the memory for them.
 #[derive(Debug)]
 pub enum ResultData {
     /// Keys as columns, those of the group first, then one column per aggregate. Groups without rows are absent.
     Table(RecordBatch),
+    /// A table that is made a part at a time, because its state does not fit into memory. The lease of the part is for
+    /// each of them in turn.
+    Tables(Box<dyn Tables>),
     /// One value per cell of a block and per aggregate. A cell without rows is missing, and its count is 0.
     Block {
         /// The number of the group.
@@ -97,22 +119,23 @@ pub enum ResultData {
 /// What an encoder tells the sink.
 #[derive(Debug)]
 pub enum Encoded {
-    /// The part is already written, as an object of its own that no reader finds before the sink commits.
+    /// The part is already written, into an object that no reader finds before the sink commits.
     Written {
         /// The object, for messages.
         name: String,
-        /// Its size.
+        /// What was written for it.
         bytes: u64,
         /// The cells of the result that are in it.
         cells: u64,
     },
-    /// Rows for the sink to write or to return.
+    /// Rows for the sink to return, or too few for an encoder to compress.
     Table(RecordBatch),
-    /// Rows that are compressed for an output that is one object, into which only the sink can write.
+    /// Rows that are compressed and not written, because their sink is in another process. They become a part of its one
+    /// object. An encoder there writes them.
     Rows {
         /// How many there are.
         rows: u64,
-        /// In a form that the sink and its encoders agree on.
+        /// In a form that the encoders agree on.
         bytes: Bytes,
     },
     /// The part is compressed and not written, because its sink is in another process, to which it is sent. An
