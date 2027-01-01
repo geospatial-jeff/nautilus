@@ -16,7 +16,6 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use nautilus_core::telemetry::{EventRecord, InstanceSnapshot, Labels, Value};
-use nautilus_core::{Error, Result};
 use nautilus_runtime::Snapshot;
 use serde::{Deserialize, Serialize};
 
@@ -111,18 +110,6 @@ impl Figures {
             events: snapshot.events.iter().map(event).collect(),
             events_dropped: snapshot.events_dropped,
         }
-    }
-
-    /// The figures as JSON, for [`Figures::from_json`] in another process.
-    pub fn to_json(&self) -> String {
-        // Numbers, texts and lists of them: nothing in it that JSON cannot hold.
-        serde_json::to_string(self).expect("figures are numbers and texts")
-    }
-
-    /// Reads what [`Figures::to_json`] wrote. An error of kind `Internal` if the text is something else: only another
-    /// process of the same engine writes it.
-    pub fn from_json(text: &str) -> Result<Figures> {
-        serde_json::from_str(text).map_err(|e| Error::internal(format!("the figures of another process: {e}")))
     }
 
     /// Adds a row that was made elsewhere (the hardware row of a daemon's Python sampler), given as the JSON of a
@@ -295,17 +282,6 @@ mod tests {
         assert_eq!((closed.operator_id.as_str(), closed.name.as_str()), ("state", "group.closed"));
         let fields = [("group".to_string(), Field::Int(5)), ("key".to_string(), Field::Text("month=7".to_string()))];
         assert_eq!(closed.fields, fields);
-    }
-
-    #[test]
-    fn figures_cross_as_json() {
-        let figures = Figures::of(&snapshot(), "worker-0@a");
-        let text = figures.to_json();
-        assert_eq!(Figures::from_json(&text).unwrap(), figures);
-        // A field of an event is the number or the text itself, so a reader in another language needs no tag.
-        assert!(text.contains(r#"["group",5]"#) && text.contains(r#"["key","month=7"]"#), "{text}");
-        let error = Figures::from_json("{}").unwrap_err();
-        assert_eq!(error.kind, nautilus_core::ErrorKind::Internal);
     }
 
     #[test]
