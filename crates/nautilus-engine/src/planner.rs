@@ -26,7 +26,7 @@ use arrow::compute::take;
 use nautilus_core::physical::{
     Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
 };
-use nautilus_core::plan::{AggregateCall, Constant, Expr, Node, Output, Plan, SinkCall};
+use nautilus_core::plan::{AggregateCall, Constant, Expr, Output, Plan, SinkCall};
 use nautilus_core::{BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted};
 use nautilus_geotiff::Stack;
 use nautilus_operators::Collect;
@@ -34,7 +34,7 @@ use nautilus_parquet::{FileWriter, Files, Summary};
 use nautilus_zarr::{Group, GroupWriter};
 
 use crate::deal::{self, Deal, Part};
-use crate::names::{self, Grouping, Meaning, Names};
+use crate::names::{self, Grouping, Meaning, Names, SourceNode};
 use crate::order::{self, Leader};
 
 /// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
@@ -91,13 +91,13 @@ impl Outline {
 
     fn new(plan: &Plan, constants: &[Constant], fetch: &dyn Fetch, files: Option<Summary>) -> Result<Outline> {
         let Some(first) = plan.outputs.first() else { return Err(Error::invalid("a run needs an output")) };
-        let node = &plan.nodes[names::source_of(plan, first.input)];
-        if plan.outputs.iter().any(|output| plan.nodes[names::source_of(plan, output.input)] != *node) {
+        let node = names::source_of(plan, first.input);
+        if plan.outputs.iter().any(|output| names::source_of(plan, output.input) != node) {
             return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
         }
-        let Opened { source, verb, window, unused, files } = open(node, &names::used(plan), constants, fetch, files)?;
+        let Opened { source, verb, window, unused, files } = open(&node, &names::used(plan), constants, fetch, files)?;
         let names = Names::new(plan, constants, &*source, unused);
-        let planner = Planner { names, constants, source: &*source, window };
+        let planner = Planner { names, source: &*source, window };
         let grid = Arc::new(source.grid().clone());
 
         let drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -106,7 +106,7 @@ impl Outline {
             draft.columns.filter.iter().chain(&draft.columns.columns).for_each(|expr| names::columns(expr, &mut read));
         }
         // In the order of the source, which is that of the bytes in a file.
-        let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
+        let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells));
         let used = stored.filter(|column| read.contains(&column.name.as_str()));
         let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
         let sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
@@ -193,14 +193,14 @@ struct Opened {
 
 /// `files` are given if the calling process has read the footers.
 fn open(
-    node: &Node,
+    node: &SourceNode<'_>,
     used: &[String],
     constants: &[Constant],
     fetch: &dyn Fetch,
     files: Option<Summary>,
 ) -> Result<Opened> {
     Ok(match node {
-        Node::ReadParquet { path } => {
+        SourceNode::Parquet { path } => {
             let verb = "read_parquet";
             let opened = match files {
                 Some(files) => Files::open_with(fetch, path, files),
@@ -210,13 +210,13 @@ fn open(
             let files = Some(opened.summary().clone());
             Opened { source: Box::new(opened), verb, window: None, unused: vec![], files }
         }
-        Node::ReadZarr { path, missing } => {
+        SourceNode::Zarr { path, missing } => {
             let verb = "read_zarr";
             let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at(verb))?;
             let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
             Opened { source: Box::new(group), verb, window: None, unused, files: None }
         }
-        Node::ReadGeotiff { items, bands, window } => {
+        SourceNode::Geotiff { items, bands, window } => {
             let verb = "read_geotiff";
             let Some(Constant::Table(items)) = constants.get(*items) else {
                 return Err(Error::invalid(format!("read_geotiff: the constant {items} is no table")));
@@ -224,9 +224,6 @@ fn open(
             let stack = Stack::open(fetch, items, bands, *window).map_err(|e| e.at(verb))?;
             let window = Some(([window.row, window.column], stack.block()));
             Opened { source: Box::new(stack), verb, window, unused: vec![], files: None }
-        }
-        Node::Filter { .. } | Node::Select { .. } | Node::GroupBy { .. } => {
-            return Err(Error::internal("a verb with an input is no source"));
         }
     })
 }
@@ -284,7 +281,6 @@ enum Key {
 
 struct Planner<'a> {
     names: Names<'a>,
-    constants: &'a [Constant],
     source: &'a dyn Source,
     window: Option<([u64; 2], [u64; 2])>,
 }
@@ -367,23 +363,18 @@ impl Planner<'_> {
 
     /// The layout of a key. Adds the column that it reads to `columns`, if it reads one.
     fn key(&self, name: &str, meaning: &Meaning, columns: &mut Vec<Expr>) -> Result<Key> {
-        let (schema, grid) = (self.source.schema(), self.source.grid());
+        let grid = self.source.grid();
         Ok(match meaning {
-            Meaning::Raster(constant) => match &self.constants[*constant] {
-                Constant::Raster(labels) => Key::Within(KeyLayout::Raster(labels.clone())),
-                Constant::Table(_) => return Err(Error::internal("a raster that is a table")),
-            },
+            Meaning::Raster(labels) => Key::Within(KeyLayout::Raster(labels.clone())),
             Meaning::Dimension(dimension) if Some(*dimension) == grid.item_axis => {
                 return Err(Error::unsupported(format!(
                     "{name}: the input is read along this dimension and has no column with its places"
                 )));
             }
             Meaning::Dimension(dimension) => Key::Within(KeyLayout::Cell { dimension: *dimension }),
-            Meaning::Outer(at) => {
-                let column = &schema.columns[*at];
-                let values = column.values.clone();
-                let values = values.ok_or_else(|| Error::internal(format!("{name} came without its values")))?;
-                let Varies::Axis(dimension) = column.varies else { return Ok(Key::Item(values)) };
+            Meaning::Item(values) => Key::Item(values.clone()),
+            Meaning::Axis { dimension, values } => {
+                let dimension = *dimension;
                 let groups = order::groups(&[(name.to_string(), values.clone())], values.len())?;
                 if Some(dimension) == grid.item_axis {
                     let starts: Vec<_> = grid.axes[dimension].starts.iter().map(|&start| start as usize).collect();
@@ -392,7 +383,7 @@ impl Planner<'_> {
                     };
                     if starts.windows(2).all(is_constant) {
                         let firsts = starts[..starts.len() - 1].iter().map(|&start| start as u32);
-                        return Ok(Key::Item(take(&values, &UInt32Array::from_iter_values(firsts), None)?));
+                        return Ok(Key::Item(take(values, &UInt32Array::from_iter_values(firsts), None)?));
                     }
                 }
                 let mut keys = groups.keys;

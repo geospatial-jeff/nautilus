@@ -41,8 +41,8 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
@@ -103,11 +103,7 @@ pub(crate) fn not_on_net_thread(call: &str) -> Result<()> {
     }
 }
 
-/// Locks, also after a panic behind the lock: what the locks of this crate guard is whole between any two
-/// statements.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use nautilus_core::lock;
 
 /// When a wait of `patience` is over. `None` if that is later than the clock can say: the wait then has no end.
 pub(crate) fn until(patience: Duration) -> Option<Instant> {
@@ -425,12 +421,25 @@ struct Welcome {
     rejected: Arc<AtomicU64>,
 }
 
+/// Maximum concurrent unauthenticated handshakes accepted per listener.
+const MAX_CONCURRENT_GREETS: usize = 128;
+
 async fn accept_all(listener: TcpListener, welcome: Welcome) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_GREETS));
     loop {
         match listener.accept().await {
-            Ok((tcp, address)) => {
-                tokio::spawn(greet(tcp, address.to_string(), welcome.clone()));
-            }
+            Ok((tcp, address)) => match slots.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let welcome = welcome.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        greet(tcp, address.to_string(), welcome).await;
+                    });
+                }
+                Err(_) => {
+                    welcome.rejected.fetch_add(1, SeqCst);
+                }
+            },
             // The process has no file descriptor left, or the other side gave up before it was accepted. Neither
             // ends the listener; the pause keeps the first from turning into a loop that never waits.
             Err(_) => sleep(Duration::from_millis(50)).await,

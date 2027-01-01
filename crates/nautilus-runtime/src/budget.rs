@@ -79,7 +79,8 @@ impl Budget {
         state: u64,
         is_idle: impl Fn() -> bool,
     ) -> Result<Option<Credit>> {
-        let fits = |paid: &Paid| paid.closed || paid.now + split + state <= self.limit;
+        let needed = |paid: &Paid| paid.now.saturating_add(split).saturating_add(state);
+        let fits = |paid: &Paid| paid.closed || needed(paid) <= self.limit;
         let mut paid = self.lock();
         if !fits(&paid) {
             let start = Instant::now();
@@ -95,7 +96,7 @@ impl Budget {
                         return Err(Error::internal(format!(
                             "the reader waits for {} bytes, but all groups that could give them back have closed: an \
                              operator took over less than was paid for them, or has kept a lease",
-                            paid.now + split + state - self.limit
+                            needed(&paid).saturating_sub(self.limit)
                         )));
                     }
                 }
@@ -112,8 +113,8 @@ impl Budget {
         if paid.closed {
             return Ok(None);
         }
-        paid.now += split + state;
-        paid.state += state;
+        paid.now = paid.now.saturating_add(split).saturating_add(state);
+        paid.state = paid.state.saturating_add(state);
         self.record(&paid);
         drop(paid);
         Ok(Some(Credit(self.clone(), split)))
@@ -157,7 +158,7 @@ impl Account for Budget {
 pub(crate) fn check(graph: &Graph, limit: u64) -> Result<()> {
     let ranks = graph.splits.len();
     // How the open state changes when the split of a rank is admitted.
-    let mut change = vec![0i64; ranks + 1];
+    let mut change = vec![0i128; ranks + 1];
     for state in &graph.state {
         if state.opens >= state.closes || state.closes > ranks as u64 {
             return Err(Error::internal(format!("state is open from rank {} to {}", state.opens, state.closes)));
@@ -165,23 +166,26 @@ pub(crate) fn check(graph: &Graph, limit: u64) -> Result<()> {
         if state.closes != ranks as u64 && !graph.closes.contains(&state.closes) {
             return Err(Error::internal(format!("state closes at rank {}, where no group does", state.closes)));
         }
-        change[state.opens as usize] += state.bytes as i64;
-        change[state.closes as usize] -= state.bytes as i64;
+        change[state.opens as usize] += state.bytes as i128;
+        change[state.closes as usize] -= state.bytes as i128;
     }
-    let (mut open, mut worst) = (0, (0, 0, 0));
-    for (split, change) in graph.splits.iter().zip(change) {
-        open += change;
-        let needed = open as u64 + split.cost();
+    let (mut open, mut worst) = (0i128, (0u64, 0u64, 0u64));
+    for (split, delta) in graph.splits.iter().zip(change) {
+        open += delta;
+        let open_u64 = u64::try_from(open.max(0)).unwrap_or(u64::MAX);
+        let cost = split.cost();
+        let needed = open_u64.saturating_add(cost);
         if needed > worst.0 {
-            worst = (needed, open as u64, split.cost());
+            worst = (needed, open_u64, cost);
         }
     }
-    if graph.fixed_bytes + worst.0 > limit {
+    let total = graph.fixed_bytes.saturating_add(worst.0);
+    if total > limit {
         let mb = |bytes: u64| format!("{:.0} MB", bytes as f64 / 1e6);
         return Err(Error::memory(format!(
             "the run needs at least {}: {} for the process, its buffers and connections, {} for open state and {} for \
              one split. The limit is {}",
-            mb(graph.fixed_bytes + worst.0),
+            mb(total),
             mb(graph.fixed_bytes),
             mb(worst.1),
             mb(worst.2),

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use nautilus_cache::Cache;
 use nautilus_core::physical::StateCost;
 use nautilus_core::telemetry::{InstanceRecorder, Origin, RunRecorder, Tier};
-use nautilus_core::{Error, FetchedBlock, Lease, Operator, Out, Payload, Rank, Result, Split, To};
+use nautilus_core::{Error, FetchedBlock, Lease, Operator, Out, Payload, Rank, Result, Split, To, lock};
 
 use crate::budget::{Budget, Credit};
 use crate::registry::Place;
@@ -23,11 +23,6 @@ use crate::{Graph, Held, Limits, Peers, RecorderRegistry};
 /// Frames that an instance with a key handles before others get the thread. Its frames are short, and changing the
 /// instance costs the cells it has in the cache.
 const FRAMES_PER_TURN: usize = 4;
-
-/// Panics are caught where operators are called, so a poisoned lock means nothing here.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 enum Work {
     Data {
@@ -194,30 +189,50 @@ impl Shared {
         self.fail_and_tell(place, error, true);
     }
 
-    /// `tell` is false for an error that another process has told all the others itself.
-    fn fail_and_tell(&self, place: Place, error: Error, tell: bool) {
+    /// Records the first failure and marks the run failed without notifying external callbacks.
+    /// Returns whether this was the first failure.
+    fn mark_failed(&self, place: Place, error: &Error) -> bool {
         let mut first = lock(&self.error);
         let is_first = first.is_none();
         if is_first {
             // Behind the lock, so that the record names the error that the run returns.
-            self.registry.failed(place, &error);
+            self.registry.failed(place, error);
             *first = Some(error.clone());
         }
         drop(first);
         self.failed.store(true, SeqCst);
+        is_first
+    }
+
+    fn notify_failed(&self, error: &Error, is_first: bool, tell: bool) {
         self.budget.close();
         let _ = self.over.send(());
         if let (true, true, Some(peers)) = (is_first, tell, &self.peers) {
-            peers.failed(&error);
+            peers.failed(error);
         }
+    }
+
+    /// `tell` is false for an error that another process has told all the others itself.
+    fn fail_and_tell(&self, place: Place, error: Error, tell: bool) {
+        let is_first = self.mark_failed(place, &error);
+        self.notify_failed(&error, is_first, tell);
+    }
+
+    /// Fails unless the sinks are already committing. Drops `self.track` before invoking `peers.failed`
+    /// or `budget.close` to prevent AB-BA deadlocks with peer reader threads calling `Inbound`.
+    fn fail_unless_committing(&self, error: Error, tell: bool) {
+        let track = lock(&self.track);
+        if track.is_committing() {
+            return;
+        }
+        let is_first = self.mark_failed(Place::default(), &error);
+        drop(track);
+        self.notify_failed(&error, is_first, tell);
     }
 
     /// Ends the run, unless the sinks are already committing: then a part of the outputs would be left behind.
     fn cancel(&self) {
-        let track = lock(&self.track);
-        if !track.is_committing() {
-            self.fail(Error::cancelled("the run was cancelled"));
-        }
+        self.fail_unless_committing(Error::cancelled("the run was cancelled"), true);
     }
 
     fn has_failed(&self) -> bool {
@@ -255,6 +270,17 @@ impl Shared {
         lock(queue).push_back(frame);
         // If all instances are at work, the frame is not lost: each looks at the queue again after its turn.
         let _ = (0..self.stages[stage].instances.len()).any(|at| self.schedule(stage, at));
+    }
+
+    /// Checks whether `to` addresses a valid stage and instance (and matches keyed vs unkeyed).
+    fn can_put_to(&self, to: To) -> bool {
+        let (To::Instance { stage, .. } | To::Any { stage }) = to;
+        let Some(target) = self.stages.get(stage) else { return false };
+        match (to, &target.shared) {
+            (To::Instance { instance, .. }, None) => instance < target.instances.len(),
+            (To::Any { .. }, Some(_)) => true,
+            _ => false,
+        }
     }
 
     /// Gives a frame to whom `to` names. `None`, and the frame is dropped, if there is no such stage or instance, or
@@ -422,6 +448,9 @@ impl Shared {
             }
             let (split, ticket) = (Arc::new(split), self.ticket(Cause::Split(rank), Some(credit)));
             let blocks = split.blocks.len();
+            if blocks == 0 {
+                continue;
+            }
             if split.reads.iter().all(|r| Cache::is_local(&r.object)) {
                 for index in 0..blocks {
                     let work = Work::ReadLocal { split: split.clone(), index };
@@ -506,7 +535,13 @@ impl Out for Call<'_> {
         })
     }
     fn publish(&self, output: usize, table: RecordBatch) {
-        lock(&self.shared.tables)[output] = Some(table);
+        let mut tables = lock(&self.shared.tables);
+        if let Some(slot) = tables.get_mut(output) {
+            *slot = Some(table);
+        } else {
+            drop(tables);
+            self.shared.fail(Error::internal(format!("output {output} is out of range")));
+        }
     }
     fn recorder(&self) -> Option<&InstanceRecorder> {
         self.recorder
@@ -540,6 +575,11 @@ impl Inbound {
         };
         let mut delivered = Err(Error::internal("panic in the runtime"));
         guard(&shared, || {
+            if !shared.can_put_to(to) {
+                delivered =
+                    Err(Error::internal(format!("another process has sent a payload to {to:?}, which is not there")));
+                return;
+            }
             // Before the frame is in a queue: its ticket may be gone at once.
             lock(&shared.track).arrives();
             let taken: Option<Taken> = Some(Box::new(taken));
@@ -547,7 +587,6 @@ impl Inbound {
             let work = Work::Data { output, payload };
             let frame = Frame { work, origin: Origin::Process, ticket: Arc::new(ticket) };
             let wrong = || Error::internal(format!("another process has sent a payload to {to:?}, which is not there"));
-            // The frame is dropped if nobody takes it, and its ticket then says so to the run.
             delivered = shared.put_to(to, frame).ok_or_else(wrong);
         });
         delivered
@@ -574,10 +613,7 @@ impl Inbound {
     /// has sent everything by then, so its failure takes nothing from the outputs.
     pub fn fail(&self, error: Error, tell: bool) {
         let Some(shared) = self.0.upgrade() else { return };
-        let track = lock(&shared.track);
-        if !track.is_committing() {
-            shared.fail_and_tell(Place::default(), error, tell);
-        }
+        shared.fail_unless_committing(error, tell);
     }
 
     /// Ends the run of a process that has no sinks: the process that has them says that the outputs are complete.

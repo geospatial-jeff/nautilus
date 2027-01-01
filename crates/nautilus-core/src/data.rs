@@ -23,10 +23,22 @@ pub const MAX_DIMENSIONS: usize = 4;
 pub const STRIP_CELLS: usize = 1024;
 
 /// One number per dimension of a dataset, the slowest first. Reads like a slice.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub struct Shape {
     sizes: [u32; MAX_DIMENSIONS],
     dimensions: u8,
+}
+
+impl PartialEq for Shape {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+impl Eq for Shape {}
+impl std::hash::Hash for Shape {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self[..].hash(state);
+    }
 }
 
 impl Shape {
@@ -63,8 +75,9 @@ impl Shape {
     }
     /// The sum per dimension.
     pub fn plus(&self, other: &Shape) -> Shape {
+        assert_eq!(self.len(), other.len(), "Shape::plus dimension mismatch");
         let mut sum = *self;
-        sum.sizes.iter_mut().zip(other.iter()).for_each(|(a, b)| *a += b);
+        sum[..].iter_mut().zip(other.iter()).for_each(|(a, b)| *a += b);
         sum
     }
 }
@@ -102,6 +115,7 @@ pub struct ReadRange {
 impl ReadRange {
     /// A part of an object.
     pub fn part(object: Arc<str>, range: Range<u64>) -> Self {
+        assert!(range.start <= range.end, "ReadRange::part inverted range {range:?}");
         ReadRange { object, size: range.end - range.start, range: Some(range) }
     }
 }

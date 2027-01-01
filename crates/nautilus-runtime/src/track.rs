@@ -185,12 +185,10 @@ impl Track {
     /// send the parts while they handle an advance. Everything is sent when the last stage is done with the last
     /// mark, because it was told that mark only when nothing could reach it any more.
     pub(crate) fn says(&mut self) -> Says {
-        let end = Some(self.splits);
-        let (before, last) = match &self.several {
-            Some(several) => (self.done[several.gathers - 1], self.done.last().copied().flatten()),
-            None => return Says::default(),
-        };
         let Some(several) = &mut self.several else { return Says::default() };
+        let end = Some(self.splits);
+        let before = self.done[several.gathers - 1];
+        let last = self.done.last().copied().flatten();
         let closed = !several.said_closed && before == end;
         several.said_closed |= closed;
         let done = !several.commits && !several.said_done && last == end;

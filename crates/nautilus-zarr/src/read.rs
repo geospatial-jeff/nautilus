@@ -94,10 +94,17 @@ impl Group {
         if let Some(name) = arrays.iter().find(|name| members.iter().all(|(found, _)| found != *name)) {
             return Err(Error::invalid(format!("{path} has no array {name}")));
         }
-        let mut names: Vec<_> = members.iter().filter_map(|(_, document)| metadata::extent(document)).collect();
-        names.dedup();
-        let mut dimensions: Vec<_> = names.into_iter().flat_map(|(_, names)| names).collect();
-        dimensions.retain(|name| !arrays.contains(name));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dimensions = vec![];
+        for (_, document) in &members {
+            if let Some((_, dim_names)) = metadata::extent(document) {
+                for name in dim_names {
+                    if !arrays.contains(&name) && seen.insert(name.clone()) {
+                        dimensions.push(name);
+                    }
+                }
+            }
+        }
         members.extend(documents(fetch, path, &dimensions)?);
         let used: Vec<_> = members.iter().map(|(name, _)| name.clone()).collect();
         Group::from_members(fetch, path, &members, &used, None)
@@ -129,10 +136,10 @@ impl Group {
         for (_, name) in used.iter().enumerate().filter(|(at, name)| !used[..*at].contains(name)) {
             let Some(array) = known.iter().find(|array| array.name == name) else { continue };
             let is_cells = !array.is_coordinate();
-            let varies = if is_cells && (&array.shape, &array.dimensions) == (&rows.shape, &rows.dimensions) {
-                Varies::Cells((0..rows.shape.len()).collect())
+            let axis = if is_cells && (&array.shape, &array.dimensions) == (&rows.shape, &rows.dimensions) {
+                None
             } else if let Some(axis) = array.axis(rows) {
-                Varies::Axis(axis)
+                Some(axis)
             } else {
                 return Err(Error::unsupported(format!(
                     "{path}: {name} has the dimensions {} and the shape {:?}; the rows are the cells of {}, with {} and {:?}",
@@ -143,13 +150,16 @@ impl Group {
                     rows.shape,
                 )));
             };
-            let is_axis = matches!(varies, Varies::Axis(_));
+            let is_axis = axis.is_some();
             let info = array.info(path, missing.filter(|_| !is_axis))?;
+            let varies = match axis {
+                Some(dimension) => Varies::Axis { dimension, values: values(fetch, &format!("{path}/{name}"), &info)? },
+                None => Varies::Cells,
+            };
             columns.push(SchemaColumn {
                 name: name.clone(),
                 data_type: info.value_type.arrow(),
                 varies,
-                values: is_axis.then(|| values(fetch, &format!("{path}/{name}"), &info)).transpose()?,
                 range: None,
                 missing: !is_axis && !info.missing.is_empty(),
             });

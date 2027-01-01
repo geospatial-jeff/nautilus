@@ -113,8 +113,6 @@ pub(crate) struct Job {
     pub(crate) process: usize,
     /// The name of every process, in their order: for messages and for the figures.
     pub(crate) names: Vec<String>,
-    /// The compute threads of every process, by which the caller deals the parts.
-    pub(crate) threads: Vec<usize>,
     /// Per daemon the host and the port of its data listener, in the order of the processes from 1 on.
     pub(crate) roster: Vec<(String, u16)>,
     /// The number of the caller's `Tier`, so that every process records as much.
@@ -166,24 +164,30 @@ impl Message {
 
 /// The error that a [`Message::Refuse`] tells. A kind that this version does not know is `Internal`.
 pub(crate) fn refused(kind: &str, message: String) -> Error {
-    let kind = KINDS.iter().find(|(_, name)| *name == kind).map_or(ErrorKind::Internal, |(kind, _)| *kind);
+    let kind = match kind {
+        "invalid" => ErrorKind::Invalid,
+        "unsupported" => ErrorKind::Unsupported,
+        "data" => ErrorKind::Data,
+        "io" => ErrorKind::Io,
+        "memory" => ErrorKind::Memory,
+        "cancelled" => ErrorKind::Cancelled,
+        "lost" => ErrorKind::Lost,
+        _ => ErrorKind::Internal,
+    };
     Error { kind, message }
 }
 
-/// The names under which the kinds of an error cross. A kind keeps its name in every version.
-const KINDS: [(ErrorKind, &str); 8] = [
-    (ErrorKind::Invalid, "invalid"),
-    (ErrorKind::Unsupported, "unsupported"),
-    (ErrorKind::Data, "data"),
-    (ErrorKind::Io, "io"),
-    (ErrorKind::Memory, "memory"),
-    (ErrorKind::Cancelled, "cancelled"),
-    (ErrorKind::Lost, "lost"),
-    (ErrorKind::Internal, "internal"),
-];
-
 fn kind_name(kind: ErrorKind) -> &'static str {
-    KINDS.iter().find(|(known, _)| *known == kind).map_or("internal", |(_, name)| name)
+    match kind {
+        ErrorKind::Invalid => "invalid",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Data => "data",
+        ErrorKind::Io => "io",
+        ErrorKind::Memory => "memory",
+        ErrorKind::Cancelled => "cancelled",
+        ErrorKind::Lost => "lost",
+        ErrorKind::Internal => "internal",
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +202,6 @@ mod tests {
             run: "5f-1c".into(),
             process: 2,
             names: ["local", "worker-0@a", "worker-1@b"].map(String::from).to_vec(),
-            threads: vec![8, 1, 4],
             roster: vec![("a".into(), 4100), ("b".into(), 4101)],
             tier: 3,
             events: 1024,
@@ -252,7 +255,17 @@ mod tests {
 
     #[test]
     fn a_refusal_keeps_the_kind_of_its_error() {
-        for (kind, _) in KINDS {
+        let all = [
+            ErrorKind::Invalid,
+            ErrorKind::Unsupported,
+            ErrorKind::Data,
+            ErrorKind::Io,
+            ErrorKind::Memory,
+            ErrorKind::Cancelled,
+            ErrorKind::Lost,
+            ErrorKind::Internal,
+        ];
+        for kind in all {
             let Message::Refuse { kind: name, message } = Message::refuse(&Error { kind, message: "why".into() })
             else {
                 panic!("a refusal is a refuse");

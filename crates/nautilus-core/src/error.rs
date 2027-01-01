@@ -79,11 +79,6 @@ constructors! {
 }
 
 impl Error {
-    /// What `save` and `load` return until operators can be saved (step 4 of `IMPLEMENTATION_PLAN.md`).
-    pub fn cannot_save() -> Self {
-        Error::unsupported("this operator cannot save its state yet")
-    }
-
     /// The same error with `place` in front, for a layer that knows the file or the operator.
     pub fn at(mut self, place: impl fmt::Display) -> Self {
         self.message = format!("{place}: {}", self.message);
@@ -105,6 +100,15 @@ impl From<std::io::Error> for Error {
 }
 impl From<arrow::error::ArrowError> for Error {
     fn from(error: arrow::error::ArrowError) -> Self {
-        Error::internal(error.to_string())
+        use arrow::error::ArrowError::*;
+        match error {
+            IoError(msg, _) => Error::io(msg),
+            MemoryError(msg) => Error::memory(msg),
+            InvalidArgumentError(msg) | SchemaError(msg) | ParseError(msg) | CastError(msg) | ComputeError(msg) => {
+                Error::data(msg)
+            }
+            NotYetImplemented(msg) => Error::unsupported(msg),
+            other => Error::internal(other.to_string()),
+        }
     }
 }

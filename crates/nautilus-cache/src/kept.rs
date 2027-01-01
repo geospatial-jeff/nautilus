@@ -5,9 +5,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use nautilus_core::lock;
 use nautilus_store::Loaded;
-
-use crate::lock;
 
 /// Of which version of an object the bytes are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -59,8 +58,9 @@ impl Kept {
     }
 
     pub(crate) fn add(&self, key: Key, mut loaded: Loaded) {
-        // It would drive out all others and then itself.
-        if loaded.bytes.len() as u64 > self.capacity || self.capacity == 0 {
+        // Empty values (e.g. absent Zarr chunks) would consume map entries without counting toward `bytes`
+        // and never be evicted; oversized values would evict everything and then themselves.
+        if loaded.bytes.is_empty() || loaded.bytes.len() as u64 > self.capacity || self.capacity == 0 {
             return;
         }
         if loaded.bytes.len() <= COPIED_BYTES {

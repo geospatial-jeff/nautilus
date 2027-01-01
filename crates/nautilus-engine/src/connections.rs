@@ -15,10 +15,6 @@ use crate::protocol::{self, Message};
 /// The patience for a connection that is only asked whether something has arrived.
 pub(crate) const GLANCE: Duration = Duration::from_millis(1);
 
-/// How long a daemon that has lost another waits for its caller to end the run. The other has told the caller what is
-/// wrong, and a second error, which only says that it is gone, could arrive before that one.
-const BLAME: Duration = Duration::from_secs(5);
-
 /// One connection per other process. Dropping this closes them, by which the others learn that there is no run.
 pub(crate) struct Connections {
     /// Of every process, for messages.
@@ -88,10 +84,7 @@ impl Connections {
                         last = Instant::now();
                     }
                     Ok(None) => silent.push(process),
-                    Err(error) => {
-                        self.leave_to_the_caller(process, stop)?;
-                        return Err(self.cause(error));
-                    }
+                    Err(error) => return Err(self.cause(error)),
                 }
                 stop()?;
             }
@@ -133,17 +126,6 @@ impl Connections {
             }
         };
         self.others().into_iter().filter_map(said).find(|error| error.kind != ErrorKind::Lost).unwrap_or(error)
-    }
-
-    /// See [`BLAME`]. Returns at once in the calling process, and if it is the caller that is lost.
-    fn leave_to_the_caller(&self, lost: usize, stop: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        let Some(caller) = self.each[0].as_ref().filter(|_| lost != 0) else { return Ok(()) };
-        let start = Instant::now();
-        while start.elapsed() < BLAME && !caller.has_ended() {
-            stop()?;
-            std::thread::sleep(LOOK);
-        }
-        Ok(())
     }
 }
 
@@ -214,24 +196,5 @@ pub(crate) mod tests {
         connections.post(&ready());
         let error = heard(&connections, LONG).unwrap_err();
         assert_eq!((error.kind, &*error.message), (ErrorKind::Io, "b: x.tif: 404"));
-    }
-
-    /// Daemon 1 loses daemon 2, which has told the caller why. It says nothing of it before the caller has gone.
-    #[test]
-    fn a_daemon_leaves_the_loss_of_another_to_the_caller() {
-        let ((_first, own_caller, caller), (_second, own_other, other)) = (pair(), pair());
-        let names = ["local", "a", "b"].map(String::from).to_vec();
-        let connections = Connections::new(names, vec![Some(own_caller), None, Some(own_other)]);
-        drop(other);
-        let start = Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(500));
-                drop(caller);
-            });
-            let error = connections.hear(&[2], LONG, &mut || Ok(()), &mut |_, _| Ok(())).unwrap_err();
-            assert_eq!(error.kind, ErrorKind::Lost);
-        });
-        assert!(start.elapsed() >= Duration::from_millis(500) && start.elapsed() < BLAME, "{:?}", start.elapsed());
     }
 }

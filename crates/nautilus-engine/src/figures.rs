@@ -7,23 +7,18 @@
 //!
 //! What must hold here:
 //!
-//! - **The JSON of a [`Row`] is a contract with Python.** `nautilus.telemetry.system` writes the hardware row of a
-//!   daemon with these keys, and [`Figures::add_row`] reads it. A key that changes here changes there.
-//! - **Reading [`Others`] waits for nobody.** Its lock is held for one copy, or for one replacement and the few
-//!   comparisons of [`Others::set`], never while anything is sent or received. A snapshot of the run is taken from
-//!   any thread at any time, and this is part of it.
+//! - **Reading [`Others`] waits for nobody.** Its lock is held for one copy or one replacement, never while anything
+//!   is sent or received. A snapshot of the run is taken from any thread at any time, and this is part of it.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
+use nautilus_core::lock;
 use nautilus_core::telemetry::{EventRecord, InstanceSnapshot, Labels, Value};
 use nautilus_runtime::Snapshot;
 use serde::{Deserialize, Serialize};
 
 /// The labels of a series as pairs of a label and its value, in the order of the labels.
 pub type Pairs = Vec<(String, String)>;
-
-/// The kind of a hardware row, which is the only kind of row that [`Figures::add_row`] gets.
-const HARDWARE: &str = "process";
 
 /// A snapshot with every name owned, and the node it comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,7 +33,7 @@ pub struct Figures {
     pub cores: u64,
     /// Its memory limit.
     pub memory_limit_bytes: u64,
-    /// As [`Snapshot::instances`], and after them the rows that [`Figures::add_row`] has added.
+    /// As [`Snapshot::instances`].
     pub instances: Vec<Row>,
     /// Oldest first. `seq` and `at_micros` are those of the log and of the clock of that process.
     pub events: Vec<Event>,
@@ -111,18 +106,6 @@ impl Figures {
             events_dropped: snapshot.events_dropped,
         }
     }
-
-    /// Adds a row that was made elsewhere (the hardware row of a daemon's Python sampler), given as the JSON of a
-    /// [`Row`]. A text that is no row is ignored.
-    ///
-    /// Figures without rows stay without: they are those of a run that records nothing, of which a report shows
-    /// nothing either.
-    pub fn add_row(&mut self, row: &str) {
-        if self.instances.is_empty() {
-            return;
-        }
-        self.instances.extend(serde_json::from_str::<Row>(row).ok());
-    }
 }
 
 fn pairs(labels: &Labels) -> Pairs {
@@ -183,39 +166,17 @@ pub struct Others {
 
 impl Others {
     /// Puts the figures of a worker in the place of those it sent before.
-    ///
-    /// A hardware row keeps the last level of each gauge, and gets the lowest and the highest of the last levels that
-    /// have arrived here. Those that it came with are not of this run: the sampler of a daemon lives as long as the
-    /// daemon, so they can be from a run before.
-    pub fn set(&self, worker: usize, mut figures: Figures) {
-        let mut latest = self.lock();
+    pub fn set(&self, worker: usize, figures: Figures) {
+        let mut latest = lock(&self.latest);
         if latest.len() <= worker {
             latest.resize_with(worker + 1, || None);
-        }
-        let before = latest[worker].as_ref();
-        for row in figures.instances.iter_mut().filter(|row| row.kind == HARDWARE) {
-            let is_same = |of: &&Row| of.kind == HARDWARE && of.subtask_index == row.subtask_index;
-            let known = before.and_then(|before| before.instances.iter().find(is_same));
-            for (name, labels, level) in &mut row.gauges {
-                let last = level[0];
-                let found = known.and_then(|of| of.gauges.iter().find(|(n, l, _)| *n == *name && *l == *labels));
-                *level = match found {
-                    Some((.., [_, lowest, highest])) => [last, last.min(*lowest), last.max(*highest)],
-                    // The first level of this gauge in this run.
-                    None => [last; 3],
-                };
-            }
         }
         latest[worker] = Some(figures);
     }
 
     /// Those that have arrived, in worker order.
     pub fn read(&self) -> Vec<Figures> {
-        self.lock().iter().flatten().cloned().collect()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<Option<Figures>>> {
-        self.latest.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.latest).iter().flatten().cloned().collect()
     }
 }
 
@@ -225,10 +186,6 @@ mod tests {
     use nautilus_runtime::Status;
 
     use super::*;
-
-    /// What `nautilus.telemetry.system.SystemSampler.row_json` writes.
-    const SAMPLED: &str = r#"{"operator_id": "process", "op_class": "SystemSampler", "kind": "process",
-        "subtask_index": 0, "counters": [], "gauges": [["process.rss_bytes", [], [300, 100, 400]]], "histograms": []}"#;
 
     fn snapshot() -> Snapshot {
         let scan = InstanceSnapshot {
@@ -282,49 +239,6 @@ mod tests {
         assert_eq!((closed.operator_id.as_str(), closed.name.as_str()), ("state", "group.closed"));
         let fields = [("group".to_string(), Field::Int(5)), ("key".to_string(), Field::Text("month=7".to_string()))];
         assert_eq!(closed.fields, fields);
-    }
-
-    #[test]
-    fn a_row_from_elsewhere_is_added_and_a_text_that_is_none_is_ignored() {
-        let mut figures = Figures::of(&snapshot(), "worker-0@a");
-        figures.add_row("no row");
-        figures.add_row(r#"{"operator_id": "process"}"#);
-        // A level with a fraction is no row either: every figure of the engine is a whole number.
-        figures.add_row(&SAMPLED.replace("300", "300.5"));
-        assert_eq!(figures.instances.len(), 1);
-        figures.add_row(SAMPLED);
-        let process = &figures.instances[1];
-        assert_eq!((process.operator_id.as_str(), process.kind.as_str()), ("process", "process"));
-        assert_eq!(process.gauges, [("process.rss_bytes".to_string(), vec![], [300, 100, 400])]);
-        // The lists may be left out by whoever has nothing for them.
-        let gauges_only = r#"{"operator_id": "process", "op_class": "SystemSampler", "kind": "process",
-            "subtask_index": 0, "gauges": []}"#;
-        figures.add_row(gauges_only);
-        assert_eq!(figures.instances.len(), 3);
-    }
-
-    #[test]
-    fn figures_of_a_run_that_records_nothing_get_no_row() {
-        let mut figures = Figures::of(&Snapshot::default(), "worker-0@a");
-        figures.add_row(SAMPLED);
-        assert!(figures.instances.is_empty());
-    }
-
-    #[test]
-    fn a_hardware_row_gets_the_extremes_of_the_levels_that_arrived() {
-        let others = Others::default();
-        // The sampler of the daemon has seen 100 and 400, in a run before this one.
-        let arrives = |last: u64| {
-            let mut figures = Figures::of(&snapshot(), "worker-0@a");
-            figures.add_row(&SAMPLED.replace("300", &last.to_string()));
-            others.set(0, figures);
-            let rows = others.read().remove(0).instances;
-            (rows[0].gauges[0].2, rows[1].gauges[0].2)
-        };
-        // The row of the scan stays as the daemon recorded it.
-        assert_eq!(arrives(300), ([1, 0, 4], [300, 300, 300]));
-        assert_eq!(arrives(250), ([1, 0, 4], [250, 250, 300]));
-        assert_eq!(arrives(350), ([1, 0, 4], [350, 250, 350]));
     }
 
     #[test]

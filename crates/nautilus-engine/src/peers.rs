@@ -64,16 +64,22 @@ pub(crate) fn dial(net: &Arc<Net>, run: &str, from: usize, target: Target, arriv
     }
 }
 
-/// Waits until `count` connections have arrived. `must_halt` is asked every [`LOOK`], and its answer ends this.
+/// Waits until `count` distinct `(process, used_for)` connections have arrived. `must_halt` is asked every [`LOOK`],
+/// and its answer ends this.
 pub(crate) fn arrived<E: From<Error>>(
     count: usize,
     arrivals: &Receiver<Arrival>,
     must_halt: &mut dyn FnMut() -> Option<E>,
 ) -> std::result::Result<Vec<(usize, Use, Connection)>, E> {
-    let mut connections = vec![];
+    let mut connections: Vec<(usize, Use, Connection)> = vec![];
     while connections.len() < count {
         match arrivals.recv_timeout(LOOK) {
-            Ok(Arrival { process, used_for, connection }) => connections.push((process, used_for, connection?)),
+            Ok(Arrival { process, used_for, connection }) => {
+                let conn = connection?;
+                if !connections.iter().any(|(p, u, _)| *p == process && *u == used_for) {
+                    connections.push((process, used_for, conn));
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(halt) = must_halt() {
                     return Err(halt);

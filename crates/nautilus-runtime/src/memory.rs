@@ -1,5 +1,13 @@
 //! What the operating system says about this process and this machine.
 
+fn rusage() -> Option<libc::rusage> {
+    // SAFETY: `getrusage` fills in the struct on success.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        (libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0).then_some(usage)
+    }
+}
+
 /// Bytes of this process that are in memory now. This is what the limit has to leave room for before a run starts:
 /// the Python interpreter, its libraries and whatever the user holds.
 pub fn resident_bytes() -> u64 {
@@ -18,7 +26,7 @@ pub fn resident_bytes() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/statm")
         && let Some(pages) = text.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok())
     {
-        return pages * page_bytes();
+        return pages.saturating_mul(page_bytes());
     }
     peak_resident_bytes()
 }
@@ -29,14 +37,10 @@ pub fn resident_bytes() -> u64 {
 /// a peak of 65 to 160 MB, the more the busier the machine was. It can also be a few percent below the
 /// largest sample of [`resident_bytes`]. Samples in turn can miss a short peak, so a limit is kept only if both say so.
 pub fn peak_resident_bytes() -> u64 {
-    // SAFETY: `getrusage` fills in the struct.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        usage
-    };
+    let Some(usage) = rusage() else { return 0 };
+    let rss = u64::try_from(usage.ru_maxrss).unwrap_or(0);
     // macOS counts bytes, Linux KiB.
-    usage.ru_maxrss as u64 * if cfg!(target_os = "macos") { 1 } else { 1024 }
+    rss.saturating_mul(if cfg!(target_os = "macos") { 1 } else { 1024 })
 }
 
 /// What this process has used of the CPU so far, in microseconds.
@@ -54,13 +58,12 @@ pub struct Cpu {
 
 /// See [`Cpu`]. A run takes the difference of two readings.
 pub fn cpu() -> Cpu {
-    // SAFETY: `getrusage` fills in the struct.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        usage
+    let Some(usage) = rusage() else { return Cpu::default() };
+    let micros = |time: libc::timeval| {
+        let secs = u64::try_from(time.tv_sec).unwrap_or(0);
+        let usec = u64::try_from(time.tv_usec).unwrap_or(0);
+        secs.saturating_mul(1_000_000).saturating_add(usec)
     };
-    let micros = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
     Cpu { user: micros(usage.ru_utime), kernel: micros(usage.ru_stime), throttled: throttled_micros() }
 }
 
@@ -77,10 +80,12 @@ fn throttled_micros() -> Option<u64> {
 /// Memory of the machine, for the limit of a run that sets none.
 pub fn machine_bytes() -> u64 {
     // SAFETY: `sysconf` only reads.
-    unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * page_bytes() }
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    u64::try_from(pages).unwrap_or(0).saturating_mul(page_bytes())
 }
 
 fn page_bytes() -> u64 {
     // SAFETY: `sysconf` only reads.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).unwrap_or(4096)
 }

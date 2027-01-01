@@ -11,7 +11,7 @@ use nautilus_core::ErrorKind;
 use nautilus_core::physical::Route;
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_engine::Limits;
-use nautilus_engine::explain::{self, Processes};
+use nautilus_engine::explain::{self, ProcessInfo, Processes};
 use nautilus_engine::planner::{self, Planned};
 use nautilus_engine::{deal, order};
 use serde_json::Value;
@@ -26,6 +26,15 @@ fn explained(document: &Value, constants: &[Constant], files: &Files) -> (Planne
     let text = explain::explain(&planned.physical, planned.leader, limits, headers).unwrap();
     println!("{text}");
     (planned, text)
+}
+
+fn process_infos(names: &[String], threads: &[usize], memory: &[u64]) -> Vec<ProcessInfo> {
+    names
+        .iter()
+        .zip(threads)
+        .zip(memory)
+        .map(|((name, &threads), &memory)| ProcessInfo { name: name.clone(), threads, memory })
+        .collect()
 }
 
 /// `1 group`, `2 groups`, as the text counts.
@@ -100,7 +109,8 @@ fn the_season_on_three_processes() {
     let (deal, plans) = plans(&document, &constants, &files, &threads, None);
     let dealt = &deal.ranges;
     assert!(dealt.iter().all(|range| range.end - range.start > 1), "{dealt:?}");
-    let processes = Processes { names: &names, threads: &threads, memory: &memory, deal: &deal };
+    let list = process_infos(&names, &threads, &memory);
+    let processes = Processes { list: &list, deal: &deal };
     let kept = Kept::new(250 * MB);
     let of_the_run = [
         "run on 3 processes, each with a range of the 384 parts in proportion to its threads\n",
@@ -178,7 +188,8 @@ fn a_process_without_a_split() {
     let (threads, memory) = ([2; 3], [500 * MB; 3]);
     let ranges = |_| vec![0..0, 0..1, 1..4];
     let (deal, plans) = plans(&document("parquet"), &[], &files, &threads, Some(&ranges));
-    let processes = Processes { names: &names, threads: &threads, memory: &memory, deal: &deal };
+    let list = process_infos(&names, &threads, &memory);
+    let processes = Processes { list: &list, deal: &deal };
     let (limits, kept) = (Limits { threads: 2, memory: 500 * MB }, Kept::new(0));
     let text_of = |process: usize| {
         let planned = &plans[process];
@@ -235,12 +246,12 @@ fn what_is_no_process_of_a_run_on_several_is_an_error() {
         let text = explain::explain_several(&planned.physical, planned.leader, limits, 0, &processes, &kept);
         text.map_err(|error| error.kind)
     };
-    let processes = Processes { names: &names, threads: &threads, memory: &memory, deal: &deal };
+    let list = process_infos(&names, &threads, &memory);
+    let processes = Processes { list: &list, deal: &deal };
     assert!(kind(&plans[1], processes).is_ok());
     assert_eq!(kind(&alone[0], processes), Err(ErrorKind::Internal));
     // A list that has not one entry per process.
-    assert_eq!(kind(&plans[1], Processes { names: &names[..1], ..processes }), Err(ErrorKind::Internal));
-    assert_eq!(kind(&plans[1], Processes { threads: &[2; 3], ..processes }), Err(ErrorKind::Internal));
+    assert_eq!(kind(&plans[1], Processes { list: &list[..1], ..processes }), Err(ErrorKind::Internal));
 }
 
 /// The parts of the memory of one process of several.

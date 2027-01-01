@@ -66,8 +66,7 @@ impl Memory {
         let column = |(name, column): &(&str, Column<'static>)| SchemaColumn {
             name: name.to_string(),
             data_type: column.values.value_type().arrow(),
-            varies: Varies::Cells(all.clone()),
-            values: None,
+            varies: Varies::Cells,
             range: None,
             missing: column.valid.is_some(),
         };

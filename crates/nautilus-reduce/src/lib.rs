@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::take;
+use arrow::datatypes::SchemaRef;
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Place, ReductionSpec};
 use nautilus_core::{
     BlockId, Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, State, Strip, ValueType,
@@ -54,10 +55,17 @@ pub fn result_type(function: Function, value: Option<ValueType>) -> Result<Value
 
 /// Builds the reduction for one place. `closes` are the closing ranks of the groups there.
 pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Result<Box<dyn Reduction>> {
+    if closes.len() != spec.groups as usize {
+        return Err(Error::internal(format!(
+            "reduction has {} closing ranks for {} groups",
+            closes.len(),
+            spec.groups
+        )));
+    }
     let layout = Layout::new(spec, place)?;
     let groups = (0..spec.groups).map(|_| None).collect();
     let buffers = Buffers::default();
-    Ok(Box::new(Fold { spec: spec.clone(), place, layout, closes, groups, open: 0, buffers }))
+    Ok(Box::new(Fold { spec: spec.clone(), layout, closes, groups, open: 0, buffers }))
 }
 
 /// Bytes that one group takes at a place, from its first strip until its result is written: its state, and for a
@@ -68,7 +76,7 @@ pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Re
 pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
     let layout = Layout::new(spec, place)?;
     let mut per_slot = layout.parts.iter().map(|part| part.value_type.size()).sum::<usize>();
-    if layout.block.is_some() {
+    if matches!(layout.mode, Mode::Block { .. }) {
         for (aggregate, from) in spec.aggregates.iter().zip(&layout.sources) {
             let part = layout.parts[from.values].value_type;
             per_slot += (aggregate.function != Function::Count) as usize;
@@ -76,7 +84,7 @@ pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
             per_slot += if aggregate.result == part { 0 } else { aggregate.result.size() };
         }
     }
-    Ok((layout.slots * per_slot) as u64)
+    Ok((layout.slots as u64).saturating_mul(per_slot as u64))
 }
 
 /// One array of the state.
@@ -109,11 +117,18 @@ struct Source {
     last: bool,
 }
 
+/// Whether this reduction outputs per-cell blocks or grouped table rows.
+enum Mode {
+    /// Cells of the block: 1 along the items' own dimension, over which it folds.
+    Block { block: BlockId, shape: Shape },
+    /// Grouped table rows with the prebuilt Arrow schema.
+    Table { schema: SchemaRef },
+}
+
 /// What follows from the spec and the place, before any cell is seen.
 struct Layout {
     slots: usize,
-    /// Cells of the block, if the slots are its cells: 1 along the items' own dimension, over which it folds.
-    block: Option<Shape>,
+    mode: Mode,
     parts: Vec<Part>,
     /// One per aggregate.
     sources: Vec<Source>,
@@ -121,8 +136,9 @@ struct Layout {
 
 impl Layout {
     fn new(spec: &ReductionSpec, place: Place) -> Result<Layout> {
-        let (slots, block) = Layout::slots(spec, place)?;
-        let mut layout = Layout { slots, block, parts: vec![], sources: vec![] };
+        let (slots, mode) = Layout::slots(spec, place)?;
+        let is_table = matches!(mode, Mode::Table { .. });
+        let mut layout = Layout { slots, mode, parts: vec![], sources: vec![] };
         for aggregate in &spec.aggregates {
             let Aggregate { name, function, column, result } = aggregate;
             let value = column.map(|column| type_of(spec, column)).transpose()?;
@@ -139,7 +155,7 @@ impl Layout {
             };
             layout.sources.push(Source { values, marks, last: false });
         }
-        if block.is_none() {
+        if is_table {
             // A group whose values are all missing is still a row of the table.
             layout.part(marks(spec, None));
         }
@@ -151,8 +167,8 @@ impl Layout {
         Ok(layout)
     }
 
-    /// The number of slots, and the shape of the block if they are its cells.
-    fn slots(spec: &ReductionSpec, place: Place) -> Result<(usize, Option<Shape>)> {
+    /// The number of slots and the typed output mode.
+    fn slots(spec: &ReductionSpec, place: Place) -> Result<(usize, Mode)> {
         let dimensions = spec.grid.axes.len();
         let refused = |why: String| Err(Error::unsupported(why));
         let slots = match (place, &spec.keys[..]) {
@@ -174,7 +190,7 @@ impl Layout {
                 if let Some(axis) = spec.grid.item_axis {
                     shape[axis] = 1;
                 }
-                return Ok((shape.cells(), Some(shape)));
+                return Ok((shape.cells(), Mode::Block { block, shape }));
             }
             (Place::Whole, []) => 1,
             (Place::Whole, [(name, key)]) => match key {
@@ -182,8 +198,7 @@ impl Layout {
                 KeyLayout::Axis { dimension, values, .. } if *dimension < dimensions => values.len(),
                 KeyLayout::Raster(labels) if dimensions >= 2 => labels.values.len(),
                 KeyLayout::Range { column, value_type, len, .. } => {
-                    let integer = !matches!(value_type, ValueType::Bool | ValueType::Float32 | ValueType::Float64);
-                    if !integer || type_of(spec, *column)? != *value_type {
+                    if !value_type.is_integer() || type_of(spec, *column)? != *value_type {
                         return refused(format!("the key {name}, a range of {}", value_type.name()));
                     }
                     *len as usize
@@ -195,7 +210,8 @@ impl Layout {
                 return refused(format!("grouping by {}, which all vary within a split", names.join(", ")));
             }
         };
-        Ok((slots, None))
+        let schema = spec.table_schema().ok_or_else(|| Error::internal("table reduction without a table schema"))?;
+        Ok((slots, Mode::Table { schema }))
     }
 
     /// The place of a part, which is added if it is not there.
@@ -252,7 +268,6 @@ fn finishing_order(spec: &ReductionSpec) -> Vec<usize> {
 
 struct Fold {
     spec: Arc<ReductionSpec>,
-    place: Place,
     layout: Layout,
     closes: Arc<[Rank]>,
     /// The parts of each group that is open and has been seen.
@@ -296,10 +311,10 @@ fn find<'a>(
 ) -> Result<Option<(Slots<'a>, Kept<'a>)>> {
     let SlotBuffers { index, runs, rows } = buffers;
     let (first, cells, selected) = (strip.first(), strip.cells.len(), strip.selected);
-    if let Some(block) = &layout.block {
+    if let Mode::Block { shape, .. } = &layout.mode {
         let places = first.iter().enumerate();
         let places = places.map(|(dimension, at)| if Some(dimension) == spec.grid.item_axis { 0 } else { *at });
-        let slot = block.iter().zip(places).fold(0, |all, (n, at)| all * *n as usize + at as usize);
+        let slot = shape.iter().zip(places).fold(0, |all, (n, at)| all * *n as usize + at as usize);
         return Ok(Some((Slots::Cells(slot), selected)));
     }
     let Some((name, key)) = spec.keys.first() else { return Ok(Some((Slots::One(0), selected))) };
@@ -378,7 +393,7 @@ impl Fold {
     fn check_state(&self, state: &State) -> Result<usize> {
         let types = state.columns.iter().map(|part| (part.value_type(), part.len()));
         let own = self.layout.parts.iter().map(|part| (part.value_type, self.layout.slots));
-        if state.group as usize >= self.groups.len() || !types.eq(own) {
+        if state.block != self.block() || state.group as usize >= self.groups.len() || !types.eq(own) {
             return Err(Error::internal("a state of another reduction"));
         }
         Ok(state.group as usize)
@@ -386,15 +401,14 @@ impl Fold {
 
     /// What [`State::block`] is for the states of this place.
     fn block(&self) -> Option<BlockId> {
-        match self.place {
-            Place::Whole => None,
-            Place::Block(block) => Some(block),
+        match self.layout.mode {
+            Mode::Block { block, .. } => Some(block),
+            Mode::Table { .. } => None,
         }
     }
 
     /// The rows of one group: its slots that have any, with their keys.
-    fn table(&self, group: u32, parts: Vec<Values<'static>>) -> Result<RecordBatch> {
-        let schema = self.spec.table_schema().ok_or_else(|| Error::internal("cells are not rows"))?;
+    fn table(&self, schema: &SchemaRef, group: u32, parts: Vec<Values<'static>>) -> Result<RecordBatch> {
         let mut seen = vec![0; self.layout.slots];
         for (part, state) in self.layout.parts.iter().zip(&parts) {
             if matches!(part.kind, Kind::Count | Kind::Seen) {
@@ -412,17 +426,23 @@ impl Fold {
                 KeyLayout::Axis { values, .. } => take(values, &rows, None)?,
                 KeyLayout::Raster(labels) => take(&labels.values, &rows, None)?,
                 KeyLayout::Range { low, value_type, .. } => {
-                    let keys: Vec<i64> = rows.values().iter().map(|&slot| low.wrapping_add(slot as i64)).collect();
-                    let keys = kernels::cast(&Values::Int64(keys.into()), None, *value_type);
-                    keys.ok_or_else(|| Error::internal("a range beyond the type of its key"))?.to_arrow(None)
+                    if *value_type == ValueType::UInt64 {
+                        let keys: Vec<u64> =
+                            rows.values().iter().map(|&slot| (*low as u64).wrapping_add(slot as u64)).collect();
+                        Values::UInt64(keys.into()).into_arrow(None)
+                    } else {
+                        let keys: Vec<i64> = rows.values().iter().map(|&slot| low.wrapping_add(slot as i64)).collect();
+                        let keys = kernels::cast(&Values::Int64(keys.into()), None, *value_type);
+                        keys.ok_or_else(|| Error::internal("a range beyond the type of its key"))?.into_arrow(None)
+                    }
                 }
                 KeyLayout::Cell { .. } => return Err(Error::internal("cells are not rows")),
             });
         }
         for column in self.results(parts)? {
-            columns.push(take(&column.values.to_arrow(column.valid.as_deref()), &rows, None)?);
+            columns.push(take(&column.values.into_arrow(column.valid.as_deref()), &rows, None)?);
         }
-        Ok(RecordBatch::try_new(schema, columns)?)
+        Ok(RecordBatch::try_new(schema.clone(), columns)?)
     }
 
     /// One column per aggregate and one value per slot. [`state_bytes`] counts what is allocated here.
@@ -447,7 +467,10 @@ impl Fold {
                     Error::data(format!("{name}: a value does not fit into {to}; cast it to a wider type"))
                 })?;
             }
-            let dimensions = self.layout.block.map_or(1, |shape| shape.len());
+            let dimensions = match &self.layout.mode {
+                Mode::Block { shape, .. } => shape.len(),
+                Mode::Table { .. } => 1,
+            };
             results[at] = Some(Column { valid: valid.map(Into::into), ..Column::dense(part, dimensions) });
         }
         Ok(results.into_iter().flatten().collect())
@@ -456,6 +479,13 @@ impl Fold {
 
 impl Reduction for Fold {
     fn update(&mut self, strip: &Strip<'_>) -> Result<()> {
+        if strip.cells.len() > nautilus_core::STRIP_CELLS {
+            return Err(Error::internal(format!(
+                "strip of {} cells exceeds STRIP_CELLS ({})",
+                strip.cells.len(),
+                nautilus_core::STRIP_CELLS
+            )));
+        }
         if !strip.columns.iter().map(|column| column.values.value_type()).eq(self.spec.columns.iter().copied()) {
             return Err(Error::internal("a strip whose columns have other types than the plan says"));
         }
@@ -560,11 +590,14 @@ impl Reduction for Fold {
 
     fn finish(&self, state: State) -> Result<ResultPart> {
         self.check_state(&state)?;
-        let data = match (state.block, self.layout.block) {
-            (Some(block), Some(shape)) => {
-                ResultData::Block { group: state.group, block, shape, columns: self.results(state.columns)? }
-            }
-            _ => ResultData::Table(self.table(state.group, state.columns)?),
+        let data = match &self.layout.mode {
+            Mode::Block { block, shape } => ResultData::Block {
+                group: state.group,
+                block: *block,
+                shape: *shape,
+                columns: self.results(state.columns)?,
+            },
+            Mode::Table { schema } => ResultData::Table(self.table(schema, state.group, state.columns)?),
         };
         Ok(ResultPart { data, lease: state.lease })
     }
@@ -572,7 +605,7 @@ impl Reduction for Fold {
     fn state_bytes(&self) -> u64 {
         // All groups take the same.
         let per_slot: usize = self.layout.parts.iter().map(|part| part.value_type.size()).sum();
-        self.open * (self.layout.slots * per_slot) as u64
+        self.open.saturating_mul((self.layout.slots as u64).saturating_mul(per_slot as u64))
     }
 }
 

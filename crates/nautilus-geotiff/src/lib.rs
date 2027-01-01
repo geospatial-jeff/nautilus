@@ -277,8 +277,7 @@ impl Stack {
             .map(|(field, values)| SchemaColumn {
                 name: field.name().clone(),
                 data_type: field.data_type().clone(),
-                varies: Varies::Item,
-                values: Some(values.clone()),
+                varies: Varies::Item(values.clone()),
                 range: None,
                 missing: values.null_count() > 0,
             })
@@ -286,8 +285,7 @@ impl Stack {
         let of_cells = found.iter().map(|band| SchemaColumn {
             name: band.name.clone(),
             data_type: band.value_type.arrow(),
-            varies: Varies::Cells(vec![0, 1]),
-            values: None,
+            varies: Varies::Cells,
             range: None,
             // An image that is not open yet may have a nodata value.
             missing: true,

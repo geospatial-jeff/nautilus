@@ -49,8 +49,8 @@ fn check(folder: &Path, case: &Value, disk: &Disk) {
     }
     for axis in &axes {
         let column = group.schema().column(axis).unwrap();
-        assert!(matches!(column.varies, Varies::Axis(_)), "{column:?}");
-        let values = cast(column.values.as_ref().unwrap(), &DataType::Float64).unwrap();
+        let Varies::Axis { values, .. } = &column.varies else { panic!("expected axis: {column:?}") };
+        let values = cast(values, &DataType::Float64).unwrap();
         let expected: Vec<f64> = serde_json::from_value(case["axes"][axis].clone()).unwrap();
         assert_eq!(values.as_primitive::<Float64Type>().values()[..], expected[..], "{axis} of {what}");
         assert_eq!(values.null_count(), 0);

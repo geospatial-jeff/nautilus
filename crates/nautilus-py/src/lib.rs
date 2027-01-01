@@ -16,14 +16,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
-use nautilus_core::{Error, ErrorKind, Native, Result};
+use nautilus_core::{Error, ErrorKind, Native, Result, lock};
 use nautilus_engine::figures::{self, Figures, Others};
 use nautilus_engine::telemetry::Tier;
 use nautilus_engine::{Cluster, Daemon, Options, Security, TlsFiles};
@@ -78,7 +78,12 @@ fn run(
         }
     })?;
     let table = |table: Option<RecordBatch>| {
-        table.map(|table| PyTable::try_new(vec![table.clone()], table.schema())).transpose()
+        table
+            .map(|table| {
+                let schema = table.schema();
+                PyTable::try_new(vec![table], schema)
+            })
+            .transpose()
     };
     tables.into_iter().map(table).collect()
 }
@@ -133,10 +138,9 @@ impl RecorderRegistry {
             }
         }
         about.set_item("instances", instances)?;
-        // Beside each event the process that it comes from, if that is a daemon.
-        let mut events: Vec<(_, Option<&str>)> = local.events.iter().map(|event| (event, None)).collect();
+        let mut events: Vec<(_, &str)> = local.events.iter().map(|event| (event, "local")).collect();
         for of in &others {
-            events.extend(of.events.iter().map(|event| (event, Some(of.node.as_str()))));
+            events.extend(of.events.iter().map(|event| (event, of.node.as_str())));
         }
         // Only with daemons: the events of one process are in this order already. Events with equal keys stay in the
         // order of their processes, because the sort is stable.
@@ -190,9 +194,8 @@ fn distribution<'py>(py: Python<'py>, of: &figures::Buckets) -> PyResult<Bound<'
     Ok(about)
 }
 
-/// An event in the form of `nautilus.telemetry.model.EventRecord`. `node` is the daemon that recorded it and becomes a
-/// field of the event; `None` for an event of this process, whose fields stay as they are.
-fn occurrence<'py>(py: Python<'py>, event: &figures::Event, node: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
+/// An event in the form of `nautilus.telemetry.model.EventRecord`.
+fn occurrence<'py>(py: Python<'py>, event: &figures::Event, node: &str) -> PyResult<Bound<'py, PyDict>> {
     let fields = PyDict::new(py);
     for (name, value) in &event.fields {
         match value {
@@ -200,14 +203,12 @@ fn occurrence<'py>(py: Python<'py>, event: &figures::Event, node: Option<&str>) 
             figures::Field::Text(text) => fields.set_item(name, text)?,
         }
     }
-    if let Some(node) = node {
-        fields.set_item("node", node)?;
-    }
     let about = PyDict::new(py);
     about.set_item("seq", event.seq)?;
     about.set_item("at_micros", event.at_micros)?;
     about.set_item("operator_id", &event.operator_id)?;
     about.set_item("name", &event.name)?;
+    about.set_item("node", node)?;
     about.set_item("fields", fields)?;
     Ok(about)
 }
@@ -239,7 +240,7 @@ fn explain(
 /// Serves the runs of other processes until a signal handler raises. `src/nautilus/_native.pyi` has the contract.
 #[pyfunction]
 #[pyo3(signature = (
-    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, sample = None, on_bound = None
+    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, on_bound = None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
@@ -253,7 +254,6 @@ fn serve(
     cache: Option<u64>,
     secret: Option<Vec<u8>>,
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
-    sample: Option<Py<PyAny>>,
     on_bound: Option<Py<PyAny>>,
 ) -> PyResult<()> {
     // The engine calls `on_bound` and has nobody to raise to. What the function raises is kept here: it stops the
@@ -265,7 +265,6 @@ fn serve(
         advertise,
         options: Options { threads, memory, cache },
         security: security(secret, tls),
-        sample: sample.map(sampler),
         on_bound: on_bound.map(|on_bound| announcer(on_bound, raised.clone())),
     };
     let outcome = without_lock(py, |signalled| {
@@ -279,39 +278,14 @@ fn serve(
     }
 }
 
-/// Makes [`Daemon::sample`] of the Python function: what it returns, or `None` if it raises or the interpreter is
-/// shutting down. The first exception is shown as Python shows one that nobody can catch. Later ones are not shown,
-/// because the function is called again and again and a fault in it would repeat each time.
-fn sampler(sample: Py<PyAny>) -> Box<dyn Fn() -> Option<String> + Send + Sync> {
-    let shown = AtomicBool::new(false);
-    Box::new(move || {
-        // Not `attach`: this thread is the engine's and can outlive the interpreter, and a thread that attaches to an
-        // interpreter that is shutting down never comes back.
-        let row = Python::try_attach(|py| {
-            let row = sample.call0(py).and_then(|row| row.extract::<Option<String>>(py));
-            row.unwrap_or_else(|error| {
-                if !shown.swap(true, Relaxed) {
-                    error.write_unraisable(py, Some(sample.bind(py)));
-                }
-                None
-            })
-        });
-        row.flatten()
-    })
-}
-
 /// Makes [`Daemon::on_bound`] of the Python function. What the function raises goes into `raised`.
 fn announcer(on_bound: Py<PyAny>, raised: Arc<Mutex<Option<PyErr>>>) -> Box<dyn FnOnce(u16) + Send> {
     Box::new(move |port| {
-        // Not `attach`, for the reason given in `sampler`.
+        // Not `attach`: this thread is the engine's and can outlive the interpreter, and a thread that attaches to an
+        // interpreter that is shutting down never comes back.
         let outcome = Python::try_attach(|py| on_bound.call1(py, (port,)).err());
         *lock(&raised) = outcome.flatten();
     })
-}
-
-/// A thread that panicked with this lock wrote nothing or all of it, so what is behind it is whole.
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
-    of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a daemon accepts connections at this address. `src/nautilus/_native.pyi` has the contract.
@@ -354,7 +328,9 @@ fn raster(array: &Bound<'_, PyAny>, missing: Option<i64>) -> PyResult<Raster> {
         .or_else(|| labels::<u8>(array, missing))
         .or_else(|| labels::<u16>(array, missing))
         .or_else(|| labels::<u32>(array, missing));
-    labels.unwrap_or_else(|| Err(PyTypeError::new_err("raster: expected an array of integers of at most 64 bits")))
+    labels.unwrap_or_else(|| {
+        Err(PyTypeError::new_err("raster: expected an array of integers (int8..int64 or uint8..uint32)"))
+    })
 }
 
 /// `None` if the array has another type than `T`.
@@ -363,12 +339,18 @@ fn labels<T: Element + Native + Ord + TryFrom<i64>>(
     missing: Option<i64>,
 ) -> Option<PyResult<Raster>> {
     let buffer = PyBuffer::<T>::get(array).ok()?;
+    let format = buffer.format().to_bytes();
+    if format.starts_with(b">") || format.starts_with(b"!") {
+        return Some(Err(PyValueError::new_err(
+            "raster: big-endian arrays are not supported directly; pass native byte order",
+        )));
+    }
     let (&[rows, columns], Some(cells)) = (buffer.shape(), buffer.as_slice_ptr()) else {
         return Some(Err(PyValueError::new_err(
             "raster: the array must have two dimensions and be stored row by row, as numpy.ascontiguousarray makes it",
         )));
     };
-    // SAFETY: the buffer is held and this thread keeps the interpreter lock, so nothing writes to the array.
+    // SAFETY: the buffer is held and this thread keeps the GIL while `Labels::new` copies the cells out.
     let cells = unsafe { cells.as_ref() };
     // A missing label that the type cannot hold is in no cell.
     let labels = Labels::new(cells, [rows, columns], missing.and_then(|label| T::try_from(label).ok()));
@@ -379,8 +361,11 @@ fn constant(value: &Bound<'_, PyAny>) -> PyResult<Constant> {
     if let Ok(raster) = value.cast::<Raster>() {
         return Ok(Constant::Raster(raster.get().0.clone()));
     }
-    let (batches, schema) = value.extract::<PyTable>()?.into_inner();
-    let table: RecordBatch = concat_batches(&schema, &batches).map_err(|e| exception(e.into()))?;
+    let (mut batches, schema) = value.extract::<PyTable>()?.into_inner();
+    let table: RecordBatch = match batches.len() {
+        1 => batches.swap_remove(0),
+        _ => concat_batches(&schema, &batches).map_err(|e| exception(e.into()))?,
+    };
     Ok(Constant::Table(table))
 }
 

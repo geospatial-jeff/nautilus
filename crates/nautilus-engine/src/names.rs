@@ -5,23 +5,35 @@
 //! out here, where the verb that used it is known. Every message begins with that verb, as the user wrote it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use nautilus_core::physical::OutputColumns;
-use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, Node, Plan};
+use arrow::array::ArrayRef;
+use nautilus_core::physical::{Labels, OutputColumns};
+use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, ImageBand, Literal, Node, Plan, Window};
 use nautilus_core::{Error, Result, SchemaColumn, Source, ValueType, Varies};
 use nautilus_expr::ResultColumn;
 
-/// What a name stands for.
+/// A source node extracted from a [`Plan`], guaranteed to be one of the read verbs.
 #[derive(Clone, Debug, PartialEq)]
+pub enum SourceNode<'a> {
+    Parquet { path: &'a str },
+    Zarr { path: &'a str, missing: Option<Literal> },
+    Geotiff { items: usize, bands: &'a [ImageBand], window: Window },
+}
+
+/// What a name stands for.
+#[derive(Clone, Debug)]
 pub enum Meaning {
     /// A value per cell, computed from the source's columns.
     Cells(Expr),
-    /// The column at this place of the source's schema, which has one value per item or per place along an axis.
-    Outer(usize),
+    /// One value per item, constant within a split.
+    Item(ArrayRef),
+    /// One value per place along a dimension.
+    Axis { dimension: usize, values: ArrayRef },
     /// The place along a dimension for which the source has no column.
     Dimension(usize),
-    /// The labels of this constant.
-    Raster(usize),
+    /// The labels of a raster constant.
+    Raster(Arc<Labels>),
 }
 
 /// The names that a verb leaves, and which rows.
@@ -40,12 +52,18 @@ pub struct Grouping<'a> {
     pub aggregates: Vec<(&'a AggregateCall, Option<Expr>)>,
 }
 
-/// The node that a node's rows come from.
-pub fn source_of(plan: &Plan, mut at: usize) -> usize {
-    while let Some(input) = plan.nodes[at].input() {
-        at = input;
+/// The source node that a node's rows come from.
+pub fn source_of(plan: &Plan, mut at: usize) -> SourceNode<'_> {
+    loop {
+        match &plan.nodes[at] {
+            Node::ReadParquet { path } => return SourceNode::Parquet { path },
+            Node::ReadZarr { path, missing } => return SourceNode::Zarr { path, missing: *missing },
+            Node::ReadGeotiff { items, bands, window } => {
+                return SourceNode::Geotiff { items: *items, bands, window: *window };
+            }
+            Node::Filter { input, .. } | Node::Select { input, .. } | Node::GroupBy { input, .. } => at = *input,
+        }
     }
-    at
 }
 
 /// The names that a plan takes from its source, each once. It needs no look at the source, because some sources have
@@ -107,7 +125,7 @@ pub struct Names<'a> {
 impl<'a> Names<'a> {
     /// `unused` are the names that the source has and its schema leaves out.
     pub fn new(plan: &'a Plan, constants: &'a [Constant], source: &'a dyn Source, unused: Vec<String>) -> Names<'a> {
-        let of_cells = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells(_)));
+        let of_cells = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells));
         let typed = of_cells.filter_map(|c| Some(((c.name.clone(), ValueType::from_arrow(&c.data_type)?), c.missing)));
         let (cells, missing) = typed.unzip();
         Names { plan, constants, source, cells, missing, unused }
@@ -172,8 +190,8 @@ impl<'a> Names<'a> {
                     names.push((column.name.clone(), meaning));
                 }
                 for raster in rasters {
-                    self.check_raster(&raster.name, raster.constant)?;
-                    names.push((raster.name.clone(), Meaning::Raster(raster.constant)));
+                    let labels = self.check_raster(&raster.name, raster.constant)?;
+                    names.push((raster.name.clone(), Meaning::Raster(labels)));
                 }
                 if let Some(name) = twice(names.iter().map(|(name, _)| name)) {
                     return Err(Error::invalid(format!("select: two columns {name}")));
@@ -189,11 +207,14 @@ impl<'a> Names<'a> {
     /// The source's columns, and its dimensions that have none.
     fn of_source(&self) -> Scope {
         let schema = self.source.schema();
-        let meaning = |(at, column): (usize, &SchemaColumn)| match column.varies {
-            Varies::Cells(_) => (column.name.clone(), Meaning::Cells(Expr::column(&column.name))),
-            Varies::Item | Varies::Axis(_) => (column.name.clone(), Meaning::Outer(at)),
+        let meaning = |column: &SchemaColumn| match &column.varies {
+            Varies::Cells => (column.name.clone(), Meaning::Cells(Expr::column(&column.name))),
+            Varies::Item(values) => (column.name.clone(), Meaning::Item(values.clone())),
+            Varies::Axis { dimension, values } => {
+                (column.name.clone(), Meaning::Axis { dimension: *dimension, values: values.clone() })
+            }
         };
-        let columns = schema.columns.iter().enumerate().map(meaning);
+        let columns = schema.columns.iter().map(meaning);
         let bare = schema.dimensions.iter().enumerate().filter(|(_, name)| schema.column(name).is_none());
         let names = columns.chain(bare.map(|(at, name)| (name.clone(), Meaning::Dimension(at))));
         Scope { names: names.collect(), unused: self.unused.clone(), filter: None }
@@ -234,15 +255,15 @@ impl<'a> Names<'a> {
                     stored.name, stored.data_type
                 )));
             }
-            Meaning::Outer(at) if schema.columns[*at].varies == Varies::Item => "has one value per item",
-            Meaning::Outer(_) => "has one value per place along a dimension",
+            Meaning::Item(_) => "has one value per item",
+            Meaning::Axis { .. } => "has one value per place along a dimension",
             Meaning::Dimension(_) => "is a dimension",
             Meaning::Raster(_) => "is a raster",
         };
         Err(Error::unsupported(format!("{name} {what}, so it can be a key of group_by and nothing else yet")))
     }
 
-    fn check_raster(&self, name: &str, constant: usize) -> Result<()> {
+    fn check_raster(&self, name: &str, constant: usize) -> Result<Arc<Labels>> {
         let Some(Constant::Raster(labels)) = self.constants.get(constant) else {
             return Err(Error::invalid(format!("select: {name}: the constant {constant} is no raster")));
         };
@@ -255,7 +276,7 @@ impl<'a> Names<'a> {
             let sizes = format!("{height} x {width} cells, the window {rows} x {columns}");
             return Err(Error::invalid(format!("select: the raster {name} has {sizes}")));
         }
-        Ok(())
+        Ok(labels.clone())
     }
 }
 

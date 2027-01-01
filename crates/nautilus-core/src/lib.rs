@@ -23,3 +23,26 @@ pub use operator::{Encoder, FetchedBlock, Operator, Out, Payload, Program, Reduc
 pub use source::{Axis, BlockGrid, DatasetSchema, Decoder, Fetch, SchemaColumn, Source, Varies};
 pub use state::{Account, Encoded, Lease, ResultData, ResultPart, State};
 pub use values::{Column, Native, Scalar, ValueType, Values};
+
+/// Acquires `mutex`, recovering the inner value if a previous holder panicked.
+pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Returns the `.partial` staging path for a local output path.
+pub fn staged_path(target: &std::path::Path) -> std::path::PathBuf {
+    let mut staged = target.as_os_str().to_owned();
+    staged.push(".partial");
+    staged.into()
+}
+
+/// Validates that `target` is a local path that does not yet exist.
+pub fn check_local_output(target: &std::path::Path) -> Result<()> {
+    if target.to_string_lossy().contains("://") {
+        return Err(Error::unsupported(format!("{}: only local files can be written", target.display())));
+    }
+    if target.exists() {
+        return Err(Error::invalid(format!("{} exists already", target.display())));
+    }
+    Ok(())
+}

@@ -9,14 +9,19 @@ use bytes::Bytes;
 use crate::{BlockId, Chunk, Error, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted};
 
 /// Along what a column changes. The planner chooses the layout of a reduction's state by it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Varies {
-    /// By item only, so it is constant within a split: the month of a scene.
-    Item,
-    /// Along one dimension of the cells: `latitude`.
-    Axis(usize),
-    /// Over these dimensions. The dataset's cells must be decoded to know it.
-    Cells(Vec<usize>),
+    /// By item only, so it is constant within a split: the month of a scene. Holds one value per item.
+    Item(ArrayRef),
+    /// Along one dimension of the cells: `latitude`. Holds one value per place along the axis.
+    Axis {
+        /// Which dimension of the cells.
+        dimension: usize,
+        /// One value per place along that dimension.
+        values: ArrayRef,
+    },
+    /// Over the dataset's cells, which must be decoded to know it.
+    Cells,
 }
 
 /// One column of a dataset.
@@ -27,11 +32,8 @@ pub struct SchemaColumn {
     /// The type in the file. Only columns that vary by item or along an axis may have one that
     /// [`ValueType`](crate::ValueType) lacks.
     pub data_type: DataType,
-    /// Along what it changes.
+    /// Along what it changes (and its values when constant per item or along one axis).
     pub varies: Varies,
-    /// All its values, one per item or per place along the axis. Given exactly for [`Varies::Item`] and
-    /// [`Varies::Axis`].
-    pub values: Option<ArrayRef>,
     /// The smallest and largest value of an integer column, both included, if the file says it without decoding.
     pub range: Option<(i64, i64)>,
     /// Whether cells can be missing: `false` promises that no chunk has a mask for this column

@@ -130,11 +130,6 @@ impl Held {
     fn new(lease: Lease, away: Arc<AtomicU64>) -> Held {
         Held { lease: Some(lease), away }
     }
-
-    /// The bytes it stands for.
-    pub fn bytes(&self) -> u64 {
-        self.lease.as_ref().map_or(0, Lease::bytes)
-    }
 }
 
 impl Drop for Held {

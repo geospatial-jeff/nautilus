@@ -248,6 +248,21 @@ impl RunRecorder {
 }
 
 impl InstanceRecorder {
+    /// Stage name of this instance.
+    pub fn operator_id(&self) -> &'static str {
+        self.operator_id
+    }
+
+    /// Operator class name of this instance.
+    pub fn op_class(&self) -> &'static str {
+        self.op_class
+    }
+
+    /// Subtask index of this instance within its stage.
+    pub fn subtask_index(&self) -> usize {
+        self.subtask_index
+    }
+
     /// Starts to time a call. To be ended by [`Timer::end`].
     pub fn start(&self) -> Timer<'_> {
         Timer { of: self, rows: self.rows_in.value(), wall: Instant::now(), cpu: thread_cpu_nanos() }
@@ -352,8 +367,12 @@ impl Timer<'_> {
 fn thread_cpu_nanos() -> u64 {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: the call fills in the struct.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return 0;
+    }
+    let secs = u64::try_from(time.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(time.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 /// What the store has done, while the run was planned included. The io threads write it, and for local files every

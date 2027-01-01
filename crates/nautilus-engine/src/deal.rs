@@ -236,10 +236,11 @@ fn contributors(
 /// arrives is for other processes to decide. So they are set aside as a whole before the first read.
 pub fn merger_bytes(plan: &PhysicalPlan) -> Result<u64> {
     let Some(share) = &plan.share else { return Ok(0) };
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     for merger in &share.mergers {
         let groups = merger.parts.iter().filter(|parts| **parts > 0).count() as u64;
-        bytes += groups * nautilus_reduce::state_bytes(&plan.outputs[merger.output].reduction, merger.place)?;
+        let each = nautilus_reduce::state_bytes(&plan.outputs[merger.output].reduction, merger.place)?;
+        bytes = bytes.saturating_add(groups.saturating_mul(each));
     }
     Ok(bytes)
 }
@@ -266,10 +267,11 @@ fn part_bytes(output: &PhysicalOutput) -> u64 {
     let spec = &output.reduction;
     if spec.table_schema().is_none() {
         // One object per aggregate, and an encoder compresses each into the buffer that it keeps.
-        return spec.aggregates.len() as u64 * output.sink.encoder_bytes();
+        return (spec.aggregates.len() as u64).saturating_mul(output.sink.encoder_bytes());
     }
     // A table goes as it is: at most a row for each value of the key that varies within a split.
-    let rows: usize = spec.keys.iter().map(|(_, key)| key.group_count().unwrap_or(1)).product();
+    let rows: u64 =
+        spec.keys.iter().map(|(_, key)| key.group_count().unwrap_or(1) as u64).fold(1u64, u64::saturating_mul);
     let keys = spec.keys.iter().map(|(_, key)| match key {
         KeyLayout::Axis { values, .. } => widest(values),
         KeyLayout::Raster(labels) => widest(&labels.values),
@@ -278,7 +280,7 @@ fn part_bytes(output: &PhysicalOutput) -> u64 {
     });
     let of_group = spec.group_keys.iter().map(|(_, values)| widest(values));
     let aggregates = spec.aggregates.iter().map(|aggregate| aggregate.result.size() as u64 + 1);
-    rows as u64 * (of_group.chain(keys).chain(aggregates).sum::<u64>())
+    rows.saturating_mul(of_group.chain(keys).chain(aggregates).fold(0u64, u64::saturating_add))
 }
 
 /// The most bytes that one value of a key takes in a column of a table, the entry of its mask included.

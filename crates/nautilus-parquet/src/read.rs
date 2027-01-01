@@ -141,8 +141,7 @@ impl Files {
         let column = |(field, &(range, missing)): (&Arc<Field>, &FoundValues)| SchemaColumn {
             name: field.name().clone(),
             data_type: field.data_type().clone(),
-            varies: Varies::Cells(vec![0]),
-            values: None,
+            varies: Varies::Cells,
             range,
             missing,
         };
@@ -340,13 +339,18 @@ impl Source for Files {
                     return Err(Error::unsupported(format!("{what} of the column {}", column.column_path())));
                 }
                 let (start, length) = column.byte_range();
-                Ok(ReadRange::part(file.object.clone(), start..start + length))
+                let Some(end) = start.checked_add(length) else {
+                    return Err(Error::data(format!("{}: column byte range overflows u64", file.object)));
+                };
+                Ok(ReadRange::part(file.object.clone(), start..end))
             };
+            let rows = u64::try_from(group.num_rows())
+                .map_err(|_| Error::data(format!("{}: negative row count in row group", file.object)))?;
             Ok(Split {
                 item: part.item,
                 blocks: vec![0],
                 reads: leaves.iter().map(chunk).collect::<Result<_>>()?,
-                decoded_bytes: bytes_per_row * group.num_rows() as u64,
+                decoded_bytes: bytes_per_row.saturating_mul(rows),
             })
         };
         parts.iter().map(split).collect()
@@ -354,9 +358,10 @@ impl Source for Files {
 
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>> {
         let leaves = self.leaves(wanted)?;
-        // A batch has its columns in the order of the file.
+        // A batch has its columns in the order of the file, deduplicated by ProjectionMask.
         let mut in_file = leaves.clone();
         in_file.sort_unstable();
+        in_file.dedup();
         let place = |leaf: &usize| in_file.iter().position(|other| other == leaf).unwrap_or(0);
         Ok(Box::new(RowGroups {
             files: self.files.clone(),
@@ -448,7 +453,9 @@ struct Fetched {
 
 impl Fetched {
     fn from(&self, start: u64) -> parquet::errors::Result<Bytes> {
-        let holds = |(first, bytes): &&(u64, Bytes)| (*first..*first + bytes.len() as u64).contains(&start);
+        let holds = |(first, bytes): &&(u64, Bytes)| {
+            (*first..*first + bytes.len() as u64).contains(&start) || (*first == start && bytes.is_empty())
+        };
         let (first, bytes) = self
             .parts
             .iter()

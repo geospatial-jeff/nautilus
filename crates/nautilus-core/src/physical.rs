@@ -201,25 +201,64 @@ pub struct Labels {
 impl Labels {
     /// Turns a raster into runs. `cells` is row-major; cells with the label `missing` belong to no group.
     pub fn new<T: Native + Ord>(cells: &[T], shape: [usize; 2], missing: Option<T>) -> Result<Labels> {
-        if cells.len() != shape[0] * shape[1] || cells.len() >= u32::MAX as usize {
+        let Some(total) = shape[0].checked_mul(shape[1]) else {
+            return Err(Error::invalid(format!("a raster of {shape:?} cells overflows usize")));
+        };
+        if cells.len() != total || total >= u32::MAX as usize {
             return Err(Error::invalid(format!("a raster of {shape:?} cells with {} values", cells.len())));
         }
-        let (mut rows, mut ends, mut labels) = (vec![0], vec![], vec![]);
-        for row in cells.chunks(shape[1].max(1)) {
-            let mut end = 0;
-            for run in row.chunk_by(|a, b| a == b) {
-                end += run.len() as u32;
-                ends.push(end);
-                labels.push(run[0]);
+        let (mut rows, mut ends, mut labels) = (Vec::with_capacity(shape[0] + 1), vec![], vec![]);
+        rows.push(0);
+        if shape[1] == 0 {
+            rows.resize(shape[0] + 1, 0);
+        } else {
+            for row in cells.chunks(shape[1]) {
+                let mut end = 0;
+                for run in row.chunk_by(|a, b| a == b) {
+                    end += run.len() as u32;
+                    ends.push(end);
+                    labels.push(run[0]);
+                }
+                rows.push(ends.len() as u32);
             }
-            rows.push(ends.len() as u32);
         }
         let mut values: Vec<T> = labels.iter().copied().filter(|label| Some(*label) != missing).collect();
         values.sort_unstable();
         values.dedup();
         let group = |label| values.binary_search(label).map_or(KeyLayout::MISSING, |at| at as u32);
         let groups = labels.iter().map(group).collect();
-        Ok(Labels { shape, rows, ends, groups, values: T::values(values).to_arrow(None) })
+        Ok(Labels { shape, rows, ends, groups, values: T::values(values).into_arrow(None) })
+    }
+    /// Validates and constructs [`Labels`] from serialized parts (used by wire decoding).
+    pub fn from_parts(
+        shape: [usize; 2],
+        rows: Vec<u32>,
+        ends: Vec<u32>,
+        groups: Vec<u32>,
+        values: ArrayRef,
+    ) -> Result<Labels> {
+        let wrong = || Error::data("damaged raster labels");
+        let has_rows = shape[0].checked_add(1) == Some(rows.len()) || (shape[1] == 0 && rows == [0]);
+        let rows_fit = has_rows
+            && rows.first() == Some(&0)
+            && rows.last().map(|&last| last as usize) == Some(ends.len())
+            && rows.windows(2).all(|w| w[0] <= w[1]);
+        let groups_fit = groups.len() == ends.len()
+            && groups.iter().all(|&g| g == KeyLayout::MISSING || (g as usize) < values.len());
+        if !rows_fit || !groups_fit {
+            return Err(wrong());
+        }
+        let ends_fit = rows.windows(2).all(|w| {
+            let slice = &ends[w[0] as usize..w[1] as usize];
+            slice.windows(2).all(|e| e[0] < e[1])
+                && slice.iter().all(|&end| (end as usize) <= shape[1])
+                && ((shape[1] == 0 && slice.is_empty())
+                    || (slice.first().is_some_and(|&e| e > 0) && slice.last().map(|&e| e as usize) == Some(shape[1])))
+        });
+        if !ends_fit {
+            return Err(wrong());
+        }
+        Ok(Labels { shape, rows, ends, groups, values })
     }
     /// The runs that overlap `columns` of `row`, clipped to them, as (first column, column after the last, group).
     pub fn runs(&self, row: usize, columns: std::ops::Range<usize>) -> impl Iterator<Item = (usize, usize, u32)> {
@@ -294,13 +333,6 @@ pub struct Share {
     pub routes: Vec<Vec<Arc<[Route]>>>,
     /// The instances of the merge stage of this process, in their order.
     pub mergers: Vec<MergerSpec>,
-}
-
-impl Share {
-    /// How many other processes the run has.
-    pub fn others(&self) -> usize {
-        self.processes - 1
-    }
 }
 
 /// Where the state of a group goes when it closes in one place of one process.

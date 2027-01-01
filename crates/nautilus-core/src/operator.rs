@@ -36,14 +36,13 @@
 //!    to send it later from another call is state, see rule 1.
 
 use std::fmt::Debug;
-use std::io::{Read, Write};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 use crate::telemetry::InstanceRecorder;
-use crate::{Chunk, Column, Encoded, Error, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip};
+use crate::{Chunk, Column, Encoded, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip};
 
 /// The compiled expressions of all outputs of a plan. One per instance of the scan, so it may keep its temporaries.
 /// `nautilus-expr` implements it.
@@ -84,14 +83,6 @@ pub trait Reduction: Send {
     fn finish(&self, state: State) -> Result<ResultPart>;
     /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
-    /// See [`Operator::save`].
-    fn save(&self, _out: &mut dyn Write) -> Result<()> {
-        Err(Error::cannot_save())
-    }
-    /// See [`Operator::load`].
-    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
-        Err(Error::cannot_save())
-    }
 }
 
 /// Where an output goes. One instance per output, because one place must make it visible.
@@ -125,14 +116,6 @@ pub trait Sink: Debug + Send {
     /// [`Encoded::Written`].
     fn bytes_written(&self) -> u64 {
         0
-    }
-    /// See [`Operator::save`].
-    fn save(&self, _out: &mut dyn Write) -> Result<()> {
-        Err(Error::cannot_save())
-    }
-    /// See [`Operator::load`].
-    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
-        Err(Error::cannot_save())
     }
 }
 
@@ -250,15 +233,6 @@ pub trait Operator: Send {
     /// In a run on several processes the splits and marks are those of this process. Payloads of other processes
     /// belong to no mark and arrive between any two of them; only the last mark says that none can arrive any more.
     fn on_advance(&mut self, mark: Rank, out: &dyn Out) -> Result<()>;
-    /// Writes all state. Called only while no split and no advance is under way.
-    fn save(&self, _out: &mut dyn Write) -> Result<()> {
-        Err(Error::cannot_save())
-    }
-    /// Takes in what [`Operator::save`] of an instance of the same stage and plan wrote, before the first payload. The
-    /// scan's state may come from a run with another number of instances.
-    fn load(&mut self, _saved: &mut dyn Read) -> Result<()> {
-        Err(Error::cannot_save())
-    }
 }
 
 /// The runtime's side of a call. Valid only during that call.

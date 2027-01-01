@@ -239,14 +239,14 @@ impl Steps {
 
     /// Integers are divided in float64.
     fn for_division(&mut self, value: usize) -> usize {
-        if is_integer(self.type_of(value)) { self.cast(value, ValueType::Float64) } else { value }
+        if self.type_of(value).is_integer() { self.cast(value, ValueType::Float64) } else { value }
     }
 
     /// The same comparison in a form in which the number has the type of the cells.
     fn comparable(&mut self, op: BinaryOp, cells: usize, number: Literal) -> Result<(BinaryOp, usize, Literal)> {
         use BinaryOp::*;
         let value_type = self.type_of(cells);
-        if !is_integer(value_type) {
+        if !value_type.is_integer() {
             return Ok((op, cells, number));
         }
         match number {
@@ -272,7 +272,7 @@ impl Steps {
         if let Some(number) = numbers.iter().find(wrong) {
             return Err(Error::invalid(format!("is_in: {} is no {}", show(*number), of.name())));
         }
-        if !is_integer(of) {
+        if !of.is_integer() {
             return Ok(self.is_one_of(value, numbers));
         }
         // As in a comparison, integers are looked for exactly and other numbers in float64.
@@ -327,10 +327,6 @@ fn own_type(number: Literal) -> ValueType {
         Literal::Int(_) => ValueType::Int64,
         Literal::Float(_) => ValueType::Float64,
     }
-}
-
-fn is_integer(value_type: ValueType) -> bool {
-    !matches!(value_type, ValueType::Bool | ValueType::Float32 | ValueType::Float64)
 }
 
 /// The number as one cell of a type; `None` if the type cannot hold it. A float type holds every number, rounded.

@@ -188,9 +188,8 @@ fn sum_cells<T: Copy, S: Total>(
 }
 
 /// Whether `new` replaces `old`. NaN is a value and spreads.
-#[allow(clippy::eq_op)]
-fn better<const MAX: bool, T: Copy + PartialOrd>(new: T, old: T) -> bool {
-    (if MAX { new > old } else { new < old }) | (new != new)
+fn better<const MAX: bool, T: Native + PartialOrd>(new: T, old: T) -> bool {
+    (if MAX { new > old } else { new < old }) | new.is_nan()
 }
 
 /// Keeps the largest value if `MAX`, else the smallest.
@@ -209,7 +208,7 @@ pub(crate) fn extreme<const MAX: bool>(
     });
 }
 
-fn extreme_cells<const MAX: bool, T: Copy + PartialOrd>(
+fn extreme_cells<const MAX: bool, T: Native + PartialOrd>(
     slots: Slots<'_>,
     kept: Kept<'_>,
     cells: &[T],

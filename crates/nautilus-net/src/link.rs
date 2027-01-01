@@ -138,6 +138,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Timed<R> {
         }
         match this.limit.as_mut().map(|limit| limit.as_mut().poll(cx)) {
             Some(Poll::Ready(())) => {
+                this.is_waiting = false;
                 let silent = format!("no byte arrived for {:?}", this.silence);
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, silent)))
             }

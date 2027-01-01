@@ -92,21 +92,22 @@ pub fn join(splits: Vec<Split>, grid: &BlockGrid) -> Vec<Split> {
 
 fn follows(last: &Split, next: &Split, grid: &BlockGrid) -> bool {
     let (Some(&from), Some(&to)) = (last.blocks.last(), next.blocks.first()) else { return false };
-    let row = |block| {
-        let place = grid.place(last.item, block);
-        place[..place.len() - 1].to_vec()
-    };
+    let from_place = grid.place(last.item, from);
+    let to_place = grid.place(last.item, to);
+    if from_place.is_empty() || from_place[..from_place.len() - 1] != to_place[..to_place.len() - 1] {
+        return false;
+    }
     let touch = |at: usize| {
         let (one, two) = (&last.reads[last.reads_of(last.blocks.len() - 1).start + at], &next.reads[at]);
         // The bytes of a tile that was never written are none, and lie nowhere.
         let near = |a: &Range<u64>, b: &Range<u64>| {
-            a.is_empty() || b.is_empty() || (a.end..=a.end + JOIN_GAP).contains(&b.start)
+            a.is_empty() || b.is_empty() || (a.end..=a.end.saturating_add(JOIN_GAP)).contains(&b.start)
         };
         one.object == two.object && one.range.as_ref().zip(two.range.as_ref()).is_some_and(|(a, b)| near(a, b))
     };
     // A block at the edge of a window may need fewer tiles than the others, and `Split::reads` has as many for each.
     let is_alike = next.reads.len() * last.blocks.len() == last.reads.len();
-    last.item == next.item && to == from + 1 && row(from) == row(to) && is_alike && next.reads_of(0).all(touch)
+    last.item == next.item && to == from + 1 && is_alike && next.reads_of(0).all(touch)
 }
 
 /// Whose groups the order of the splits brings together.
@@ -126,16 +127,20 @@ pub enum Leader {
 /// whose state counts.
 pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32, instances: usize) -> Result<Leader> {
     let mut best = (Leader::Source, u64::MAX);
+    let mut last = Leader::Source;
     for leader in std::iter::once(Leader::Source).chain((0..outputs.len()).map(Leader::Output)) {
         sort(splits, outputs, leader);
         close(splits, outputs, blocks);
+        last = leader;
         let needed = largest(splits, &nautilus_operators::state_costs(outputs, splits, instances)?).needed();
         if needed < best.1 {
             best = (leader, needed);
         }
     }
-    sort(splits, outputs, best.0);
-    close(splits, outputs, blocks);
+    if best.0 != last {
+        sort(splits, outputs, best.0);
+        close(splits, outputs, blocks);
+    }
     Ok(best.0)
 }
 
@@ -196,15 +201,15 @@ impl Largest {
 /// The state that is open when each split is admitted, if everything before it is finished. That is the least there
 /// can be then, and what the reader has to wait for.
 pub fn open_state(ranks: usize, state: &[StateCost]) -> Vec<u64> {
-    let mut change = vec![0i64; ranks + 1];
+    let mut change = vec![0i128; ranks + 1];
     for cost in state {
-        change[cost.opens as usize] += cost.bytes as i64;
-        change[cost.closes as usize] -= cost.bytes as i64;
+        change[cost.opens as usize] += cost.bytes as i128;
+        change[cost.closes as usize] -= cost.bytes as i128;
     }
-    let mut open = 0;
-    let after = |change| {
-        open += change;
-        open as u64
+    let mut open = 0i128;
+    let after = |delta| {
+        open += delta;
+        u64::try_from(open.max(0)).unwrap_or(u64::MAX)
     };
     change.into_iter().take(ranks).map(after).collect()
 }

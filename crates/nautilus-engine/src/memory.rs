@@ -74,7 +74,9 @@ impl Need {
 
     /// What is taken from the limit before the first read.
     pub fn fixed(&self) -> u64 {
-        self.process + self.buffers + self.connections + self.mergers + self.cache + self.room
+        [self.process, self.buffers, self.connections, self.mergers, self.cache, self.room]
+            .into_iter()
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn total(&self) -> u64 {

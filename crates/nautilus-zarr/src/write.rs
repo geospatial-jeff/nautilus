@@ -12,7 +12,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, RecordBatch};
+use arrow::array::{
+    ArrayRef, AsArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    RecordBatch, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use bytes::Bytes;
@@ -97,11 +100,9 @@ impl GroupWriter {
             is_compressed: true,
             missing: Values::zeros(value_type, 0),
         };
-        let mut staged = target.as_os_str().to_owned();
-        staged.push(".partial");
         Ok(GroupWriter {
             target: target.to_owned(),
-            staged: staged.into(),
+            staged: nautilus_core::staged_path(target),
             keys: keys.to_vec(),
             grid: grid.clone(),
             arrays: arrays.iter().map(|(name, value_type)| (name.clone(), info(*value_type))).collect(),
@@ -128,12 +129,7 @@ impl GroupWriter {
 
 impl Sink for GroupWriter {
     fn open(&mut self) -> Result<()> {
-        if self.target.to_string_lossy().contains("://") {
-            return Err(Error::unsupported(format!("{}: only local files can be written", self.target.display())));
-        }
-        if self.target.exists() {
-            return Err(Error::invalid(format!("{} exists already", self.target.display())));
-        }
+        nautilus_core::check_local_output(&self.target)?;
         // What a killed run left. Only this sink gives a directory such a name.
         match fs::remove_dir_all(&self.staged) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(self.failed(error)),
@@ -181,14 +177,7 @@ impl Sink for GroupWriter {
         }
         let mut attributes = Map::new();
         for (name, values) in &self.keys {
-            let text = cast(values, &DataType::Utf8)?;
-            let number = |v: &str| v.parse::<i64>().map_or_else(|_| json!(v), |n| json!(n));
-            let is_number = values.data_type().is_integer();
-            let list = text.as_string::<i32>().iter().map(|v| match v {
-                Some(v) if is_number => number(v),
-                v => json!(v),
-            });
-            attributes.insert(name.clone(), list.collect());
+            attributes.insert(name.clone(), arrow_key_values_to_json(values)?);
         }
         let group = json!({"zarr_format": 3, "node_type": "group", "attributes": attributes});
         write(self.staged.join("zarr.json"), group)?;
@@ -361,4 +350,31 @@ fn fill_up(cells: &[u8], shape: Shape, info: &ArrayInfo, whole: &mut Vec<u8>) {
 
 fn hide<T: Copy>(cells: &mut [T], valid: &[u8], missing: T) {
     cells.iter_mut().zip(valid).for_each(|(cell, &valid)| *cell = if valid != 0 { *cell } else { missing });
+}
+
+/// Converts an Arrow key column into a JSON array, preserving native JSON types for ints, floats, and bools.
+fn arrow_key_values_to_json(values: &ArrayRef) -> Result<Value> {
+    macro_rules! prim {
+        ($arr:ty) => {{
+            let arr = values.as_any().downcast_ref::<$arr>().ok_or_else(|| Error::internal("key array downcast"))?;
+            Ok(arr.iter().map(|v| json!(v)).collect())
+        }};
+    }
+    match values.data_type() {
+        DataType::Boolean => prim!(BooleanArray),
+        DataType::Int8 => prim!(Int8Array),
+        DataType::Int16 => prim!(Int16Array),
+        DataType::Int32 => prim!(Int32Array),
+        DataType::Int64 => prim!(Int64Array),
+        DataType::UInt8 => prim!(UInt8Array),
+        DataType::UInt16 => prim!(UInt16Array),
+        DataType::UInt32 => prim!(UInt32Array),
+        DataType::UInt64 => prim!(UInt64Array),
+        DataType::Float32 => prim!(Float32Array),
+        DataType::Float64 => prim!(Float64Array),
+        _ => {
+            let text = cast(values, &DataType::Utf8)?;
+            Ok(text.as_string::<i32>().iter().map(|v| json!(v)).collect())
+        }
+    }
 }

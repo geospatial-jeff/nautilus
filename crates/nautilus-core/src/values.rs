@@ -33,6 +33,10 @@ macro_rules! value_types {
             pub fn name(self) -> &'static str {
                 match self { ValueType::Bool => "bool", $(ValueType::$variant => $name,)* }
             }
+            /// Whether this is an integer type (signed or unsigned, not bool or float).
+            pub fn is_integer(self) -> bool {
+                !matches!(self, ValueType::Bool | ValueType::Float32 | ValueType::Float64)
+            }
             /// The type of an Arrow column that holds such cells.
             pub fn arrow(self) -> at::DataType {
                 match self { ValueType::Bool => at::DataType::Boolean, $(ValueType::$variant => at::$arrow::DATA_TYPE,)* }
@@ -147,10 +151,26 @@ macro_rules! value_types {
                     $(Values::$variant(v) => Arc::new(PrimitiveArray::<at::$arrow>::new(v.to_vec().into(), nulls)),)*
                 }
             }
+            /// Consumes the cells into an Arrow array without copying when owned. `valid` is as in [`Column::valid`].
+            pub fn into_arrow(self, valid: Option<&[u8]>) -> ArrayRef {
+                let nulls = valid.map(|v| NullBuffer::new(BooleanBuffer::collect_bool(v.len(), |i| v[i] != 0)));
+                match self {
+                    Values::Bool(v) => {
+                        Arc::new(BooleanArray::new(BooleanBuffer::collect_bool(v.len(), |i| v[i] != 0), nulls))
+                    }
+                    $(Values::$variant(v) => Arc::new(PrimitiveArray::<at::$arrow>::new(v.into_owned().into(), nulls)),)*
+                }
+            }
         }
 
         $(impl Native for $native {
             const TYPE: ValueType = ValueType::$variant;
+            fn is_nan(self) -> bool {
+                #[allow(clippy::eq_op)]
+                {
+                    self != self
+                }
+            }
             fn slice<'a>(values: &'a Values<'_>) -> Option<&'a [Self]> {
                 match values { Values::$variant(v) => Some(v), _ => None }
             }
@@ -238,6 +258,8 @@ impl ValueType {
 pub trait Native: Copy + Send + Sync + 'static {
     /// The matching type. `u8` is [`ValueType::UInt8`], never `Bool`.
     const TYPE: ValueType;
+    /// Whether this value is NaN (always `false` for integers).
+    fn is_nan(self) -> bool;
     /// The cells, if they have this type.
     fn slice<'a>(values: &'a Values<'_>) -> Option<&'a [Self]>;
     /// The cells to write to, if they have this type. Copies them first if they were borrowed.

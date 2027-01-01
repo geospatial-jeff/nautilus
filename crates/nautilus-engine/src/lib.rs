@@ -30,7 +30,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use nautilus_cache::Cache;
+use nautilus_cache::{Cache, Kept};
 use nautilus_core::physical::{PhysicalOutput, PhysicalPlan, Share};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
@@ -42,7 +42,7 @@ pub use caller::{Cluster, explain_on, run_on};
 pub use daemon::{Daemon, healthcheck, serve};
 pub use figures::{Figures, Others};
 pub use nautilus_core::telemetry;
-pub use nautilus_net::{Security, TlsFiles, is_loopback, must_have_secret};
+pub use nautilus_net::{Security, TlsFiles};
 pub use nautilus_runtime::{EVENT_LOG_CAPACITY, Limits, RecorderRegistry, Snapshot, Status};
 
 use memory::Need;
@@ -169,6 +169,20 @@ fn attended<T: Send>(
     })
 }
 
+/// Checks that `plan` fits within `limits.memory` and opens `registry` with its explain text.
+pub(crate) fn check_and_open_registry(
+    plan: &PhysicalPlan,
+    kept: Option<&Kept>,
+    limits: Limits,
+    registry: &RecorderRegistry,
+    explain: impl FnOnce() -> Result<String>,
+) -> Result<Need> {
+    let need = Need::of(plan, kept)?;
+    need.check(limits.memory)?;
+    registry.opens(explain)?;
+    Ok(need)
+}
+
 fn execute(
     planned: Planned,
     cache: Cache,
@@ -178,9 +192,9 @@ fn execute(
 ) -> Result<Vec<Option<RecordBatch>>> {
     let mut plan = planned.physical;
     // Measured now, so that the headers that were read and the plan itself are in it.
-    let need = Need::of(&plan, None)?;
-    need.check(limits.memory)?;
-    registry.opens(|| explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref())))?;
+    let need = check_and_open_registry(&plan, None, limits, registry, || {
+        explain::explain(&plan, planned.leader, limits, headers(registry.store().as_deref()))
+    })?;
     for output in &mut plan.outputs {
         output.sink.open()?;
     }

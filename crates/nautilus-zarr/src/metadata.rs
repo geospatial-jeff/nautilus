@@ -101,9 +101,14 @@ impl ArrayInfo {
                 return refuse(format!("packed cells, which the attribute {name} = {} declares", attributes[name]));
             }
         }
+        let chunk = chunks(document)?;
+        let chunk_cells = chunk.iter().try_fold(1u64, |acc, &n| acc.checked_mul(n));
+        if chunk_cells.is_none_or(|cells| cells > u32::MAX as u64) {
+            return Err(Error::unsupported(format!("chunk shape {chunk:?} exceeds u32::MAX cells")));
+        }
         Ok(ArrayInfo {
             shape,
-            chunk: chunks(document)?,
+            chunk,
             value_type,
             dimensions,
             fill: scalar(value_type, &document["fill_value"])

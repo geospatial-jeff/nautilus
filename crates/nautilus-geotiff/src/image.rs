@@ -196,7 +196,9 @@ impl Image {
             (SampleFormat::Float, 64) => ValueType::Float64,
             _ => return refuse(format!("samples of type {of_format:?} with {of_bits} bits")),
         };
-        if !Decoders::new().registry.as_ref().contains_key(&directory.compression()) {
+        static SUPPORTED: std::sync::OnceLock<DecoderRegistry> = std::sync::OnceLock::new();
+        let supported = SUPPORTED.get_or_init(|| Decoders::new().registry);
+        if !supported.as_ref().contains_key(&directory.compression()) {
             return refuse(format!("the compression {:?}", directory.compression()));
         }
         let has_differences = directory.predictor() == Some(Predictor::Horizontal);
@@ -206,9 +208,16 @@ impl Image {
         let samples = directory.samples_per_pixel();
         let is_planar = samples > 1 && directory.planar_configuration() == PlanarConfiguration::Planar;
         let (planes, of_plane) = if is_planar { (samples as usize, 1) } else { (1, samples) };
-        let tiles = (size[0].div_ceil(tile[0]) * size[1].div_ceil(tile[1])) as usize;
+        let Some(tiles) =
+            size[0].div_ceil(tile[0]).checked_mul(size[1].div_ceil(tile[1])).and_then(|n| usize::try_from(n).ok())
+        else {
+            return Err(Error::data("the tile count overflows usize"));
+        };
+        let Some(total_tiles) = planes.checked_mul(tiles) else {
+            return Err(Error::data("the plane and tile count overflows usize"));
+        };
         let (offsets, counts) = (offsets.unwrap_or_default(), counts.unwrap_or_default());
-        if samples == 0 || offsets.len() != planes * tiles || counts.len() != planes * tiles {
+        if samples == 0 || offsets.len() != total_tiles || counts.len() != total_tiles {
             let what = format!("{} tiles in the index, {tiles} in each of {planes} planes", offsets.len());
             return Err(Error::data(what));
         }
@@ -389,10 +398,12 @@ impl AsyncFileReader for Arrived {
 }
 
 /// The decoders of `async-tiff`, with one of our own for Deflate. One per instance of the scan.
+/// Explicitly `!Sync` because `bytes` is a single-caller side-channel for the active tile decode.
 pub(crate) struct Decoders {
     registry: DecoderRegistry,
     /// See [`Inflate::bytes`].
     bytes: Arc<AtomicUsize>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
 impl Decoders {
@@ -402,7 +413,7 @@ impl Decoders {
             let inflater = Mutex::new(libdeflater::Decompressor::new());
             registry.as_mut().insert(method, Box::new(Inflate { inflater, bytes: bytes.clone() }));
         }
-        Decoders { registry, bytes }
+        Decoders { registry, bytes, _not_sync: std::marker::PhantomData }
     }
 }
 

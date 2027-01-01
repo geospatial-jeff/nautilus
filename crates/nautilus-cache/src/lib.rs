@@ -35,12 +35,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nautilus_core::telemetry::StoreRecorder;
-use nautilus_core::{Error, Fetch, ReadRange, Result};
+use nautilus_core::{Error, Fetch, ReadRange, Result, lock};
 use nautilus_store::{Loaded, Store};
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +196,11 @@ struct Blocks {
 
 impl Blocks {
     fn new(blocks: usize, reads: usize) -> Blocks {
-        let each = reads / blocks.max(1);
+        assert!(
+            (blocks == 0 && reads == 0) || (blocks > 0 && reads > 0 && reads.is_multiple_of(blocks)),
+            "Blocks::new: {reads} reads cannot divide evenly among {blocks} blocks"
+        );
+        let each = reads.checked_div(blocks).unwrap_or(0);
         Blocks { waiting: vec![(each, vec![Bytes::new(); each]); blocks], each }
     }
 
@@ -410,7 +414,9 @@ impl Missing {
 
 impl Drop for Missing {
     fn drop(&mut self) {
-        self.failed(&Error::internal("a request to the store ended without an answer"));
+        if self.keys.iter().any(Option::is_some) {
+            self.failed(&Error::internal("a request to the store ended without an answer"));
+        }
     }
 }
 
@@ -423,7 +429,9 @@ struct Room {
 impl Drop for Room {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.serving).used -= self.bytes;
+            let mut serving = lock(&inner.serving);
+            serving.used = serving.used.saturating_sub(self.bytes);
+            drop(serving);
             inner.admit();
         }
     }
@@ -591,7 +599,9 @@ impl Inner {
         let Some(_entered) = self.enter() else { return };
         let calls: Vec<_> = {
             let mut state = lock(&self.state);
-            state.lost.push(process);
+            if !state.lost.contains(&process) {
+                state.lost.push(process);
+            }
             state.asked.iter().filter(|(_, asked)| asked.process == process).map(|(call, _)| *call).collect()
         };
         calls.into_iter().for_each(|call| self.not_given(call));
@@ -634,23 +644,34 @@ impl Inner {
     /// inside of this, so whoever is here already goes on in place of the second.
     fn admit(self: &Arc<Self>) {
         let Some(_entered) = self.enter() else { return };
-        let mut serving = lock(&self.serving);
-        if serving.is_admitting {
-            return;
-        }
-        serving.is_admitting = true;
-        while let Some(ask) = serving.line.front() {
-            let cost = ask.cost();
-            if serving.used > 0 && serving.used.saturating_add(cost) > SERVED_BYTES {
-                break;
+        {
+            let mut serving = lock(&self.serving);
+            if serving.is_admitting {
+                return;
             }
-            serving.used += cost;
-            let Some(ask) = serving.line.pop_front() else { break };
-            drop(serving);
-            self.serve(ask);
-            serving = lock(&self.serving);
+            serving.is_admitting = true;
         }
-        serving.is_admitting = false;
+        struct Admitting<'a>(&'a Inner);
+        impl Drop for Admitting<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.serving).is_admitting = false;
+            }
+        }
+        let _guard = Admitting(self);
+        loop {
+            let ask = {
+                let mut serving = lock(&self.serving);
+                let Some(ask) = serving.line.front() else { break };
+                let cost = ask.cost();
+                if serving.used > 0 && serving.used.saturating_add(cost) > SERVED_BYTES {
+                    break;
+                }
+                serving.used = serving.used.saturating_add(cost);
+                serving.line.pop_front()
+            };
+            let Some(ask) = ask else { break };
+            self.serve(ask);
+        }
     }
 
     /// Gives another process what it has asked for, each part as soon as it is there.
@@ -672,9 +693,4 @@ impl Inner {
         let read = |Part { object, range, size, version }| (ReadRange { object, range, size }, version);
         self.get(parts.into_iter().map(read).collect(), &answer, false);
     }
-}
-
-/// A lock whose holder can leave nothing half done, so one that panicked has not spoiled what it guards.
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
-    of.lock().unwrap_or_else(PoisonError::into_inner)
 }

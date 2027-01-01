@@ -247,6 +247,10 @@ impl RecorderRegistry {
     /// Records the error that ends the run. Only the first counts: the others are often its consequence.
     pub(crate) fn failed(&self, place: Place, error: &Error) {
         let mut facts = self.lock();
+        self.record_failure(&mut facts, place, error);
+    }
+
+    fn record_failure(&self, facts: &mut Facts, place: Place, error: &Error) {
         if facts.failure.is_some() {
             return;
         }
@@ -256,9 +260,9 @@ impl RecorderRegistry {
             self.log.record(Tier::Counters, "run", "run.cancelled", Vec::new);
             return;
         }
-        let instance = place.instance.and_then(|(stage, at)| self.run.get()?.stages[stage].instances.get(at));
-        let of = instance.map(|instance| instance.read());
-        let (operator_id, op_class) = of.as_ref().map_or(("run", "run"), |of| (of.operator_id, of.op_class));
+        let instance = place.instance.and_then(|(stage, at)| self.run.get()?.stages.get(stage)?.instances.get(at));
+        let (operator_id, op_class) = instance.map_or(("run", "run"), |i| (i.operator_id(), i.op_class()));
+        let subtask_index = instance.map(|i| i.subtask_index());
         self.log.record(Tier::Counters, operator_id, "operator.error", || {
             let mut fields: Vec<(_, Value)> = vec![
                 ("operator_id", operator_id.into()),
@@ -267,7 +271,7 @@ impl RecorderRegistry {
                 ("exc_type", exc_type.into()),
                 ("message", error.message.clone().into()),
             ];
-            fields.extend(of.map(|of| ("subtask_index", of.subtask_index.into())));
+            fields.extend(subtask_index.map(|at| ("subtask_index", at.into())));
             fields.extend(place.split.map(|split| ("split", split.into())));
             fields.extend(place.rows.map(|rows| ("batch_rows", rows.into())));
             fields
@@ -277,10 +281,10 @@ impl RecorderRegistry {
     /// Says that the run is over. The status, the wall time and the readings of memory and of CPU time stay as they
     /// are at this moment. An event that is recorded afterwards is still kept. Only the first call counts.
     pub fn finish(&self, error: Option<&Error>) {
-        if let Some(error) = error {
-            self.failed(Place::default(), error);
-        }
         let mut facts = self.lock();
+        if let Some(error) = error {
+            self.record_failure(&mut facts, Place::default(), error);
+        }
         if facts.end.is_some() {
             return;
         }
@@ -349,7 +353,7 @@ impl RecorderRegistry {
         if let Some((instance, exc_type)) = failure
             && snapshot.status != Status::Cancelled
         {
-            let of_stage = instance.and_then(|(stage, at)| Some((self.run.get()?.stages[stage].operator_id, at)));
+            let of_stage = instance.and_then(|(stage, at)| Some((self.run.get()?.stages.get(stage)?.operator_id, at)));
             let (operator_id, at) = of_stage.unwrap_or(("run", 0));
             let is_it = |of: &&mut InstanceSnapshot| (of.operator_id, of.subtask_index) == (operator_id, at);
             if let Some(failed) = snapshot.instances.iter_mut().find(is_it) {

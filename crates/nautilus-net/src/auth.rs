@@ -58,7 +58,10 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, se
     let exchange = async {
         let failed = |error: io::Error| unfinished(error.to_string());
         let server_nonce = nonce()?;
-        stream.write_all(&[MAGIC, &server_nonce[..]].concat()).await.map_err(failed)?;
+        let mut hello = [0u8; 4 + NONCE];
+        hello[..4].copy_from_slice(MAGIC);
+        hello[4..].copy_from_slice(&server_nonce);
+        stream.write_all(&hello).await.map_err(failed)?;
         stream.flush().await.map_err(failed)?;
         let mut reply = [0; NONCE + PROOF];
         stream.read_exact(&mut reply).await.map_err(failed)?;
@@ -91,7 +94,9 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, se
             return Err(Error::invalid(format!("not a nautilus authenticated endpoint (magic {magic})")));
         }
         let client_nonce = nonce()?;
-        let reply = [&client_nonce[..], &proof(secret, server_nonce, &client_nonce, b"C")[..]].concat();
+        let mut reply = [0u8; NONCE + PROOF];
+        reply[..NONCE].copy_from_slice(&client_nonce);
+        reply[NONCE..].copy_from_slice(&proof(secret, server_nonce, &client_nonce, b"C"));
         stream.write_all(&reply).await.map_err(failed)?;
         stream.flush().await.map_err(failed)?;
         let mut server_proof = [0; PROOF];

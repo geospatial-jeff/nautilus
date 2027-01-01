@@ -87,10 +87,16 @@ pub fn keep_within(room: u64) -> Keeping {
 
 impl Drop for Keeping {
     fn drop(&mut self) {
-        let mut runs = RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *runs -= 1;
-        if *runs == 0 {
-            CEILING.store(NO_RUN, Relaxed);
+        let last = {
+            let mut runs = RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *runs -= 1;
+            let last = *runs == 0;
+            if last {
+                CEILING.store(NO_RUN, Relaxed);
+            }
+            last
+        };
+        if last {
             give_up(|size| size <= RETURNED && WAITING.load(Relaxed) <= KEPT_BYTES);
         }
     }
@@ -141,7 +147,7 @@ fn may_wait(size: usize, waiting: i64) -> bool {
 fn give_up(is_enough: impl Fn(usize) -> bool) {
     for place in (0..SIZES).rev() {
         let size = size_at(place);
-        for slot in &KEPT[place] {
+        for slot in slots(place, size) {
             if is_enough(size) {
                 break;
             }
@@ -215,19 +221,24 @@ fn map(bytes: usize) -> *mut u8 {
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_mapped(&layout) {
-            count(layout.size() as i64);
-            return take(layout.size()).0;
+            let block = take(layout.size()).0;
+            if !block.is_null() {
+                count(layout.size() as i64);
+            }
+            return block;
         }
         // SAFETY: the caller's promises are passed on, here and below.
         unsafe { MiMalloc.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_mapped(&layout) {
-            count(layout.size() as i64);
             let (block, is_zero) = take(layout.size());
-            if !is_zero {
-                // SAFETY: the block has at least this size.
-                unsafe { block.write_bytes(0, layout.size()) };
+            if !block.is_null() {
+                count(layout.size() as i64);
+                if !is_zero {
+                    // SAFETY: the block has at least this size.
+                    unsafe { block.write_bytes(0, layout.size()) };
+                }
             }
             return block;
         }

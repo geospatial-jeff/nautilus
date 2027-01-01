@@ -21,13 +21,13 @@
 use std::io;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::{Field, Schema};
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use bytes::Bytes;
-use nautilus_core::physical::{KeyLayout, Labels};
+use nautilus_core::physical::Labels;
 use nautilus_core::plan::Constant;
 use nautilus_core::{BlockId, Encoded, Error, ErrorKind, Lease, Payload, Result, State, To, ValueType, Values};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -46,8 +46,12 @@ pub struct Control {
 /// Bytes of a header: the kind, then the number of the frame and the lengths of its head and its body as `u64`.
 pub(crate) const HEADER: usize = 25;
 
-/// The longest head. A head is read whole before it is looked at; the plan document of a job is the largest there is.
-const LONGEST_HEAD: u64 = 1 << 30;
+/// The longest head for `Control` and `Payload` frames (256 MiB).
+const LONGEST_HEAD: u64 = 256 << 20;
+/// The longest head for a `Failed` error message (64 KiB).
+const LONGEST_FAILED_HEAD: u64 = 64 << 10;
+/// The longest body for a `Control` attachment such as plan constants (512 MiB).
+const LONGEST_CONTROL_BODY: u64 = 512 << 20;
 
 /// What a frame is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,9 +90,17 @@ impl Kind {
     }
 
     fn of(code: u8) -> Option<Kind> {
-        let kinds =
-            [Kind::Control, Kind::Payload, Kind::Taken, Kind::Closed, Kind::Done, Kind::Failed, Kind::End, Kind::Idle];
-        kinds.into_iter().find(|kind| kind.code() == code)
+        match code {
+            1 => Some(Kind::Control),
+            2 => Some(Kind::Payload),
+            3 => Some(Kind::Taken),
+            4 => Some(Kind::Closed),
+            5 => Some(Kind::Done),
+            6 => Some(Kind::Failed),
+            7 => Some(Kind::End),
+            8 => Some(Kind::Idle),
+            _ => None,
+        }
     }
 }
 
@@ -136,7 +148,9 @@ impl Header {
         let header = Header { kind, seq: u64_at(bytes, 1), head: u64_at(bytes, 9), body: u64_at(bytes, 17) };
         let has_head = matches!(kind, Kind::Control | Kind::Payload | Kind::Failed);
         let has_body = matches!(kind, Kind::Control | Kind::Payload);
-        let fits = header.head <= LONGEST_HEAD && header.head.checked_add(header.body).is_some();
+        let max_head = if kind == Kind::Failed { LONGEST_FAILED_HEAD } else { LONGEST_HEAD };
+        let body_ok = kind != Kind::Control || header.body <= LONGEST_CONTROL_BODY;
+        let fits = header.head <= max_head && body_ok && header.head.checked_add(header.body).is_some();
         if !fits || (!has_head && header.head > 0) || (!has_body && header.body > 0) {
             return Err(Error::internal(format!(
                 "a frame of kind {kind:?} says that its head has {} bytes and its body {}",
@@ -292,10 +306,20 @@ fn type_code(value_type: ValueType) -> u8 {
 }
 
 fn type_of(code: u8) -> Result<ValueType> {
-    use ValueType::*;
-    let types = [Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64];
-    let found = types.into_iter().find(|value_type| type_code(*value_type) == code);
-    found.ok_or_else(|| Error::internal(format!("no type of cells has the code {code}")))
+    match code {
+        0 => Ok(ValueType::Bool),
+        1 => Ok(ValueType::Int8),
+        2 => Ok(ValueType::Int16),
+        3 => Ok(ValueType::Int32),
+        4 => Ok(ValueType::Int64),
+        5 => Ok(ValueType::UInt8),
+        6 => Ok(ValueType::UInt16),
+        7 => Ok(ValueType::UInt32),
+        8 => Ok(ValueType::UInt64),
+        9 => Ok(ValueType::Float32),
+        10 => Ok(ValueType::Float64),
+        _ => Err(Error::internal(format!("no type of cells has the code {code}"))),
+    }
 }
 
 fn kind_code(kind: ErrorKind) -> u8 {
@@ -313,9 +337,16 @@ fn kind_code(kind: ErrorKind) -> u8 {
 
 /// A code that this build does not know is a fault of the engine.
 fn kind_of(code: u8) -> ErrorKind {
-    use ErrorKind::*;
-    let kinds = [Invalid, Unsupported, Data, Io, Memory, Cancelled, Lost, Internal];
-    kinds.into_iter().find(|kind| kind_code(*kind) == code).unwrap_or(Internal)
+    match code {
+        1 => ErrorKind::Invalid,
+        2 => ErrorKind::Unsupported,
+        3 => ErrorKind::Data,
+        4 => ErrorKind::Io,
+        5 => ErrorKind::Memory,
+        6 => ErrorKind::Cancelled,
+        7 => ErrorKind::Lost,
+        _ => ErrorKind::Internal,
+    }
 }
 
 /// The error of a [`Kind::Failed`] frame.
@@ -699,19 +730,7 @@ pub fn decode_constants(bytes: &[u8]) -> Result<Vec<Constant>> {
 fn labels(shape: [usize; 2], rows: Vec<u32>, ends: Vec<u32>, groups: Vec<u32>, values: &RecordBatch) -> Result<Labels> {
     let wrong = || Error::internal("a raster of labels on the wire does not fit together");
     let [values] = values.columns() else { return Err(wrong()) };
-    let values: ArrayRef = values.clone();
-    // A raster without columns has no cells and no runs, and `Labels::new` then gives it no rows either.
-    let has_rows = shape[0].checked_add(1) == Some(rows.len()) || shape[1] == 0;
-    let rows_fit = rows.first() == Some(&0)
-        && rows.last().map(|last| *last as usize) == Some(ends.len())
-        && rows.windows(2).all(|pair| pair[0] <= pair[1]);
-    let runs_fit = groups.len() == ends.len()
-        && ends.iter().all(|end| *end as usize <= shape[1])
-        && groups.iter().all(|group| *group == KeyLayout::MISSING || (*group as usize) < values.len());
-    if !(has_rows && rows_fit && runs_fit) {
-        return Err(wrong());
-    }
-    Ok(Labels { shape, rows, ends, groups, values })
+    Labels::from_parts(shape, rows, ends, groups, values.clone()).map_err(|_| wrong())
 }
 
 #[cfg(test)]
@@ -720,7 +739,7 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use arrow::array::{Float64Array, Int32Array, StringArray, UInt16Array};
+    use arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray, UInt16Array};
     use arrow::datatypes::DataType;
     use nautilus_core::Native;
     use tokio::io::ReadBuf;

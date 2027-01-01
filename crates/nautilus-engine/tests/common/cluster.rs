@@ -49,7 +49,6 @@ impl Daemons {
                 advertise: "127.0.0.1".into(),
                 options: options.clone(),
                 security: security.clone(),
-                sample: None,
                 on_bound: Some(Box::new(move |port| {
                     let _ = tell.send(port);
                 })),
