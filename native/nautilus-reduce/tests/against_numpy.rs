@@ -82,7 +82,6 @@ fn result(case: &Case, parts: &[ResultPart]) -> String {
                 });
                 ((0..table.num_rows()).map(row).collect::<Vec<_>>(), columns.collect::<Vec<_>>())
             }
-            ResultData::Tables(_) => panic!("a case gives tables that are made"),
             ResultData::Block { group, block, shape, columns } => {
                 assert!(spec.grid.item_axis.is_none_or(|axis| shape[axis] == 1));
                 let item = spec.group_of_item.iter().position(|of| of == group).unwrap() as u32;

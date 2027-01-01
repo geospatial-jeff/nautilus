@@ -35,13 +35,13 @@ impl AsRef<[u8]> for Cells {
     }
 }
 
-/// Writes out the columns of a state, of which the last has the keys. The object has one division after the other, and
-/// each has its part of every column.
+/// Writes out a state. The object has one division after the other, and each has its part of every column and last of the
+/// keys.
 ///
 /// Beside the state it needs four bytes per key and a copy of one column, which is less than the places of the table
 /// took that the caller has dropped.
-pub(crate) fn write(columns: Vec<Values<'static>>, spill: &dyn Spill) -> Result<Object> {
-    let Some(Values::UInt64(keys)) = columns.last() else { return Err(Error::internal("a state without keys")) };
+pub(crate) fn write(state: State, spill: &dyn Spill) -> Result<Object> {
+    let Some(keys) = state.keys else { return Err(Error::internal("a state without keys")) };
     let mut starts = vec![0; DIVISIONS + 1];
     keys.iter().for_each(|&key| starts[division(key) + 1] += 1);
     (0..DIVISIONS).for_each(|at| starts[at + 1] += starts[at]);
@@ -51,8 +51,10 @@ pub(crate) fn write(columns: Vec<Values<'static>>, spill: &dyn Spill) -> Result<
         order[*place as usize] = slot;
         *place += 1;
     }
-    let in_order = columns
+    let in_order = state
+        .columns
         .into_iter()
+        .chain([Values::UInt64(keys.into())])
         .map(|column| (column.value_type().size(), Bytes::from_owner(Cells(kernels::gather(&column, &order)))));
     let in_order: Vec<_> = in_order.collect();
     let of = |at: usize| {
@@ -88,24 +90,30 @@ impl Merging {
 
     /// Reads these divisions of some objects and merges them.
     fn merge(&mut self, objects: &[Object], divisions: std::ops::Range<usize>) -> Result<()> {
-        let sizes = self.fold.layout.columns();
-        let row: usize = sizes.iter().map(|value_type| value_type.size()).sum();
+        let types: Vec<_> = self.fold.layout.parts.iter().map(|part| part.value_type).collect();
+        let row = self.fold.layout.bytes_per_slot();
         let bytes = |row_number: u32| row_number as u64 * row as u64;
         let range = |of: &Object| (of.number, bytes(of.starts[divisions.start])..bytes(of.starts[divisions.end]));
         let read = self.spill.read(&objects.iter().map(range).collect::<Vec<_>>())?;
         for (object, bytes) in objects.iter().zip(read) {
             let mut left = &bytes[..];
             for division in divisions.clone() {
+                let mut next = |bytes: usize| {
+                    let (own, others) = left.split_at(bytes);
+                    left = others;
+                    own
+                };
                 let column = |value_type: &nautilus_core::ValueType| {
                     let mut cells = Values::zeros(*value_type, object.rows(division));
-                    let (own, others) = left.split_at(cells.bytes() as usize);
+                    let own = next(cells.bytes() as usize);
                     cells.as_bytes_mut().copy_from_slice(own);
-                    left = others;
                     cells
                 };
-                let columns = sizes.iter().map(column).collect();
+                let columns = types.iter().map(column).collect();
+                let (keys, _) = next(object.rows(division) * size_of::<u64>()).as_chunks();
+                let keys = Some(keys.iter().map(|&key| u64::from_ne_bytes(key)).collect());
                 let (group, place, lease) = (self.group, self.fold.place, Lease::none());
-                self.fold.merge(State { group, place, columns, lease })?;
+                self.fold.merge(State { group, place, columns, keys, lease })?;
             }
         }
         Ok(())
@@ -142,7 +150,7 @@ impl Tables for Merging {
         }
         self.objects = objects;
         match self.fold.take(self.group) {
-            Some(state) => self.fold.table(self.group, state.columns).map(Some),
+            Some(state) => self.fold.table(state).map(Some),
             None => self.next(),
         }
     }

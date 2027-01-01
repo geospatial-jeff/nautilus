@@ -23,5 +23,5 @@ pub use error::{Error, ErrorKind, Result};
 pub use operator::{Encoder, FetchedBlock, Operator, Out, Payload, Program, Reduction, Sink, Stage, To};
 pub use source::{Axis, BlockGrid, DatasetSchema, Decoder, Fetch, SchemaColumn, Source, Varies};
 pub use spill::Spill;
-pub use state::{Account, Encoded, Lease, ResultData, ResultPart, State, Tables};
+pub use state::{Account, Encoded, Finished, Lease, ResultData, ResultPart, State, Tables};
 pub use values::{Column, Native, Scalar, ValueType, Values};

@@ -58,7 +58,6 @@ fn compress_part(part: ResultPart) -> Result<Encoded> {
         ResultData::Table(table) if table.num_rows() < LEAST_ROWS => Ok(Encoded::Table(table)),
         ResultData::Table(table) => Ok(Encoded::Rows { rows: table.num_rows() as u64, bytes: compress(&table)? }),
         ResultData::Block { .. } => Err(Error::unsupported("writing one value per cell as Parquet; use Zarr")),
-        ResultData::Tables(_) => Err(Error::internal("an encoder got a table that is not made")),
     }
 }
 

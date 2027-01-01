@@ -230,7 +230,6 @@ impl Encoder for Elsewhere {
         let cells = match &part.data {
             ResultData::Table(table) => table.num_rows(),
             ResultData::Block { shape, .. } => shape.cells(),
-            ResultData::Tables(_) => panic!("an encoder gets tables that are made"),
         };
         let mut kept = self.0.lock().unwrap();
         kept.encoded_elsewhere += 1;

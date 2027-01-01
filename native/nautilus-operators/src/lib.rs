@@ -34,9 +34,9 @@ use nautilus_core::physical::{
 };
 use nautilus_core::telemetry::{InstanceRecorder, Tier, Value};
 use nautilus_core::{
-    Chunk, Column, Decoder, Encoded, Encoder, Error, Lease, Operator, Out, Payload, Program, Rank, Reduction, Result,
-    ResultData, ResultPart, STRIP_CELLS, Shape, Sink, Source, Spill, Split, Stage, State, Strip, To, ValueType, Values,
-    Wanted,
+    Chunk, Column, Decoder, Encoded, Encoder, Error, Finished, Lease, Operator, Out, Payload, Program, Rank, Reduction,
+    Result, ResultData, ResultPart, STRIP_CELLS, Shape, Sink, Source, Spill, Split, Stage, State, Strip, To, ValueType,
+    Values, Wanted,
 };
 
 pub use collect::Collect;
@@ -599,7 +599,7 @@ impl Keeper {
     /// Takes in a state of a group that is merged elsewhere. Sends it on, or gathers it and sends what it does not fit beside.
     fn pass_on(&mut self, state: State, out: &dyn Out) -> Result<()> {
         let to_other = |route| matches!(route, Route::Merger { process, .. } if process as usize != self.process);
-        let bytes = state.columns.iter().map(|column| column.bytes()).sum::<u64>();
+        let bytes = state.bytes();
         let gathers = to_other(self.route(state.group));
         let Some(gathered) = self.gathered.as_mut().filter(|of| gathers && bytes <= of.room) else {
             return self.send_piece(state, out);
@@ -900,7 +900,7 @@ impl Operator for Encode {
             return Err(Error::internal(format!("the encode stage got a part of output {output}, which has none")));
         };
         match (payload, self.after) {
-            (Payload::Result(ResultPart { data: ResultData::Tables(mut tables), lease }), after) => {
+            (Payload::Result(Finished::Tables { mut tables, lease }), after) => {
                 while let Some(table) = tables.next()? {
                     let part = ResultPart { data: ResultData::Table(table), lease: Lease::none() };
                     let encoded = Payload::Encoded(encoder.encode(part)?);
@@ -911,7 +911,7 @@ impl Operator for Encode {
                 drop(lease);
                 Ok(())
             }
-            (Payload::Result(mut part), after) => {
+            (Payload::Result(Finished::Part(mut part)), after) => {
                 // The encoder drops the lease of the part it gets. This one has to last longer: the compressed bytes
                 // stay in this process until they are written, or until process 0 has taken them in.
                 let lease = std::mem::replace(&mut part.lease, Lease::none());

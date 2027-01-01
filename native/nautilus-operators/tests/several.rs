@@ -17,8 +17,8 @@ use nautilus_core::physical::{
 };
 use nautilus_core::plan::Expr;
 use nautilus_core::{
-    Account, Axis, BlockGrid, Column, Encoded, ErrorKind, FetchedBlock, Lease, Native, Out, Payload, Rank, Result,
-    ResultData, ResultPart, Sink, Source, Split, Stage, To, ValueType, Wanted,
+    Account, Axis, BlockGrid, Column, Encoded, ErrorKind, FetchedBlock, Finished, Lease, Native, Out, Payload, Rank,
+    Result, ResultData, ResultPart, Sink, Source, Split, Stage, To, ValueType, Wanted,
 };
 use nautilus_operators::{Collect, MERGE};
 
@@ -199,7 +199,7 @@ fn group_of(table: &RecordBatch) -> i64 {
 fn tables(sent: Vec<(To, usize, Payload)>, encode: usize) -> Vec<RecordBatch> {
     let table = |(to, output, payload): (To, usize, Payload)| {
         assert_eq!((to, output), (To::Any { stage: encode }, 0));
-        let Payload::Result(ResultPart { data: ResultData::Table(table), .. }) = payload else {
+        let Payload::Result(Finished::Part(ResultPart { data: ResultData::Table(table), .. })) = payload else {
             panic!("the result of a group is a table here")
         };
         table
@@ -223,7 +223,11 @@ fn a_keeper_sends_each_group_that_closes_where_its_route_says() {
     let (bytes, merger) = (rows.bytes(), To::Instance { stage: MERGE, instance: 0 });
 
     let sent = out.sent.take();
-    let [(to, 0, Payload::Result(result)), (near_state, 0, Payload::State(state)), (near_none, 0, none)] = &sent[..]
+    let [
+        (to, 0, Payload::Result(Finished::Part(result))),
+        (near_state, 0, Payload::State(state)),
+        (near_none, 0, none),
+    ] = &sent[..]
     else {
         panic!("a result, and a state and a word for the merger of this process: {sent:?}")
     };
@@ -274,7 +278,7 @@ fn a_merger_finishes_a_group_when_its_last_part_has_arrived() {
         // The last mark finds nothing to wait for.
         stages[MERGE].instances[0].on_advance(0, &out).unwrap();
         // What a merger holds was never paid for by a reader, so its results have no lease.
-        let has_no_lease = |(_, _, payload): &(To, usize, Payload)| matches!(payload, Payload::Result(result) if result.lease.bytes() == 0);
+        let has_no_lease = |(_, _, payload): &(To, usize, Payload)| matches!(payload, Payload::Result(Finished::Part(result)) if result.lease.bytes() == 0);
         assert!(out.sent.borrow().iter().all(has_no_lease) && out.leased.get() == 0, "seed {seed}");
         assert_eq!(tables(out.sent.take(), ENCODE), expected, "seed {seed}");
     }

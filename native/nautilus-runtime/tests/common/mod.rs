@@ -483,7 +483,8 @@ impl Node {
                 stage => To::Any { stage },
             };
             let columns = vec![u64::values(vec![id]), u64::values(values.to_vec())];
-            let state = State { group, place: Place::Whole, columns, lease: lease.unwrap_or(Lease::none()) };
+            let state =
+                State { group, place: Place::Whole, columns, keys: None, lease: lease.unwrap_or(Lease::none()) };
             out.send(to, output, Payload::State(state))?;
         }
         Ok(())

@@ -8,7 +8,7 @@
 //! |---|---|---|---|
 //! | scan | one per thread, no key | [`Payload::Block`] | [`Payload::Chunk`] to the owner of the block, or [`Payload::State`] on an advance and when [`Reduction::overflow`] has some |
 //! | state | an owner per block, or a keeper, or one per bucket | `Chunk` or `State` | [`Payload::Result`] on an advance |
-//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`], one or, for [`ResultData::Tables`], several |
+//! | encode | one per thread, no key | `Result` | [`Payload::Encoded`], one or, for [`Finished::Tables`], several |
 //! | sink | one per output | `Encoded` | nothing; publishes on the last advance |
 //!
 //! A run on several processes has a fifth, between state and encode, and only the process that called the run has the
@@ -44,7 +44,9 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 use crate::telemetry::InstanceRecorder;
-use crate::{Chunk, Column, Encoded, Error, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip};
+use crate::{
+    Chunk, Column, Encoded, Error, Finished, Lease, Rank, Result, ResultData, ResultPart, Split, State, Strip,
+};
 
 /// The compiled expressions of all outputs of a plan. One per instance of the scan, so it may keep its temporaries.
 /// `nautilus-expr` implements it.
@@ -90,7 +92,7 @@ pub trait Reduction: Send {
     fn take(&mut self, group: u32) -> Option<State>;
     /// Turns a state that it has closed or taken out into a result, together with what it has written out of the same
     /// group. Only owners, the keeper and mergers call this, after everything has been merged.
-    fn finish(&mut self, state: State) -> Result<ResultPart>;
+    fn finish(&mut self, state: State) -> Result<Finished>;
     /// Bytes held now, for telemetry. Asked for after every payload, so it must not look at every group.
     fn state_bytes(&self) -> u64;
     /// See [`Operator::save`].
@@ -148,8 +150,8 @@ pub trait Sink: Debug + Send {
 
 /// Compresses finished parts on any thread. One per instance of the encode stage, so it may reuse its buffer.
 pub trait Encoder: Send {
-    /// Compresses a part and writes it. Drops the lease of the part as soon as its cells are no longer needed. It never
-    /// gets [`ResultData::Tables`], of which the encode stage gives it one table after the other.
+    /// Compresses a part and writes it. Drops the lease of the part as soon as its cells are no longer needed. Of
+    /// [`Finished::Tables`] it gets one table after the other.
     fn encode(&mut self, part: ResultPart) -> Result<Encoded>;
     /// Takes in a part that an encoder of another process has made ([`Sink::encoder_elsewhere`]), and returns what
     /// [`Encoder::encode`] would have returned here: it writes the part and returns [`Encoded::Written`]. The default
@@ -187,7 +189,7 @@ pub enum Payload {
         group: u32,
         pieces: u32,
     },
-    Result(ResultPart),
+    Result(Finished),
     Encoded(Encoded),
 }
 
@@ -195,7 +197,7 @@ impl Payload {
     /// The rows that telemetry counts, without a look at the cells. What a row is changes on the way: a cell that the
     /// filter keeps, then an entry of the array of partial results, whether it holds anything or not, and last a row
     /// of the result, or a cell if the result is an array. Those of a fetched block are 0, because nobody knows them before it
-    /// is decoded, and those of [`ResultData::Tables`], because they are not made yet.
+    /// is decoded, and those of [`Finished::Tables`], because they are not made yet.
     pub fn rows(&self) -> u64 {
         match self {
             Payload::Block(_) | Payload::EndOfPart { .. } => 0,
@@ -218,15 +220,15 @@ impl Payload {
                 let selected = chunk.selected.as_ref().map_or(0, |selected| selected.len() as u64);
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
-            Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
-            Payload::EndOfPart { .. } | Payload::Result(ResultPart { data: ResultData::Tables(_), .. }) => 0,
-            Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
+            Payload::State(state) => state.bytes(),
+            Payload::EndOfPart { .. } | Payload::Result(Finished::Tables { .. }) => 0,
+            Payload::Result(Finished::Part(ResultPart { data: ResultData::Block { columns, .. }, .. })) => {
                 columns.iter().map(of_column).sum()
             }
             Payload::Encoded(Encoded::Written { bytes, .. }) => *bytes,
             Payload::Encoded(Encoded::Rows { bytes, .. }) => bytes.len() as u64,
             Payload::Encoded(Encoded::Files { files, .. }) => files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
-            Payload::Result(ResultPart { data: ResultData::Table(table), .. })
+            Payload::Result(Finished::Part(ResultPart { data: ResultData::Table(table), .. }))
             | Payload::Encoded(Encoded::Table(table)) => table.get_array_memory_size() as u64,
         }
     }
@@ -290,7 +292,7 @@ pub trait Out {
     /// error as [`Out::send`] does, and if the run has no such process.
     fn send_away(&self, process: usize, to: To, output: usize, payload: Payload, lease: Lease) -> Result<()>;
     /// Takes `bytes` that nobody has paid for, for a payload that is sent away: a state before its group closes, whose
-    /// split gets its own bytes back when its ticket is gone, or a part of [`ResultData::Tables`]. The payload may then
+    /// split gets its own bytes back when its ticket is gone, or a part of [`Finished::Tables`]. The payload may then
     /// still wait in line. Never waits: the reader does, until they are given back. After the last split nobody does.
     fn owe(&self, bytes: u64) -> Lease;
     /// Takes over `bytes` of what the reader paid for state, so that they are given back with the lease.

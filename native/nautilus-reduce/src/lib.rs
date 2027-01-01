@@ -34,8 +34,8 @@ use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::take;
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Place, ReductionSpec};
 use nautilus_core::{
-    Column, Error, Lease, Rank, Reduction, Result, ResultData, ResultPart, STRIP_CELLS, Shape, Spill, State, Strip,
-    ValueType, Values,
+    Column, Error, Finished, Lease, Rank, Reduction, Result, ResultData, ResultPart, STRIP_CELLS, Shape, Spill, State,
+    Strip, ValueType, Values,
 };
 
 use kernels::{Kept, Run, Slots};
@@ -268,12 +268,6 @@ impl Layout {
         parts + if self.hashed.is_some() { size_of::<u64>() } else { 0 }
     }
 
-    /// The types of the columns of a state.
-    fn columns(&self) -> Vec<ValueType> {
-        let parts = self.parts.iter().map(|part| part.value_type);
-        parts.chain(self.hashed.map(|_| ValueType::UInt64)).collect()
-    }
-
     fn empty(&self) -> Group {
         if self.hashed.is_some() {
             // Room for all slots from the start: memory that nothing was written to costs nothing, and an array that
@@ -313,15 +307,8 @@ struct Group {
 }
 
 impl Group {
-    /// The columns of its state: the parts, and last the keys.
-    fn into_columns(self) -> Vec<Values<'static>> {
-        let mut columns = self.parts;
-        columns.extend(self.table.map(|table| Values::UInt64(table.into_keys().into())));
-        columns
-    }
-
     fn into_state(self, group: u32, place: Place) -> State {
-        State { group, place, columns: self.into_columns(), lease: Lease::none() }
+        State { group, place, columns: self.parts, keys: self.table.map(Table::into_keys), lease: Lease::none() }
     }
 
     /// How many keys its table has.
@@ -345,10 +332,9 @@ impl Group {
         (0..).zip(table.keys()).for_each(|(slot, &key)| slots[bucket(key, buckets) as usize].push(slot));
         let filled = (0..).zip(&slots).filter(|(_, slots)| !slots.is_empty());
         let states = filled.map(|(bucket, slots): (u32, &Vec<u32>)| {
-            let mut columns: Vec<_> = self.parts.iter().map(|part| kernels::gather(part, slots)).collect();
-            columns
-                .push(Values::UInt64(slots.iter().map(|&slot| table.keys()[slot as usize]).collect::<Vec<_>>().into()));
-            State { group, place: Place::Bucket(bucket), columns, lease: Lease::none() }
+            let columns = self.parts.iter().map(|part| kernels::gather(part, slots)).collect();
+            let keys = slots.iter().map(|&slot| table.keys()[slot as usize]).collect();
+            State { group, place: Place::Bucket(bucket), columns, keys: Some(keys), lease: Lease::none() }
         });
         let states = states.collect();
         self.parts.iter_mut().for_each(kernels::clear);
@@ -553,11 +539,11 @@ impl Fold {
     }
 
     fn check_state(&self, state: &State) -> Result<usize> {
-        let is_hashed = self.layout.hashed.is_some();
-        let slots = if is_hashed { state.columns.last().map_or(0, |keys| keys.len()) } else { self.layout.slots };
+        let has_keys = state.keys.is_some() == self.layout.hashed.is_some();
+        let slots = state.keys.as_ref().map_or(self.layout.slots, Vec::len);
         let types = state.columns.iter().map(|part| (part.value_type(), part.len()));
-        let own = self.layout.columns().into_iter().map(|value_type| (value_type, slots));
-        if state.group as usize >= self.groups.len() || state.place != self.place || !types.eq(own) {
+        let own = self.layout.parts.iter().map(|part| (part.value_type, slots));
+        if state.group as usize >= self.groups.len() || state.place != self.place || !has_keys || !types.eq(own) {
             return Err(Error::internal("a state of another reduction"));
         }
         Ok(state.group as usize)
@@ -583,14 +569,17 @@ impl Fold {
             return Ok(());
         };
         if let Some(of) = self.take_out(group) {
-            self.written.entry(group as u32).or_default().push(spilled::write(of.into_columns(), &*spill)?);
+            self.written
+                .entry(group as u32)
+                .or_default()
+                .push(spilled::write(of.into_state(group as u32, self.place), &*spill)?);
         }
         Ok(())
     }
 
-    /// Adds some rows of a state.
-    fn add(&mut self, group: usize, columns: &[Values<'_>]) -> Result<()> {
-        if let (true, Some(Values::UInt64(keys))) = (self.layout.hashed.is_some(), columns.last()) {
+    /// Adds some rows of a state, with their keys if it has any.
+    fn add(&mut self, group: usize, columns: &[Values<'_>], keys: Option<&[u64]>) -> Result<()> {
+        if let Some(keys) = keys {
             self.make_room(group, keys.len())?;
         }
         let own = self.groups[group].get_or_insert_with(|| {
@@ -598,8 +587,8 @@ impl Fold {
             self.layout.empty()
         });
         let numbered = &mut self.buffers.numbered;
-        let slots = match columns.last() {
-            Some(Values::UInt64(keys)) if self.layout.hashed.is_some() => {
+        let slots = match keys {
+            Some(keys) => {
                 let before = own.found();
                 own.number(keys, None, &self.layout, numbered)?;
                 self.found += (own.found() - before) as u64;
@@ -612,7 +601,7 @@ impl Fold {
                 }
                 Slots::Index(numbered)
             }
-            _ => Slots::Cells(0),
+            None => Slots::Cells(0),
         };
         for (at, ((part, into), from)) in self.layout.parts.iter().zip(&mut own.parts).zip(columns).enumerate() {
             match part.kind {
@@ -629,9 +618,9 @@ impl Fold {
     }
 
     /// The rows of one group: its slots that have any, with their keys.
-    fn table(&self, group: u32, mut parts: Vec<Values<'static>>) -> Result<RecordBatch> {
+    fn table(&self, state: State) -> Result<RecordBatch> {
+        let State { group, columns: parts, keys, .. } = state;
         let schema = self.spec.table_schema().ok_or_else(|| Error::internal("cells are not rows"))?;
-        let keys = if self.layout.hashed.is_some() { parts.pop() } else { None };
         let mut seen = vec![0; parts.first().map_or(0, |part| part.len())];
         for (part, state) in self.layout.parts.iter().zip(&parts) {
             if matches!(part.kind, Kind::Count | Kind::Seen) {
@@ -656,10 +645,8 @@ impl Fold {
                     keys.ok_or_else(|| Error::internal("a range beyond the type of its key"))?.to_arrow(None)
                 }
                 KeyLayout::Hashed { value_type, .. } => match &keys {
-                    Some(Values::UInt64(keys)) => {
-                        take(&kernels::narrow(keys, *value_type).to_arrow(None), &rows, None)?
-                    }
-                    _ => return Err(Error::internal("a state without its keys")),
+                    Some(keys) => take(&kernels::narrow(keys, *value_type).to_arrow(None), &rows, None)?,
+                    None => return Err(Error::internal("a state without its keys")),
                 },
                 KeyLayout::Cell { .. } => return Err(Error::internal("cells are not rows")),
             });
@@ -826,19 +813,19 @@ impl Reduction for Fold {
 
     fn merge(&mut self, state: State) -> Result<()> {
         let group = self.check_state(&state)?;
-        if self.layout.hashed.is_none() {
+        let Some(keys) = state.keys else {
             if self.groups[group].is_none() {
                 self.groups[group] = Some(Group { parts: state.columns, table: None });
                 self.open += 1;
                 return Ok(());
             }
-            return self.add(group, &state.columns);
-        }
+            return self.add(group, &state.columns, None);
+        };
         // In pieces, so that a state of many known keys does not make room for as many new ones.
-        let rows = state.columns.first().map_or(0, |part| part.len());
-        for from in (0..rows).step_by(STRIP_CELLS) {
-            let piece = from..rows.min(from + STRIP_CELLS);
-            self.add(group, &state.columns.iter().map(|column| column.slice(piece.clone())).collect::<Vec<_>>())?;
+        for from in (0..keys.len()).step_by(STRIP_CELLS) {
+            let piece = from..keys.len().min(from + STRIP_CELLS);
+            let columns: Vec<_> = state.columns.iter().map(|column| column.slice(piece.clone())).collect();
+            self.add(group, &columns, Some(&keys[piece]))?;
         }
         Ok(())
     }
@@ -862,24 +849,29 @@ impl Reduction for Fold {
         Some(of.into_state(group, self.place))
     }
 
-    fn finish(&mut self, state: State) -> Result<ResultPart> {
+    fn finish(&mut self, mut state: State) -> Result<Finished> {
         self.check_state(&state)?;
         let data = match (self.place, self.layout.block, self.written.remove(&state.group), &self.spill) {
             (Place::Block(block), Some(shape), ..) => {
                 ResultData::Block { group: state.group, block, shape, columns: self.results(state.columns)? }
             }
             (.., Some(mut objects), Some(spill)) => {
-                objects.push(spilled::write(state.columns, &**spill)?);
+                let (group, lease) = (state.group, std::mem::replace(&mut state.lease, Lease::none()));
+                objects.push(spilled::write(state, &**spill)?);
                 let mut layout = Layout::new(&self.spec, self.place)?;
                 // The other half of what was paid is for the table that is made of them. `fold` needs room for the keys
                 // that it has and for a strip of new ones, which is all of the smallest bucket.
                 layout.slots = (layout.slots / 2).max(2 * STRIP_CELLS);
                 let fold = Fold::new(self.spec.clone(), self.place, layout, self.closes.clone(), None);
-                ResultData::Tables(Box::new(Merging::new(fold, state.group, objects, spill.clone())))
+                let tables = Box::new(Merging::new(fold, group, objects, spill.clone()));
+                return Ok(Finished::Tables { tables, lease });
             }
-            _ => ResultData::Table(self.table(state.group, state.columns)?),
+            _ => {
+                let lease = std::mem::replace(&mut state.lease, Lease::none());
+                return Ok(Finished::Part(ResultPart { data: ResultData::Table(self.table(state)?), lease }));
+            }
         };
-        Ok(ResultPart { data, lease: state.lease })
+        Ok(Finished::Part(ResultPart { data, lease: state.lease }))
     }
 
     fn state_bytes(&self) -> u64 {
@@ -1029,8 +1021,7 @@ mod tests {
                 fold(&mut *scan, Values::Int64(vec![first; 4].into()), keys, [1, 1, 0, 1]).unwrap();
                 assert!(scan.state_bytes() <= most / 2);
                 let states = scan.overflow();
-                let bytes = |state: &State| state.columns.iter().map(|part| part.as_bytes().len() as u64).sum::<u64>();
-                sent += states.iter().map(bytes).sum::<u64>();
+                sent += states.iter().map(State::bytes).sum::<u64>();
                 overflows += !states.is_empty() as usize;
                 states.into_iter().for_each(&mut merge);
             }
@@ -1047,15 +1038,15 @@ mod tests {
                         let column = |at: usize| table.column(at).as_primitive::<Int64Type>().values().to_vec();
                         rows.extend(column(0).into_iter().zip(column(1)));
                     };
-                    match keeper.finish(state).unwrap().data {
-                        ResultData::Table(table) => add(table),
-                        ResultData::Tables(mut tables) => {
+                    match keeper.finish(state).unwrap() {
+                        Finished::Part(ResultPart { data: ResultData::Table(table), .. }) => add(table),
+                        Finished::Tables { mut tables, .. } => {
                             while let Some(table) = tables.next().unwrap() {
                                 assert!(table.num_rows() > 0 && table.num_rows() <= 2048.max(room as usize / 2));
                                 add(table);
                             }
                         }
-                        ResultData::Block { .. } => panic!("no table"),
+                        Finished::Part(_) => panic!("no table"),
                     }
                 }
             }
@@ -1098,7 +1089,7 @@ mod tests {
         assert_eq!(keeper.merge(part()).unwrap_err().kind, ErrorKind::Internal);
         let mut keeper = build(&spec, Place::Bucket(own), vec![1].into(), None).unwrap();
         let mut state = part();
-        state.columns.pop();
+        state.keys = None;
         assert_eq!(keeper.merge(state).unwrap_err().kind, ErrorKind::Internal);
         keeper.merge(part()).unwrap();
     }

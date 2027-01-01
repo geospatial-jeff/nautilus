@@ -16,7 +16,7 @@ use nautilus_cache::Cache;
 use nautilus_core::physical::{HeldBy, Labels, PhysicalPlan, Place};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::{
-    Account, Error, FetchedBlock, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
+    Account, Error, FetchedBlock, Finished, Lease, Out, Payload, Rank, Reduction, Result, Split, Stage, To, ValueType,
 };
 use nautilus_engine::planner;
 use nautilus_store::Store;
@@ -136,7 +136,8 @@ fn by_loop(plan: PhysicalPlan, fetched: Fetched) -> (f64, Tables) {
                 for (places, (encoder, sink)) in reductions.iter_mut().zip(&mut sinks) {
                     for reduction in places {
                         for state in reduction.close(mark)? {
-                            sink.add(encoder.encode(reduction.finish(state)?)?)?;
+                            let Finished::Part(part) = reduction.finish(state)? else { unreachable!("nothing spills") };
+                            sink.add(encoder.encode(part)?)?;
                         }
                     }
                 }

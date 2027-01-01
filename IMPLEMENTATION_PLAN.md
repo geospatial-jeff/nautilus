@@ -216,16 +216,12 @@ The owner has asked for this as soon as possible. Much of the code checks for wh
 it: about 100 places return `Error::internal`, 17 of them in `nautilus-reduce/src/lib.rs` alone. Change the type, and the
 checks go. In this order:
 
-1. **`State` keeps its keys as the last of its columns.** A field of their own removes "a state without its keys" and the
-   like from `nautilus-reduce`.
-2. **An encoder is handed a `ResultData`, which can be `Tables`.** No encoder can take one, so each refuses it. Give
-   encoders a type without it.
-3. **`Encoded` is one type for what is sent and for what is written,** so `store` and `add` of each sink refuse the
+1. **`Encoded` is one type for what is sent and for what is written,** so `store` and `add` of each sink refuse the
    forms that are not theirs.
-4. **A hashed key has an `Option` of a table** in each group, and `Layout` has one of its buckets. One enum for the two
+2. **A hashed key has an `Option` of a table** in each group, and `Layout` has one of its buckets. One enum for the two
    kinds of layout replaces both.
-5. **`run_with_daemons` takes eight arguments** and silences the lint. They are one struct.
-6. **`nautilus-store/src/lib.rs` has 1,860 lines.** Divide it by what it does.
+3. **`run_with_daemons` takes eight arguments** and silences the lint. They are one struct.
+4. **`nautilus-store/src/lib.rs` has 1,860 lines.** Divide it by what it does.
 
 Checks of what comes from a file, a user or another process stay.
 

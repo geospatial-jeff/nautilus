@@ -271,7 +271,6 @@ impl World {
                         }
                     }
                 }
-                ResultData::Tables(_) => panic!("everything fits into memory"),
             }
         }
         found
@@ -331,7 +330,6 @@ fn check(seed: u64, instances: usize, kind: Kind, missing: bool, processes: usiz
             match part {
                 ResultData::Table(table) => assert_eq!(Some(table.schema()), schemas[at], "{name}"),
                 ResultData::Block { .. } => assert!(schemas[at].is_none(), "{name}"),
-                ResultData::Tables(_) => panic!("everything fits into memory"),
             }
         }
     }

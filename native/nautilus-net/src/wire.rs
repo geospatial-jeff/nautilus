@@ -372,7 +372,7 @@ impl Body {
         match self {
             Body::None => 0,
             Body::Bytes(bytes) => bytes.len() as u64,
-            Body::State(state) => state.columns.iter().map(|column| column.bytes()).sum(),
+            Body::State(state) => state.bytes(),
             Body::Files(files) => files.iter().map(|file| file.len() as u64).sum(),
         }
     }
@@ -428,7 +428,7 @@ impl Frame {
         }
         head.len(output);
         let body = match payload {
-            Payload::State(state) => {
+            Payload::State(mut state) => {
                 head.u8(STATE);
                 head.u32(state.group);
                 let (code, number) = match state.place {
@@ -438,6 +438,10 @@ impl Frame {
                 };
                 head.u8(code);
                 head.u32(number);
+                // On the wire the keys are one more column.
+                let keys = state.keys.take();
+                head.u8(keys.is_some() as u8);
+                state.columns.extend(keys.map(|keys| Values::UInt64(keys.into())));
                 head.len(state.columns.len());
                 for column in &state.columns {
                     head.u8(type_code(column.value_type()));
@@ -509,6 +513,8 @@ enum What {
     State {
         group: u32,
         place: Place,
+        /// Whether the last column has the keys.
+        has_keys: bool,
         columns: Vec<(ValueType, usize)>,
     },
     EndOfPart {
@@ -549,13 +555,17 @@ impl Arriving {
                     (2, bucket) => Place::Bucket(bucket),
                     (code, _) => return Err(Error::internal(format!("no place of a state has the code {code}"))),
                 };
+                let has_keys = head.u8()? != 0;
                 let mut columns = vec![];
                 for _ in 0..head.u64()? {
                     let (value_type, cells) = (type_of(head.u8()?)?, head.len()?);
                     add((cells as u64).checked_mul(value_type.size() as u64));
                     columns.push((value_type, cells));
                 }
-                What::State { group, place, columns }
+                if has_keys && columns.last().is_none_or(|(value_type, _)| *value_type != ValueType::UInt64) {
+                    return Err(Error::internal("a state on the wire without the keys that it names"));
+                }
+                What::State { group, place, has_keys, columns }
             }
             END_OF_PART => What::EndOfPart { group: head.u32()?, pieces: head.u32()? },
             FILES => {
@@ -590,14 +600,18 @@ impl Arriving {
     /// their only copy on this side.
     pub(crate) async fn read<R: AsyncRead + Unpin>(self, reader: &mut R, body: u64) -> io::Result<Arrived> {
         let body = match self.what {
-            What::State { group, place, columns } => {
+            What::State { group, place, has_keys, columns } => {
                 let mut cells = Vec::with_capacity(columns.len());
                 for (value_type, len) in columns {
                     let mut column = Values::zeros(value_type, len);
                     reader.read_exact(column.as_bytes_mut()).await?;
                     cells.push(column);
                 }
-                Unchecked::State(State { group, place, columns: cells, lease: Lease::none() })
+                let keys = match cells.pop_if(|_| has_keys) {
+                    Some(Values::UInt64(keys)) => Some(keys.into_owned()),
+                    _ => None,
+                };
+                Unchecked::State(State { group, place, columns: cells, keys, lease: Lease::none() })
             }
             What::EndOfPart { group, pieces } => Unchecked::Whole(Payload::EndOfPart { group, pieces }),
             What::Files { name, cells, files } => {
@@ -805,7 +819,8 @@ mod tests {
             f64::values(vec![f64::NAN, 1e-300, f64::MAX]),
         ];
         let sent: Vec<_> = columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
-        let state = State { group: 9, place: Place::Block(4), columns, lease: Lease::none() };
+        let state =
+            State { group: 9, place: Place::Block(4), columns, keys: Some(vec![7, u64::MAX]), lease: Lease::none() };
         let to = To::Instance { stage: 2, instance: 5 };
         let (got_to, output, payload) = cross(to, 3, Payload::State(state));
         assert_eq!((got_to, output), (to, 3));
@@ -813,12 +828,12 @@ mod tests {
         assert_eq!((state.group, state.place, state.lease.bytes()), (9, Place::Block(4), 0));
         let got: Vec<_> =
             state.columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
-        assert_eq!(got, sent);
+        assert_eq!((got, state.keys), (sent, Some(vec![7, u64::MAX])));
     }
 
     #[test]
     fn a_state_of_all_blocks_and_one_without_columns_cross() {
-        let state = State { group: 0, place: Place::Whole, columns: vec![], lease: Lease::none() };
+        let state = State { group: 0, place: Place::Whole, columns: vec![], keys: None, lease: Lease::none() };
         let (to, _, payload) = cross(To::Any { stage: 3 }, 0, Payload::State(state));
         assert_eq!(to, To::Any { stage: 3 });
         let Payload::State(state) = payload else { panic!("{payload:?} is no state") };
@@ -878,13 +893,18 @@ mod tests {
 
     #[test]
     fn a_bool_that_is_neither_0_nor_1_is_refused() {
-        let state =
-            State { group: 0, place: Place::Whole, columns: vec![u8::values(vec![0, 2])], lease: Lease::none() };
+        let state = State {
+            group: 0,
+            place: Place::Whole,
+            columns: vec![u8::values(vec![0, 2])],
+            keys: None,
+            lease: Lease::none(),
+        };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let mut bytes = frame.parts().concat();
-        // The code of the column's type follows the receiver, the output, the kind, the group, the block and the
-        // number of columns.
-        let code = HEADER + 17 + 8 + 1 + 4 + 5 + 8;
+        // The code of the column's type follows the receiver, the output, the kind, the group, the block, whether
+        // there are keys, and the number of columns.
+        let code = HEADER + 17 + 8 + 1 + 4 + 5 + 1 + 8;
         assert_eq!(bytes[code], type_code(ValueType::UInt8));
         bytes[code] = type_code(ValueType::Bool);
         let refused = block_on(async {
@@ -899,8 +919,13 @@ mod tests {
 
     #[test]
     fn a_head_that_does_not_fit_its_body_is_an_error_and_no_panic() {
-        let state =
-            State { group: 1, place: Place::Whole, columns: vec![u16::values(vec![1, 2, 3])], lease: Lease::none() };
+        let state = State {
+            group: 1,
+            place: Place::Whole,
+            columns: vec![u16::values(vec![1, 2, 3])],
+            keys: None,
+            lease: Lease::none(),
+        };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let bytes = frame.parts().concat();
         let header = Header::decode(bytes[..HEADER].try_into().unwrap()).unwrap();

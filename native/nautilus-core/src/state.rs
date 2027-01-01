@@ -64,8 +64,42 @@ pub struct State {
     /// Private to the reduction: only one built from the same
     /// [`ReductionSpec`](crate::physical::ReductionSpec) and place may read them.
     pub columns: Vec<Values<'static>>,
+    /// The key of every row of the columns, if the reduction groups by a hashed key.
+    pub keys: Option<Vec<u64>>,
     /// What was paid for it.
     pub lease: Lease,
+}
+
+impl State {
+    /// The bytes that its columns and keys take.
+    pub fn bytes(&self) -> u64 {
+        let keys = self.keys.as_ref().map_or(0, |keys| size_of_val(&keys[..]) as u64);
+        keys + self.columns.iter().map(|column| column.bytes()).sum::<u64>()
+    }
+}
+
+/// What a reduction makes of a state.
+#[derive(Debug)]
+pub enum Finished {
+    /// The result of the group.
+    Part(ResultPart),
+    /// A table that is made a part at a time, because its state does not fit into memory.
+    Tables {
+        /// Makes the parts.
+        tables: Box<dyn Tables>,
+        /// What was paid for each of them in turn.
+        lease: Lease,
+    },
+}
+
+impl Finished {
+    /// Its rows, or its cells if it is an array. `None` if they are not made yet.
+    pub fn rows(&self) -> Option<u64> {
+        match self {
+            Finished::Part(part) => Some(part.rows()),
+            Finished::Tables { .. } => None,
+        }
+    }
 }
 
 /// A finished part of a result: a mean is a mean.
@@ -78,31 +112,27 @@ pub struct ResultPart {
 }
 
 impl ResultPart {
-    /// Its rows, or its cells if it is an array. `None` if they are not made yet.
-    pub fn rows(&self) -> Option<u64> {
+    /// Its rows, or its cells if it is an array.
+    pub fn rows(&self) -> u64 {
         match &self.data {
-            ResultData::Table(table) => Some(table.num_rows() as u64),
-            ResultData::Block { shape, .. } => Some(shape.cells() as u64),
-            ResultData::Tables(_) => None,
+            ResultData::Table(table) => table.num_rows() as u64,
+            ResultData::Block { shape, .. } => shape.cells() as u64,
         }
     }
 }
 
-/// Makes the parts of a table, in [`ResultData::Tables`].
+/// Makes the parts of a table, in [`Finished::Tables`].
 pub trait Tables: Debug + Send {
     /// The next part, of the form of [`ResultData::Table`], and `None` after the last. It reads from a
     /// [`Spill`](crate::Spill) and merges, so it takes as long as a split.
     fn next(&mut self) -> Result<Option<RecordBatch>>;
 }
 
-/// The forms a result has, which follow from the keys that vary within a split and from the memory for them.
+/// The forms a result has, which follow from the keys that vary within a split.
 #[derive(Debug)]
 pub enum ResultData {
     /// Keys as columns, those of the group first, then one column per aggregate. Groups without rows are absent.
     Table(RecordBatch),
-    /// A table that is made a part at a time, because its state does not fit into memory. The lease of the part is for
-    /// each of them in turn.
-    Tables(Box<dyn Tables>),
     /// One value per cell of a block and per aggregate. A cell without rows is missing, and its count is 0.
     Block {
         /// The number of the group.

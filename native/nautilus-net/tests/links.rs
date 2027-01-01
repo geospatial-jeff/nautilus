@@ -41,7 +41,7 @@ type Tables = Vec<Option<RecordBatch>>;
 /// A part: the process that made it, and its cells.
 fn part(process: usize, group: u32, cells: Vec<u64>, lease: Lease) -> Payload {
     let columns = vec![u64::values(vec![process as u64]), u64::values(cells)];
-    Payload::State(State { group, place: Place::Whole, columns, lease })
+    Payload::State(State { group, place: Place::Whole, columns, keys: None, lease })
 }
 
 /// The group of a part, the process that made it, and its cells.

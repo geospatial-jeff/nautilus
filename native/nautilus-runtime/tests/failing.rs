@@ -311,6 +311,7 @@ fn an_operator_cannot_send_after_the_run_has_failed() {
                 group: 0,
                 place: Place::Whole,
                 columns: vec![],
+                keys: None,
                 lease: nautilus_core::Lease::none(),
             };
             out.send(To::Instance { stage: 1, instance: 0 }, 0, Payload::State(state))?;

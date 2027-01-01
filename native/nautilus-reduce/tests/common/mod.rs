@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Int32Array, StringArray};
 use nautilus_core::physical::{Aggregate, Function, KeyLayout, Labels, NEVER, Place, ReductionSpec};
 use nautilus_core::{
-    Axis, BlockGrid, Chunk, Column, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, Spill, Strip,
-    ValueType, Values, each_type,
+    Axis, BlockGrid, Chunk, Column, Finished, Lease, Rank, Reduction, Result, ResultData, ResultPart, Shape, Spill,
+    Strip, ValueType, Values, each_type,
 };
 use nautilus_reduce::{build, result_type};
 
@@ -219,7 +219,7 @@ impl Case {
                     let group = (mark - 1) as u32;
                     if let Some(state) = by_number.take(group) {
                         assert_eq!((state.group, state.lease.bytes()), (group, 0));
-                        results.push(by_number.finish(state)?);
+                        results.push(part(by_number.finish(state)?));
                     }
                     assert!(by_number.take(group).is_none() && by_number.state_bytes() == 0);
                     continue;
@@ -231,7 +231,7 @@ impl Case {
                 }
                 for state in last.close(mark)? {
                     assert_eq!(state.group as Rank, mark - 1);
-                    results.push(last.finish(state)?);
+                    results.push(part(last.finish(state)?));
                 }
             }
             assert!(instances.iter().chain([&last]).all(|instance| instance.state_bytes() == 0));
@@ -272,10 +272,12 @@ impl Case {
             for keeper in &mut keepers {
                 for state in keeper.close(mark)? {
                     assert_eq!(state.group as Rank, mark - 1);
-                    let part = keeper.finish(state)?;
-                    let ResultData::Tables(mut tables) = part.data else {
-                        results.push(part);
-                        continue;
+                    let mut tables = match keeper.finish(state)? {
+                        Finished::Part(part) => {
+                            results.push(part);
+                            continue;
+                        }
+                        Finished::Tables { tables, .. } => tables,
                     };
                     while let Some(table) = tables.next()? {
                         results.push(ResultPart { data: ResultData::Table(table), lease: Lease::none() });
@@ -286,6 +288,12 @@ impl Case {
         assert!(scan.iter().chain(&keepers).all(|instance| instance.state_bytes() == 0));
         Ok(results)
     }
+}
+
+/// What is finished of a state that was not written out.
+fn part(finished: Finished) -> ResultPart {
+    let Finished::Part(part) = finished else { panic!("nothing was written out") };
+    part
 }
 
 fn is_float(value_type: ValueType) -> bool {
