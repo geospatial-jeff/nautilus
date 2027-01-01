@@ -92,7 +92,7 @@ pub fn splits(source: &dyn Source, wanted: &Wanted) -> Result<Vec<Split>> {
 /// Fetches and decodes all splits and puts the cells where they belong. Checks on the way what a decoder promises:
 /// every cell once, no mask for a column whose schema has none, and no read larger than was paid for.
 pub fn read_all(source: &dyn Source, disk: &dyn Fetch, columns: &[String]) -> Result<Vec<Whole>> {
-    let wanted = Wanted { columns: columns.to_vec() };
+    let wanted = Wanted { columns: columns.to_vec(), extra: vec![] };
     let window = source.grid().window();
     let cells = window.iter().product::<u64>() as usize;
     let schema: Vec<_> = columns.iter().map(|name| source.schema().column(name).unwrap()).collect();

@@ -148,7 +148,7 @@ impl Choices<'_> {
             Column { values: cells(*of, stored, seed), valid, repeat }
         });
         let columns = columns.collect();
-        Chunk { item: 0, block: 0, offset: Shape::zeros(shape.len()), shape, selected: None, columns }
+        Chunk { item: 0, block: 0, offset: Shape::zeros(shape.len()), shape, selected: None, columns, extra: vec![] }
     }
 }
 

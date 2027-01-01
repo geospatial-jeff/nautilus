@@ -54,6 +54,7 @@ impl Rows {
                 fold("sum", Function::Sum, Some(0), ValueType::Float64),
             ],
             grid: Arc::new(grid),
+            drop_nulls: true,
         };
         Rows { source, splits, spec: Arc::new(spec) }
     }
@@ -67,9 +68,10 @@ impl Rows {
     fn try_stages(&self, splits: &[Split], sink: Box<dyn Sink>, share: Option<&Share>) -> Result<Vec<Stage>> {
         let held = HeldBy::Scan { closes: closes(splits, &self.spec.group_of_item, self.spec.groups, |_| true) };
         let columns = OutputColumns { filter: None, columns: vec![Expr::column("value")] };
-        let output = PhysicalOutput { name: "sums".into(), columns, reduction: self.spec.clone(), held, sink };
+        let output =
+            PhysicalOutput { name: "sums".into(), columns, reduction: self.spec.clone(), held, post: None, sink };
         let source: Arc<dyn Source> = Arc::new(self.source.clone());
-        let wanted = Wanted { columns: ["value"].map(String::from).into() };
+        let wanted = Wanted { columns: ["value"].map(String::from).into(), extra: vec![] };
         nautilus_operators::stages(&source, &wanted, vec![output], 1, splits.len(), share)
     }
 

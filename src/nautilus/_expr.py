@@ -18,29 +18,28 @@ from typing import Any, Literal, NoReturn
 
 type Number = bool | int | float
 type Document = dict[str, Any]
-Function = Literal["sum", "count", "min", "max", "mean"]
+Function = Literal[
+    "sum", "count", "min", "max", "mean", "var", "var_pop", "std", "std_pop", "any", "all"
+]
 
 _INTEGERS = ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")
+_UNSIGNED = ("uint8", "uint16", "uint32", "uint64")
 _FLOATS = ("float32", "float64")
 #: What a cell can hold, named as in numpy (``nautilus_core::ValueType``).
 VALUE_TYPES = ("bool", *_INTEGERS, *_FLOATS)
-_ARITHMETIC = ("add", "subtract", "multiply", "divide")
+_ARITHMETIC = ("add", "subtract", "multiply", "divide", "remainder", "power")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Expr:
-    """A value per cell. ``col`` makes one; operators and methods make others from it.
+    """A value per cell. ``col`` or ``lit`` makes one; operators and methods make others from it.
 
-    ``+ - * /``, the comparisons, ``&``, ``|`` and ``~`` compute what numpy computes cell by cell, with these rules:
+    ``+ - * / % **``, unary ``-``, ``abs``, ``sqrt``, ``log``, comparisons, ``&``, ``|``, ``~``,
+    ``is_null``, ``is_not_null``, ``fill_null``, ``between``, ``is_in``, and ``when(...).then(...).otherwise(...)``
+    compute cell by cell with safe numeric promotion (compatible integer and float types promote automatically;
+    ``bool`` never auto-promotes to numbers).
 
-    - Two operands must have the same type. Nothing is converted unless ``cast`` says so. A number takes the type of
-      the other operand, so ``col("a") * 0.5`` needs ``a`` to be a float. Only a comparison takes any number.
-    - ``/`` of integers gives float64. The other operations on integers wrap around where the type ends.
-    - A missing operand gives a missing result, except that ``&`` and ``|`` are decided by one operand where they can
-      be: false ``&`` missing is false. NaN is a value like any other.
-
-    Write ``&``, ``|`` and ``~`` and not ``and``, ``or`` and ``not``, with each comparison in parentheses. There are no
-    other operators or functions, not even ``-a``, ``a ** 2`` and ``abs(a)``; write ``0 - a`` and ``a * a``.
+    Write ``&``, ``|`` and ``~`` and not ``and``, ``or`` and ``not``, with each comparison in parentheses.
     """
 
     document: Document
@@ -71,6 +70,24 @@ class Expr:
 
     def __rtruediv__(self, other: Number) -> Expr:
         return _binary("divide", other, self)
+
+    def __mod__(self, other: Expr | Number) -> Expr:
+        return _binary("remainder", self, other)
+
+    def __rmod__(self, other: Number) -> Expr:
+        return _binary("remainder", other, self)
+
+    def __pow__(self, other: Expr | Number) -> Expr:
+        return _binary("power", self, other)
+
+    def __rpow__(self, other: Number) -> Expr:
+        return _binary("power", other, self)
+
+    def __neg__(self) -> Expr:
+        return _unary("neg", self)
+
+    def __abs__(self) -> Expr:
+        return _unary("abs", self)
 
     def __eq__(self, other: Expr | Number) -> Expr:  # type: ignore[override]
         return _binary("equal", self, other)
@@ -112,6 +129,34 @@ class Expr:
             " (0 < a) & (a < 5) in place of 0 < a < 5"
         )
 
+    def abs(self) -> Expr:
+        """Absolute value."""
+        return _unary("abs", self)
+
+    def sqrt(self) -> Expr:
+        """Square root (integers promote to float64)."""
+        return _unary("sqrt", self)
+
+    def log(self) -> Expr:
+        """Natural logarithm (integers promote to float64)."""
+        return _unary("ln", self)
+
+    def is_null(self) -> Expr:
+        """Whether each cell is missing (always non-null bool)."""
+        return _unary("is_null", self)
+
+    def is_not_null(self) -> Expr:
+        """Whether each cell is present (always non-null bool)."""
+        return _unary("is_not_null", self)
+
+    def fill_null(self, value: Expr | Number) -> Expr:
+        """Replace missing cells with ``value``."""
+        return when(self.is_not_null()).then(self).otherwise(value)
+
+    def between(self, low: Expr | Number, high: Expr | Number) -> Expr:
+        """Whether ``low <= self <= high`` (inclusive on both ends)."""
+        return (self >= low) & (self <= high)
+
     def is_in(self, values: Iterable[Number]) -> Expr:
         """Whether the value is one of these numbers; missing if the value is."""
         return Expr(
@@ -149,6 +194,69 @@ class Expr:
         """The mean of the values that are not missing, as float64."""
         return Aggregate("mean", self)
 
+    def var(self, *, ddof: int = 1) -> Aggregate:
+        """Variance as float64 (``ddof=1`` sample variance by default; ``ddof=0`` for population variance)."""
+        if ddof not in (0, 1):
+            raise ValueError(f"var: ddof must be 0 or 1, not {ddof}")
+        return Aggregate("var" if ddof == 1 else "var_pop", self)
+
+    def std(self, *, ddof: int = 1) -> Aggregate:
+        """Standard deviation as float64 (``ddof=1`` sample std by default; ``ddof=0`` for population std)."""
+        if ddof not in (0, 1):
+            raise ValueError(f"std: ddof must be 0 or 1, not {ddof}")
+        return Aggregate("std" if ddof == 1 else "std_pop", self)
+
+    def any(self) -> Aggregate:
+        """Logical OR over non-missing booleans."""
+        return Aggregate("any", self)
+
+    def all(self) -> Aggregate:
+        """Logical AND over non-missing booleans."""
+        return Aggregate("all", self)
+
+
+@dataclasses.dataclass(frozen=True)
+class When:
+    """Intermediate conditional builder from ``when(condition)``."""
+
+    condition: Expr
+
+    def then(self, value: Expr | Number) -> Then:
+        """Value to select where ``condition`` is true (and not missing)."""
+        return Then(self.condition, _as_expr(value))
+
+
+@dataclasses.dataclass(frozen=True)
+class Then:
+    """Intermediate conditional builder from ``when(condition).then(value)``."""
+
+    condition: Expr
+    then_value: Expr
+
+    def otherwise(self, value: Expr | Number) -> Expr:
+        """Value to select where ``condition`` is false or missing."""
+        return Expr(
+            {
+                "when": {
+                    "condition": self.condition.document,
+                    "then": self.then_value.document,
+                    "otherwise": _as_expr(value).document,
+                }
+            }
+        )
+
+
+def when(condition: Expr) -> When:
+    """Build a conditional expression: ``when(cond).then(a).otherwise(b)``."""
+    if not isinstance(condition, Expr):
+        raise TypeError(f"when expects a boolean Expr, not {condition!r}")
+    return When(condition)
+
+
+def lit(value: Number) -> Expr:
+    """A constant scalar expression (bool, int, or float)."""
+    return Expr({"literal": literal(value)})
+
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Aggregate:
@@ -179,13 +287,7 @@ class Aggregate:
 
 
 def col(name: str) -> Expr:
-    """The column of this name.
-
-    An expression computes with columns that have a value per cell: those of a Parquet file, the arrays of a Zarr group
-    and the bands of images. A dimension, a coordinate such as ``latitude``, a raster, and a column of
-    ``ImageSource.items()`` can only be keys of ``group_by``. In ``select``, ``new=col("old")`` renames them too; any other
-    use raises ``ValueError`` for a raster, and for the others ``NotImplementedError`` when the plan is run.
-    """
+    """The column of this name."""
     if not isinstance(name, str):
         raise TypeError(f"col takes the name of a column, not {name!r}")
     return Expr({"column": name})
@@ -194,6 +296,37 @@ def col(name: str) -> Expr:
 def count() -> Aggregate:
     """The number of rows of a group, as int64. Rows in which other columns are missing count too."""
     return Aggregate("count", None)
+
+
+def promote(a: str, b: str) -> str | None:
+    """Safe common numeric type matching ``nautilus_expr::compile::promote``."""
+    if a == b:
+        return a
+    if a == "bool" or b == "bool":
+        return None
+    if a in _FLOATS and b not in _FLOATS:
+        a, b = b, a
+    if b == "float64":
+        return "float64"
+    if b == "float32":
+        if a in ("int8", "int16", "uint8", "uint16"):
+            return "float32"
+        return "float64"
+    signed = ("int8", "int16", "int32", "int64")
+    if a in signed and b in signed:
+        return signed[max(signed.index(a), signed.index(b))]
+    if a in _UNSIGNED and b in _UNSIGNED:
+        return _UNSIGNED[max(_UNSIGNED.index(a), _UNSIGNED.index(b))]
+    if a in signed and b in _UNSIGNED:
+        a, b = b, a
+    # a is unsigned, b is signed
+    if a == "uint8":
+        return "int16" if b in ("int8", "int16") else b
+    if a == "uint16":
+        return "int32" if b in ("int8", "int16", "int32") else "int64"
+    if a == "uint32":
+        return "int64"
+    return None
 
 
 def type_of(document: Document, column: Callable[[str], str | None]) -> str | None:
@@ -208,15 +341,23 @@ def type_of(document: Document, column: Callable[[str], str | None]) -> str | No
         if found is not None and found not in VALUE_TYPES:
             raise ValueError(f"{part} is {found}; an expression computes with numbers and bools")
         return found
+    if kind == "literal":
+        if isinstance(part, bool):
+            return "bool"
+        return "int64" if isinstance(part, int) else "float64"
     if kind == "cast":
         type_of(part["value"], column)
         return str(part["to"])
+    if kind == "unary":
+        return _type_of_unary(part, column)
     if kind == "not":
         _must_be_bool("~", type_of(part, column))
         return "bool"
     if kind == "is_in":
         type_of(part["value"], column)
         return "bool"
+    if kind == "when":
+        return _type_of_when(part, column)
     if kind == "binary":
         return _type_of_binary(part, column)
     raise AssertionError(f"no expression has the form {kind}")
@@ -227,18 +368,93 @@ def columns_of(document: Document) -> Iterator[str]:
     [(kind, part)] = document.items()
     if kind == "column":
         yield part
-    elif kind in ("cast", "is_in"):
+    elif kind == "literal":
+        return
+    elif kind in ("cast", "is_in", "unary"):
         yield from columns_of(part["value"])
     elif kind == "not":
         yield from columns_of(part)
+    elif kind == "when":
+        yield from columns_of(part["condition"])
+        yield from columns_of(part["then"])
+        yield from columns_of(part["otherwise"])
     elif kind == "binary":
         yield from columns_of(part["left"])
         yield from columns_of(part["right"])
 
 
+def _type_of_unary(part: Document, column: Callable[[str], str | None]) -> str | None:
+    op = part["op"]
+    found = type_of(part["value"], column)
+    if op in ("is_null", "is_not_null"):
+        return "bool"
+    if found is None:
+        return None
+    if op == "neg":
+        if found == "bool" or found in _UNSIGNED:
+            raise ValueError(f"neg of {found}; cast to a signed type")
+        return found
+    if op == "abs":
+        if found == "bool":
+            raise ValueError("abs of bool; it needs numbers")
+        return found
+    if op in ("sqrt", "ln"):
+        if found == "bool":
+            raise ValueError(f"{'sqrt' if op == 'sqrt' else 'log'} of bool; it needs numbers")
+        return "float64" if found in _INTEGERS else found
+    raise AssertionError(f"unknown unary op {op}")
+
+
+def _type_of_when(part: Document, column: Callable[[str], str | None]) -> str | None:
+    _must_be_bool("when", type_of(part["condition"], column))
+    sides = (part["then"], part["otherwise"])
+    return _common_branch_type("when", sides, column)
+
+
+def _common_branch_type(
+    op: str, sides: tuple[Document, Document], column: Callable[[str], str | None]
+) -> str | None:
+    literals = [side["literal"] for side in sides if "literal" in side]
+    types = [type_of(side, column) for side in sides if "literal" not in side]
+    known = [found for found in types if found is not None]
+    if len(known) == 2:
+        merged = promote(known[0], known[1])
+        if merged is None:
+            raise ValueError(f"{op} of {known[0]} and {known[1]}; cast one of them")
+        return merged
+    if len(known) == 1:
+        found = known[0]
+        for value in literals:
+            if isinstance(value, bool) != (found == "bool"):
+                raise ValueError(f"{op} of {found} and {value}")
+            if isinstance(value, float) or isinstance(value, str):
+                if found in _INTEGERS:
+                    return "float64"
+            elif found in _INTEGERS and not _holds(found, value):
+                raise ValueError(
+                    f"{op} of {found} and {value}, which {found} cannot hold; cast first"
+                )
+        return found
+    if len(literals) == 2:
+        t0 = (
+            "bool"
+            if isinstance(literals[0], bool)
+            else ("int64" if isinstance(literals[0], int) else "float64")
+        )
+        t1 = (
+            "bool"
+            if isinstance(literals[1], bool)
+            else ("int64" if isinstance(literals[1], int) else "float64")
+        )
+        merged = promote(t0, t1)
+        if merged is None:
+            raise ValueError(f"{op} of {t0} and {t1}; cast one of them")
+        return merged
+    return None
+
+
 def _type_of_binary(part: Document, column: Callable[[str], str | None]) -> str | None:
     op, sides = part["op"], (part["left"], part["right"])
-    # One side is always an expression: `col` is the only beginning.
     literals = [side["literal"] for side in sides if "literal" in side]
     types = [type_of(side, column) for side in sides if "literal" not in side]
     known = [found for found in types if found is not None]
@@ -246,31 +462,45 @@ def _type_of_binary(part: Document, column: Callable[[str], str | None]) -> str 
         for found in (*known, *("bool" if isinstance(n, bool) else "a number" for n in literals)):
             _must_be_bool("&" if op == "and" else "|", found)
         return "bool"
-    if len(set(known)) > 1:
-        raise ValueError(f"{op} of {known[0]} and {known[1]}; cast one of them")
-    if not known:
+    if len(known) == 2:
+        merged = promote(known[0], known[1])
+        if merged is None:
+            raise ValueError(f"{op} of {known[0]} and {known[1]}; cast one of them")
+        found = merged
+    elif len(known) == 1:
+        found = known[0]
+        for value in literals:
+            if isinstance(value, bool) != (found == "bool"):
+                raise ValueError(f"{op} of {found} and {value}")
+            if op in ("add", "subtract", "multiply", "remainder"):
+                if isinstance(value, float) or isinstance(value, str):
+                    if found in _INTEGERS:
+                        found = "float64"
+                elif not _holds(found, value):
+                    raise ValueError(
+                        f"{op} of {found} and {value}, which {found} cannot hold; cast first"
+                    )
+    else:
         return "bool" if op not in _ARITHMETIC else None
-    [found] = set(known)
-    for value in literals:
-        if isinstance(value, bool) != (found == "bool"):
-            raise ValueError(f"{op} of {found} and {value}")
-        if op in ("add", "subtract", "multiply") and not _holds(found, value):
-            raise ValueError(f"{op} of {found} and {value}, which {found} cannot hold; cast first")
     if op not in _ARITHMETIC:
         return "bool"
     if found == "bool":
         raise ValueError(f"{op} of bool; cast it to a type of numbers")
-    return "float64" if op == "divide" and found in _INTEGERS else found
+    return "float64" if op in ("divide", "power") and found in _INTEGERS else found
 
 
 def type_of_aggregate(aggregate: Aggregate, column: Callable[[str], str | None]) -> str | None:
     """The type of an aggregate's result, as ``type_of``."""
     value = None if aggregate.value is None else type_of(aggregate.value.document, column)
+    if aggregate.function in ("any", "all"):
+        if value not in (None, "bool"):
+            raise ValueError(f"{aggregate.function} of {value}; it needs a bool")
+        return aggregate.type or "bool"
     if aggregate.type is not None:
         return aggregate.type
     if aggregate.function == "count":
         return "int64"
-    if aggregate.function == "mean":
+    if aggregate.function in ("mean", "var", "var_pop", "std", "std_pop"):
         return "float64"
     if aggregate.function == "sum" and value is not None:
         if value in _FLOATS:
@@ -299,6 +529,14 @@ def literal(value: object) -> Number | str:
             return "Infinity" if float(value) > 0 else "-Infinity"
         return float(value)
     raise TypeError(f"expected a number or a bool, not {value!r}")
+
+
+def _as_expr(value: Expr | Number) -> Expr:
+    return value if isinstance(value, Expr) else Expr({"literal": literal(value)})
+
+
+def _unary(op: str, value: Expr) -> Expr:
+    return Expr({"unary": {"op": op, "value": value.document}})
 
 
 def _binary(op: str, left: Expr | Number, right: Expr | Number) -> Expr:

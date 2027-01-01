@@ -190,26 +190,25 @@ class Dataset:
         with _naming("count_by"):
             return self.group_by(key_col).agg(**{count_col: count()})
 
-    def group_by(self, *keys: str) -> Grouped:
+    def group_by(self, *keys: str, drop_nulls: bool = True) -> Grouped:
         """One row per distinct value of these columns or dimensions, once ``agg`` has said what to compute.
 
-        Rows with a missing key are left out. These can be keys, together:
+        Pass no keys (``group_by().agg(...)``) for a global aggregation over the whole dataset.
 
-        - any number of columns of ``ImageSource.items()``, of any type, and the coordinate along which a Zarr array is
-          read, usually time, if it has one value per chunk;
-        - beside them, either one key that changes from cell to cell, or all other dimensions together, such as
-          ``"y", "x"``, which gives one value per pixel for ``write_zarr``.
+        When ``drop_nulls`` is ``True`` (the default), rows with a missing key are skipped; when ``False``, missing
+        keys form their own group with ``null`` in the output key column.
 
-        A key that changes from cell to cell is an integer column, a raster, or a coordinate such as ``latitude``. An
-        integer column can span at most 4,194,304 values from its smallest to its largest, which the headers must state.
-        No header states the range of a computed key, so cast it to an integer type of 8 or 16 bits.
+        Keys may be integers of any range, booleans, strings (``Utf8`` / ``LargeUtf8``), dates or timestamps
+        (``Date32`` / ``Date64`` / ``Timestamp``), rasters, coordinates, or ``ImageSource.items()`` columns, alone or
+        combined as multi-column keys. Narrow-range single integer keys use a flat array; wide ranges, strings, dates,
+        multi-column keys, and ``drop_nulls=False`` use a hash table.
 
-        A float column raises ``ValueError`` here if its type is known. Any other key that cannot be used raises
-        ``NotImplementedError`` when the plan is run.
+        A float column raises ``ValueError`` here if its type is known (unless constant within a split). Any other
+        unsupported key raises ``NotImplementedError`` when the plan is run.
         """
         with _naming("group_by"):
-            if not keys:
-                raise ValueError("expected at least one key")
+            if not isinstance(drop_nulls, bool):
+                raise TypeError(f"drop_nulls must be a bool, not {drop_nulls!r}")
             for key in keys:
                 if not isinstance(key, str):
                     raise TypeError(f"a key is the name of a column, not {key!r}")
@@ -217,7 +216,7 @@ class Dataset:
                 if is_float(column.type) and not column.is_constant_in_a_split:
                     raise ValueError(f"the key {key} is {column.type}; it must be an integer")
             _refuse_twice(keys)
-        return Grouped(self, keys)
+        return Grouped(self, keys, drop_nulls=drop_nulls)
 
     def write_parquet(self, path: str | os.PathLike[str]) -> Output:
         """Write the rows to one Parquet file (``s3://bucket/key.parquet`` or a local path), which must not exist yet.
@@ -243,11 +242,7 @@ class Dataset:
         of whole tiles in every image; if it does not, ``run`` raises ``NotImplementedError`` and names the nearest one.
         """
         with _naming("write_zarr"):
-            if self._verb != "group_by":
-                raise ValueError(
-                    f"only the result of group_by can be written, not that of {self._verb}"
-                )
-            if self._columns is not None and self._shape is not None:
+            if self._verb == "group_by" and self._columns is not None and self._shape is not None:
                 found = {column.dimension for column in self._columns.values()}
                 if missing := set(range(len(self._shape))) - found:
                     keys = ", ".join(self._arguments["keys"])
@@ -374,12 +369,13 @@ class Grouped:
 
     input: Dataset
     keys: tuple[str, ...]
+    drop_nulls: bool = True
 
     def agg(self, **aggregates: Aggregate) -> Dataset:
         """One column per aggregate, beside the keys: ``agg(total=col("value").sum())``.
 
-        A table has no row for a group without rows; an array has a missing value there, and 0 for a count. The
-        result can only be written or collected: a run of a further verb raises ``NotImplementedError``.
+        A table has no row for a group without rows; an array has a missing value there, and 0 for a count. The result
+        can be filtered, projected, collected, or written to Parquet or Zarr.
         """
         calls, columns = [], {}
         for key in self.keys:
@@ -399,7 +395,10 @@ class Grouped:
                     found = type_of_aggregate(aggregate, self.input._type_in_expression)
                 columns[name] = _Column(found)
                 calls.append({"name": name} | aggregate.document)
-        return self.input._then("group_by", {"keys": list(self.keys), "aggregates": calls}, columns)
+        arguments: dict[str, Any] = {"keys": list(self.keys), "aggregates": calls}
+        if not self.drop_nulls:
+            arguments["drop_nulls"] = False
+        return self.input._then("group_by", arguments, columns)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -410,17 +409,34 @@ class Output:
     sink: str | dict[str, Any]
 
 
-def read_parquet(path: str | os.PathLike[str]) -> Dataset:
-    """The rows of a Parquet file, or of all ``*.parquet`` files of a directory, as one table.
+def read_parquet(
+    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> Dataset:
+    """The rows of one or more Parquet files, directories (including nested Hive partitions), or glob patterns.
 
-    ``path`` is a local path, or the ``s3://bucket/name`` address of an object or of a folder in a bucket. A bucket is
-    reached as the ``AWS_`` variables of the process say; "Inputs and outputs" in the deployment guide lists them.
+    ``path`` is a local path, an ``s3://bucket/key`` address, a glob pattern (``*``, ``**``, ``?``, ``[abc]``), or a
+    sequence of paths/globs. A bucket is reached as the ``AWS_`` variables of the process say; "Inputs and outputs" in
+    the deployment guide lists them.
 
-    The files of a directory must have the same columns, in the same order and of the same types. Folders inside it
-    are not read. A null is a missing cell. Only columns of numbers and bools can be used, stored without compression or
-    with Snappy or Zstandard. The run raises ``NotImplementedError`` for others, but not if they are only in the file.
+    Files with differing schemas are unioned by column name, filling missing optional columns with null; conflicting
+    types for the same column name raise ``NotImplementedError``. Columns of numbers, bools, strings
+    (``Utf8`` / ``LargeUtf8``), dates (``Date32`` / ``Date64``), and timestamps (``Timestamp``) can be used, stored
+    without compression or with Snappy or Zstandard.
     """
-    return Dataset("read_parquet", {"path": os.fspath(path)})
+    if isinstance(path, str | os.PathLike):
+        return Dataset("read_parquet", {"path": os.fspath(path)})
+    if isinstance(path, Sequence):
+        if not path:
+            raise ValueError("read_parquet: expected at least one path")
+        resolved: list[str] = []
+        for item in path:
+            if not isinstance(item, str | os.PathLike):
+                raise TypeError(f"read_parquet: expected a path or sequence of paths, not {item!r}")
+            resolved.append(os.fspath(item))
+        if len(resolved) == 1:
+            return Dataset("read_parquet", {"path": resolved[0]})
+        return Dataset("read_parquet", {"path": resolved[0], "paths": resolved})
+    raise TypeError(f"read_parquet: expected a path or sequence of paths, not {path!r}")
 
 
 def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) -> Dataset:
@@ -728,6 +744,8 @@ def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raste
     constants: list[pa.Table | _native.Raster] = []
     #: The columns that the verbs after a node of `_change` use, in the order in which they were found.
     used: dict[int, dict[str, None]] = {}
+    #: Nodes of `_change` whose downstream output keeps all unspecified existing columns (e.g. ungrouped Parquet/Zarr).
+    keep_all: set[int] = set()
 
     def number(dataset: Dataset) -> int:
         key = id(dataset)
@@ -735,7 +753,9 @@ def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raste
             before = {} if dataset._input is None else {"input": number(dataset._input)}
             verb, arguments = dataset._verb, dataset._arguments
             if "changes" in arguments:
-                verb, arguments = "select", _as_select(arguments["changes"], used[key])
+                verb, arguments = "select", _as_select(
+                    arguments["changes"], used.get(key, {}), keep_existing=key in keep_all
+                )
                 if not any(arguments.values()):
                     # Such as a `drop` before nothing but a raster is used. The document has no empty `select`.
                     numbers[key] = before["input"]
@@ -760,29 +780,34 @@ def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raste
             raise TypeError(
                 f"an output is what write_parquet and write_zarr return, not {output!r}"
             )
-        _find_used(output.dataset, used)
+        _find_used(output.dataset, used, keep_all)
     written = [{"input": number(output.dataset), "sink": output.sink} for output in outputs]
     document = {"version": _VERSION, "nodes": nodes, "outputs": written}
     # `json` calls `place` for whatever it does not know, and only constants are left.
     return json.dumps(document, default=place), constants
 
 
-def _find_used(dataset: Dataset, used: dict[int, dict[str, None]]) -> None:
+def _find_used(dataset: Dataset, used: dict[int, dict[str, None]], keep_all: set[int]) -> None:
     """Adds to ``used`` which columns of each node of ``_change`` up to ``dataset`` the verbs after it take."""
     names: dict[str, None] = dict.fromkeys(dataset._columns or ())
+    open_ended = dataset._columns is None
     node: Dataset | None = dataset
     # From the last verb to the first, as `nautilus_engine::names::used` does.
     while node is not None:
         arguments = node._arguments
         if "changes" in arguments:
+            if open_ended:
+                keep_all.add(id(node))
             used.setdefault(id(node), {}).update(names)
             changes = arguments["changes"]
             names = {name: None for name in names if name not in changes}
             taken = [value.document for value in changes.values() if isinstance(value, Expr)]
         elif node._verb == "group_by":
+            open_ended = False
             names = dict.fromkeys(arguments["keys"])
             taken = [call["value"] for call in arguments["aggregates"] if "value" in call]
         elif node._verb == "select":
+            open_ended = False
             names, taken = {}, [column["value"] for column in arguments["columns"]]
         else:
             taken = [arguments["condition"]] if node._verb == "filter" else []
@@ -792,16 +817,26 @@ def _find_used(dataset: Dataset, used: dict[int, dict[str, None]]) -> None:
 
 
 def _as_select(
-    changes: Mapping[str, Expr | _native.Raster | None], used: Mapping[str, None]
+    changes: Mapping[str, Expr | _native.Raster | None],
+    used: Mapping[str, None],
+    *,
+    keep_existing: bool = False,
 ) -> dict[str, Any]:
     """The arguments of the ``select`` that does what ``changes`` say, for verbs that take the columns ``used``.
 
     It has every computed column, also one that no verb uses, because the planner is to find what is wrong with it.
     """
-    kept = [{"name": name, "value": {"column": name}} for name in used if name not in changes]
     items = changes.items()
     computed = [{"name": n, "value": v.document} for n, v in items if isinstance(v, Expr)]
     rasters = [{"name": n, "constant": v} for n, v in items if isinstance(v, _native.Raster)]
+    if keep_existing:
+        dropped = [n for n, v in items if v is None]
+        return (
+            {"columns": computed, "keep_existing": True}
+            | ({"rasters": rasters} if rasters else {})
+            | ({"drop": dropped} if dropped else {})
+        )
+    kept = [{"name": name, "value": {"column": name}} for name in used if name not in changes]
     return {"columns": kept + computed} | ({"rasters": rasters} if rasters else {})
 
 

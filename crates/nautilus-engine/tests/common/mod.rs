@@ -327,6 +327,7 @@ pub fn decisions(plan: &PhysicalPlan) -> String {
                     text += &format!("  held by the owner of block {block}, closes at {closes:?}\n");
                 }
             }
+            HeldBy::Stream(_) => text += "  streamed\n",
         }
     }
     text
@@ -342,5 +343,6 @@ fn layout(key: &KeyLayout) -> String {
         KeyLayout::Range { column, low, len, value_type } => {
             format!("column {column} from {low} on, {len} values of {}", value_type.name())
         }
+        KeyLayout::Hash(part) => format!("hash key of {}", part.data_type()),
     }
 }

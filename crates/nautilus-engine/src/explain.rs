@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use nautilus_cache::Kept;
 use nautilus_core::physical::{Aggregate, HeldBy, KeyLayout, PhysicalOutput, PhysicalPlan, Route, Share};
-use nautilus_core::plan::{BinaryOp, Expr, Literal};
+use nautilus_core::plan::{BinaryOp, Expr, Literal, UnaryOp};
 use nautilus_core::{Error, Rank, Result};
 use nautilus_store::Store;
 
@@ -139,7 +139,8 @@ fn write(
         let _ = run.lines(to);
         let _ = writeln!(to, "of these {} reads", run.name());
     }
-    let columns = if plan.wanted.columns.is_empty() { "none".into() } else { plan.wanted.columns.join(", ") };
+    let all_cols: Vec<&str> = plan.wanted.columns.iter().chain(&plan.wanted.extra).map(String::as_str).collect();
+    let columns = if all_cols.is_empty() { "none".into() } else { all_cols.join(", ") };
     let _ = writeln!(to, "  columns   {columns}");
     let blocks = all.iter().map(|split| split.blocks.len()).max().unwrap_or(0);
     let _ =
@@ -171,6 +172,7 @@ fn write(
     let owners = |output: &PhysicalOutput| match &output.held {
         HeldBy::Scan { .. } => 1,
         HeldBy::Owners { closes } => closes.len(),
+        HeldBy::Stream(_) => 0,
     };
     let work = if folds { "decode, filter, compute, fold small state" } else { "decode, filter, compute" };
     let instances = |count| many(count, "instance");
@@ -250,6 +252,7 @@ fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> Re
             KeyLayout::Range { low, len, .. } => {
                 format!("an array indexed by value, from {low} to {}", low + i64::from(*len) - 1)
             }
+            KeyLayout::Hash(_) => "a hash table".to_string(),
         };
         let _ = writeln!(to, "  key       {name}: {how}");
     }
@@ -276,6 +279,10 @@ fn describe(to: &mut String, plan: &PhysicalPlan, output: &PhysicalOutput) -> Re
                 many(closes.len(), "owner")
             );
         }
+        HeldBy::Stream(_) => {
+            let _ = writeln!(to, "  state     none (streamed directly to encode)");
+            return Ok(());
+        }
     }
     let closes: Vec<Rank> = state.iter().map(|cost| cost.closes).collect();
     let early = closes.iter().filter(|rank| **rank < plan.splits.len() as Rank).count();
@@ -294,6 +301,17 @@ fn expression(expr: &Expr) -> String {
         Expr::Column(name) => name.clone(),
         Expr::Literal(literal) => number(literal),
         Expr::Cast { value, to } => format!("{}.cast('{}')", operand(value), to.name()),
+        Expr::Unary { op, value } => match op {
+            UnaryOp::Neg => format!("-{}", operand(value)),
+            UnaryOp::Abs => format!("{}.abs()", operand(value)),
+            UnaryOp::Sqrt => format!("{}.sqrt()", operand(value)),
+            UnaryOp::Ln => format!("{}.log()", operand(value)),
+            UnaryOp::IsNull => format!("{}.is_null()", operand(value)),
+            UnaryOp::IsNotNull => format!("{}.is_not_null()", operand(value)),
+        },
+        Expr::When { condition, then, otherwise } => {
+            format!("when({}).then({}).otherwise({})", expression(condition), expression(then), expression(otherwise))
+        }
         Expr::Not(value) => format!("~{}", operand(value)),
         Expr::IsIn { value, values } => {
             let values: Vec<_> = values.iter().map(number).collect();
@@ -305,6 +323,8 @@ fn expression(expr: &Expr) -> String {
                 BinaryOp::Subtract => "-",
                 BinaryOp::Multiply => "*",
                 BinaryOp::Divide => "/",
+                BinaryOp::Remainder => "%",
+                BinaryOp::Power => "**",
                 BinaryOp::Equal => "==",
                 BinaryOp::NotEqual => "!=",
                 BinaryOp::Less => "<",

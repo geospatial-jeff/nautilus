@@ -172,16 +172,25 @@ impl Remote {
 
     /// The objects directly under an `s3://` address, or the one object that it names.
     pub(crate) async fn list(&self, address: &str) -> Result<Vec<Listed>> {
+        self.list_inner(address, false).await
+    }
+
+    /// All objects recursively under an `s3://` address, or the one object that it names.
+    pub(crate) async fn list_recursive(&self, address: &str) -> Result<Vec<Listed>> {
+        self.list_inner(address, true).await
+    }
+
+    async fn list_inner(&self, address: &str, recursive: bool) -> Result<Vec<Listed>> {
         // Registered before looking at `is_stopped`, so a stop between the two cannot be missed.
         let mut stop = pin!(self.stop.notified());
         stop.as_mut().enable();
         if self.is_stopped.load(SeqCst) {
             return Err(Error::cancelled("stopped"));
         }
-        unless(stop, self.listed(address)).await.unwrap_or_else(|| Err(Error::cancelled("stopped")))
+        unless(stop, self.listed(address, recursive)).await.unwrap_or_else(|| Err(Error::cancelled("stopped")))
     }
 
-    async fn listed(&self, address: &str) -> Result<Vec<Listed>> {
+    async fn listed(&self, address: &str, recursive: bool) -> Result<Vec<Listed>> {
         let (bucket, key) = in_bucket(address)?;
         let client = self.bucket(bucket)?;
         // Without the delimiter at its end, `data` would also find the objects of `database`.
@@ -190,7 +199,7 @@ impl Remote {
         loop {
             // A page is one request, so each has its own attempts and its own patience.
             let page = || {
-                let delimiter = Some("/".into());
+                let delimiter = (!recursive).then(|| "/".into());
                 let options = PaginatedListOptions { delimiter, page_token: token.clone(), ..Default::default() };
                 self.page(&client, prefix.as_deref(), options)
             };

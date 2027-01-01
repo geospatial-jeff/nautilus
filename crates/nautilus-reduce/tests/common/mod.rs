@@ -117,6 +117,7 @@ impl Case {
             aggregates,
             columns: types,
             grid: Arc::new(grid),
+            drop_nulls: true,
         };
         Case { spec: Arc::new(spec), items, columns, selected }
     }
@@ -161,7 +162,7 @@ impl Case {
             let columns: Vec<_> = self.columns.iter().map(column).collect();
             let selected: Option<Vec<u8>> =
                 self.selected.as_ref().map(|kept| places.iter().map(|&at| kept[at]).collect());
-            let chunk = Chunk { item, block, offset, shape, selected: None, columns: vec![] };
+            let chunk = Chunk { item, block, offset, shape, selected: None, columns: vec![], extra: vec![] };
             for cells in chunk.strips() {
                 let columns: Vec<_> = columns.iter().map(|column| column.slice(cells.clone())).collect();
                 let selected = selected.as_ref().map(|kept| &kept[cells.clone()]);

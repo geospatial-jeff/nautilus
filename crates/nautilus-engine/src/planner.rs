@@ -22,10 +22,12 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Array};
 use arrow::compute::take;
+use arrow::datatypes::{DataType, Field, Schema};
 use nautilus_core::physical::{
-    Aggregate, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, ReductionSpec,
+    Aggregate, HashKeyPart, HeldBy, KeyLayout, OutputColumns, PhysicalOutput, PhysicalPlan, Place, PostColumn,
+    PostTransform, ReductionSpec, StreamColumn, StreamOutput,
 };
-use nautilus_core::plan::{AggregateCall, Constant, Expr, Output, Plan, SinkCall};
+use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, Node, Output, Plan, SinkCall};
 use nautilus_core::{
     BlobWriter, BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted,
 };
@@ -35,7 +37,7 @@ use nautilus_parquet::{FileWriter, Files, Summary};
 use nautilus_zarr::{Group, GroupWriter};
 
 use crate::deal::{self, Deal, Part};
-use crate::names::{self, Grouping, Meaning, Names, SourceNode};
+use crate::names::{self, Grouping, Meaning, Names, OutputSpec, SourceNode};
 use crate::order::{self, Leader};
 
 /// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
@@ -96,22 +98,39 @@ impl Outline {
         if plan.outputs.iter().any(|output| names::source_of(plan, output.input) != node) {
             return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
         }
-        let Opened { source, verb, window, unused, files } = open(&node, &names::used(plan), constants, fetch, files)?;
+        let (used_names, needs_all) = names::used(plan);
+        let Opened { source, verb, window, unused, files } =
+            open(&node, &used_names, needs_all, constants, fetch, files)?;
         let names = Names::new(plan, constants, &*source, unused);
         let planner = Planner { names, source: &*source, window, writer: fetch.writer() };
         let grid = Arc::new(source.grid().clone());
 
         let drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
         let mut read = vec![];
+        let mut read_extra = vec![];
         for draft in &drafts {
-            draft.columns.filter.iter().chain(&draft.columns.columns).for_each(|expr| names::columns(expr, &mut read));
+            let cols = draft.output_columns();
+            cols.filter.iter().chain(&cols.columns).for_each(|expr| names::columns(expr, &mut read));
+            draft.extra_columns(&mut read_extra);
         }
         // In the order of the source, which is that of the bytes in a file.
-        let stored = source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells));
-        let used = stored.filter(|column| read.contains(&column.name.as_str()));
-        let wanted = Wanted { columns: used.map(|column| column.name.clone()).collect() };
-        let sent_bytes = drafts.iter().map(|draft| draft.sent_bytes).sum();
-        let outputs = plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft));
+        let stored: Vec<_> =
+            source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells)).collect();
+        let wanted = Wanted {
+            columns: stored
+                .iter()
+                .filter(|column| read.contains(&column.name.as_str()))
+                .map(|column| column.name.clone())
+                .collect(),
+            extra: stored
+                .iter()
+                .filter(|column| read_extra.iter().any(|name| name == &column.name))
+                .map(|column| column.name.clone())
+                .collect(),
+        };
+        let sent_bytes = drafts.iter().map(Draft::sent_bytes).sum();
+        let outputs =
+            plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft, &wanted.extra));
         let outputs = outputs.collect::<Result<Vec<_>>>()?;
         drop(planner);
         Ok(Outline { source, verb, wanted, outputs, grid, sent_bytes, files })
@@ -196,15 +215,17 @@ struct Opened {
 fn open(
     node: &SourceNode<'_>,
     used: &[String],
+    needs_all: bool,
     constants: &[Constant],
     fetch: &dyn Fetch,
     files: Option<Summary>,
 ) -> Result<Opened> {
     Ok(match node {
-        SourceNode::Parquet { path } => {
+        SourceNode::Parquet { path, paths } => {
             let verb = "read_parquet";
             let opened = match files {
                 Some(files) => Files::open_with(fetch, path, files),
+                None if !paths.is_empty() => Files::open_many(fetch, paths),
                 None => Files::open(fetch, path),
             };
             let opened = opened.map_err(|e| e.at(verb))?;
@@ -213,8 +234,17 @@ fn open(
         }
         SourceNode::Zarr { path, missing } => {
             let verb = "read_zarr";
-            let group = Group::open_for(fetch, path, used, *missing).map_err(|e| e.at(verb))?;
-            let unused = group.names().iter().filter(|name| !used.contains(name)).cloned().collect();
+            let group = if needs_all {
+                Group::open_all(fetch, path, *missing)
+            } else {
+                Group::open_for(fetch, path, used, *missing)
+            }
+            .map_err(|e| e.at(verb))?;
+            let unused = if needs_all {
+                vec![]
+            } else {
+                group.names().iter().filter(|name| !used.contains(name)).cloned().collect()
+            };
             Opened { source: Box::new(group), verb, window: None, unused, files: None }
         }
         SourceNode::Geotiff { items, bands, window } => {
@@ -250,11 +280,17 @@ fn check_targets(plan: &Plan) -> Result<()> {
 
 /// Takes out the parts of items that no output has a group for, because a key is missing there.
 fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) -> Result<()> {
+    let grouped: Vec<_> = outputs.iter().filter(|output| !matches!(output.held, HeldBy::Stream(_))).collect();
+    if grouped.is_empty() {
+        return Ok(());
+    }
     let has_group =
-        |output: &PhysicalOutput, item: u32| output.reduction.group_of_item[item as usize] != KeyLayout::MISSING;
-    parts.retain(|part| outputs.iter().any(|output| has_group(output, part.item)));
-    let lacks = |output: &&PhysicalOutput| parts.iter().any(|part| !has_group(output, part.item));
-    if let Some(output) = outputs.iter().find(lacks) {
+        |output: &&PhysicalOutput, item: u32| output.reduction.group_of_item[item as usize] != KeyLayout::MISSING;
+    if grouped.len() == outputs.len() {
+        parts.retain(|part| grouped.iter().any(|output| has_group(output, part.item)));
+    }
+    let lacks = |output: &&&PhysicalOutput| parts.iter().any(|part| !has_group(output, part.item));
+    if let Some(output) = grouped.iter().find(lacks) {
         let keys: Vec<_> = output.reduction.group_keys.iter().map(|(name, _)| name.as_str()).collect();
         return Err(Error::unsupported(format!(
             "group_by: a missing value in {}, for an item that another output of the run needs",
@@ -264,19 +300,71 @@ fn drop_items_without_group(parts: &mut Vec<Split>, outputs: &[PhysicalOutput]) 
     Ok(())
 }
 
-/// What is decided about an output before the splits are known.
-struct Draft {
+/// What is decided about a grouped output before the splits are known.
+struct GroupedDraft<'a> {
     columns: OutputColumns,
     group_of_item: Vec<u32>,
     group_keys: Vec<(String, ArrayRef)>,
     groups: u32,
     keys: Vec<(String, KeyLayout)>,
+    /// Maps position in `keys` to source column name for `KeyLayout::Hash(HashKeyPart::Extra { .. })`.
+    extra_keys: Vec<(usize, String)>,
     aggregates: Vec<Aggregate>,
     /// The types of `columns`.
     types: Vec<ValueType>,
     grid: Arc<BlockGrid>,
+    /// Whether rows with missing keys are skipped.
+    drop_nulls: bool,
     /// Bytes per cell that go to the owners; 0 if the scan holds the state.
     sent_bytes: u64,
+    /// Trailing `Filter` / `Select` nodes applied after `group_by`.
+    trailing: Vec<&'a Node>,
+}
+
+/// What is decided about an ungrouped streaming output before the splits are known.
+struct UngroupedDraft {
+    columns: OutputColumns,
+    /// Output columns in order: `(name, meaning)`.
+    selected: Vec<(String, Meaning)>,
+    /// Types of `columns.columns`, matching `nautilus_expr::result_columns`.
+    types: Vec<ValueType>,
+    /// Whether each column in `columns.columns` can have missing cells.
+    missing: Vec<bool>,
+    grid: Arc<BlockGrid>,
+}
+
+enum Draft<'a> {
+    Grouped(GroupedDraft<'a>),
+    Ungrouped(UngroupedDraft),
+}
+
+impl Draft<'_> {
+    fn output_columns(&self) -> &OutputColumns {
+        match self {
+            Draft::Grouped(d) => &d.columns,
+            Draft::Ungrouped(d) => &d.columns,
+        }
+    }
+
+    fn sent_bytes(&self) -> u64 {
+        match self {
+            Draft::Grouped(d) => d.sent_bytes,
+            Draft::Ungrouped(_) => 0,
+        }
+    }
+
+    fn extra_columns(&self, out: &mut Vec<String>) {
+        match self {
+            Draft::Grouped(d) => out.extend(d.extra_keys.iter().map(|(_, name)| name.clone())),
+            Draft::Ungrouped(d) => {
+                for (_, meaning) in &d.selected {
+                    if let Meaning::Extra { name, .. } = meaning {
+                        out.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A key once it is known along what it changes.
@@ -293,23 +381,40 @@ struct Planner<'a> {
     writer: Arc<dyn BlobWriter>,
 }
 
-impl Planner<'_> {
-    fn draft(&self, output: &Output, grid: &Arc<BlockGrid>) -> Result<Draft> {
-        let Grouping { filter, keys, aggregates } = self.names.grouping(output.input)?;
+impl<'a> Planner<'a> {
+    fn draft(&self, output: &Output, grid: &Arc<BlockGrid>) -> Result<Draft<'a>> {
+        match self.names.output(output.input)? {
+            OutputSpec::Grouped { grouping, trailing } => self.draft_grouped(grouping, trailing, grid),
+            OutputSpec::Ungrouped { filter, columns } => self.draft_ungrouped(output, filter, columns, grid),
+        }
+    }
+
+    fn draft_grouped(
+        &self,
+        grouping: Grouping<'a>,
+        trailing: Vec<&'a Node>,
+        grid: &Arc<BlockGrid>,
+    ) -> Result<Draft<'a>> {
+        let Grouping { filter, keys, aggregates, drop_nulls } = grouping;
         let mut columns = OutputColumns { filter, columns: vec![] };
-        let (mut of_items, mut within) = (vec![], vec![]);
+        let (mut of_items, mut within, mut extra_keys) = (vec![], vec![], vec![]);
         for (name, meaning) in keys {
             match self.key(name, &meaning, &mut columns.columns).map_err(|e| e.at("group_by"))? {
                 Key::Item(values) => of_items.push((name.to_string(), values)),
-                Key::Within(layout) => within.push((name.to_string(), layout)),
+                Key::Within(layout) => {
+                    if let Meaning::Extra { name: src_name, .. } = &meaning {
+                        extra_keys.push((within.len(), src_name.clone()));
+                    }
+                    within.push((name.to_string(), layout));
+                }
             }
         }
         self.join_axes(&mut within);
         let is_cell = |layout: &KeyLayout| matches!(layout, KeyLayout::Cell { .. });
-        // The array that is written has the dimensions in the order of the input, whatever the order of the keys.
-        within.sort_by_key(|(_, layout)| if let KeyLayout::Cell { dimension } = layout { *dimension } else { 0 });
         let has_cells = within.iter().any(|(_, layout)| is_cell(layout));
         if has_cells {
+            // The array that is written has the dimensions in the order of the input, whatever the order of the keys.
+            within.sort_by_key(|(_, layout)| if let KeyLayout::Cell { dimension } = layout { *dimension } else { 0 });
             let dimensions = &self.source.schema().dimensions;
             let needed = dimensions.iter().enumerate().filter(|(at, _)| Some(*at) != grid.item_axis);
             let needed: Vec<_> = needed.map(|(_, name)| name.as_str()).collect();
@@ -338,18 +443,69 @@ impl Planner<'_> {
         };
         let aggregates = planned.into_iter().map(aggregate).collect::<Result<_>>()?;
         let groups = order::groups(&of_items, self.source.schema().items)?.rising()?;
+        // For a 0-item source with no item keys, keep 1 empty group so the reduction layout is well-formed.
+        let group_count = if of_items.is_empty() && groups.count == 0 { 1 } else { groups.count };
         let sent: Vec<_> = results.iter().map(|column| (column.value_type, column.missing)).collect();
-        Ok(Draft {
+        Ok(Draft::Grouped(GroupedDraft {
             sent_bytes: if has_cells { Chunk::bytes_per_cell(&sent, columns.filter.is_some()) } else { 0 },
             columns,
             group_of_item: groups.of_row,
             group_keys: groups.keys,
-            groups: groups.count,
+            groups: group_count,
             keys: within,
+            extra_keys,
             aggregates,
             types: results.iter().map(|column| column.value_type).collect(),
             grid: grid.clone(),
-        })
+            drop_nulls,
+            trailing,
+        }))
+    }
+
+    fn draft_ungrouped(
+        &self,
+        output: &Output,
+        filter: Option<Expr>,
+        selected: Vec<(String, Meaning)>,
+        grid: &Arc<BlockGrid>,
+    ) -> Result<Draft<'a>> {
+        let mut exprs = OutputColumns { filter, columns: vec![] };
+        let mut kept = Vec::with_capacity(selected.len());
+        let is_zarr = matches!(output.sink, SinkCall::WriteZarr { .. });
+        for (name, meaning) in selected {
+            match &meaning {
+                Meaning::Cells(_) => {
+                    let expr = self.names.cells_of(&name, &meaning)?;
+                    place_of(&mut exprs.columns, expr);
+                    kept.push((name, meaning));
+                }
+                Meaning::Extra { .. } => {
+                    if is_zarr {
+                        return Err(Error::unsupported(format!(
+                            "write_zarr: {name} is not a numeric per-cell array; use write_parquet"
+                        )));
+                    }
+                    kept.push((name, meaning));
+                }
+                Meaning::Item(_) | Meaning::Axis { .. } | Meaning::Dimension(_) | Meaning::Raster(_) => {
+                    // For ungrouped Zarr outputs, skip implicit dimension/coordinate columns from `of_source`.
+                    if !is_zarr {
+                        kept.push((name, meaning));
+                    }
+                }
+            }
+        }
+        if kept.is_empty() {
+            return Err(Error::invalid("output has no columns to write"));
+        }
+        let results = self.names.results(&exprs)?;
+        Ok(Draft::Ungrouped(UngroupedDraft {
+            columns: exprs,
+            selected: kept,
+            types: results.iter().map(|c| c.value_type).collect(),
+            missing: results.iter().map(|c| c.missing).collect(),
+            grid: grid.clone(),
+        }))
     }
 
     /// Makes keys that are the coordinates of all dimensions the places in a block, for which there is a dense layout.
@@ -398,51 +554,81 @@ impl Planner<'_> {
                 let values = keys.remove(0).1;
                 Key::Within(KeyLayout::Axis { dimension, group: groups.of_row.into(), values })
             }
+            Meaning::Extra { data_type, .. } => {
+                // `index` is patched in `output_grouped` once `wanted.extra` is finalized.
+                Key::Within(KeyLayout::Hash(HashKeyPart::Extra { index: 0, data_type: data_type.clone() }))
+            }
             Meaning::Cells(value) => {
                 let read = OutputColumns { filter: None, columns: vec![value.clone()] };
                 let value_type = self.names.results(&read)?[0].value_type;
-                let (low, high) = self.range(name, value, value_type)?;
-                let width = high.checked_sub(low).filter(|width| *width < WIDEST_RANGE).ok_or_else(|| {
-                    Error::unsupported(format!(
-                        "the key {name} goes from {low} to {high}; a range of more than {WIDEST_RANGE} needs a hash \
-                         table, which is not built yet"
-                    ))
-                })?;
+                if matches!(value_type, ValueType::Float32 | ValueType::Float64) {
+                    let of = format!("the key {name} of type {}; a key per cell must be an integer", value_type.name());
+                    return Err(Error::unsupported(of));
+                }
                 let column = place_of(columns, value.clone());
-                Key::Within(KeyLayout::Range { column, low, len: width as u32 + 1, value_type })
+                if let Some((low, high)) = self.range(value, value_type)
+                    && let Some(width) = high.checked_sub(low).filter(|width| *width < WIDEST_RANGE)
+                {
+                    Key::Within(KeyLayout::Range { column, low, len: width as u32 + 1, value_type })
+                } else {
+                    Key::Within(KeyLayout::Hash(HashKeyPart::Cell { column, value_type }))
+                }
             }
         })
     }
 
-    /// The smallest and the largest value that a key can have: what the files say, or what its type can hold.
-    fn range(&self, name: &str, value: &Expr, value_type: ValueType) -> Result<(i64, i64)> {
+    /// The smallest and the largest value that a key can have, if known from file statistics or its small integer type.
+    fn range(&self, value: &Expr, value_type: ValueType) -> Option<(i64, i64)> {
         let stored = if let Expr::Column(stored) = value { self.source.schema().column(stored) } else { None };
         if let Some(range) = stored.and_then(|column| column.range) {
-            return Ok(range);
+            return Some(range);
         }
-        Ok(match value_type {
-            ValueType::Bool => (0, 1),
-            ValueType::Int8 => (i8::MIN.into(), i8::MAX.into()),
-            ValueType::UInt8 => (0, u8::MAX.into()),
-            ValueType::Int16 => (i16::MIN.into(), i16::MAX.into()),
-            ValueType::UInt16 => (0, u16::MAX.into()),
-            ValueType::Float32 | ValueType::Float64 => {
-                let of = format!("the key {name} of type {}; a key per cell must be an integer", value_type.name());
-                return Err(Error::unsupported(of));
-            }
-            _ => {
-                let why = if stored.is_some() { "the files do not state its range" } else { "it is computed" };
-                return Err(Error::unsupported(format!(
-                    "the key {name} of type {}: {why}, and a key without a known range needs a hash table, which is \
-                     not built yet",
-                    value_type.name()
-                )));
-            }
-        })
+        match value_type {
+            ValueType::Bool => Some((0, 1)),
+            ValueType::Int8 => Some((i8::MIN.into(), i8::MAX.into())),
+            ValueType::UInt8 => Some((0, u8::MAX.into())),
+            ValueType::Int16 => Some((i16::MIN.into(), i16::MAX.into())),
+            ValueType::UInt16 => Some((0, u16::MAX.into())),
+            _ => None,
+        }
     }
 
-    fn output(&self, output: &Output, draft: Draft) -> Result<PhysicalOutput> {
-        let Draft { columns, group_of_item, group_keys, groups, keys, aggregates, types, grid, .. } = draft;
+    fn output(&self, output: &Output, draft: Draft<'a>, wanted_extra: &[String]) -> Result<PhysicalOutput> {
+        match draft {
+            Draft::Grouped(draft) => self.output_grouped(output, draft, wanted_extra),
+            Draft::Ungrouped(draft) => self.output_ungrouped(output, draft, wanted_extra),
+        }
+    }
+
+    fn output_grouped(
+        &self,
+        output: &Output,
+        draft: GroupedDraft<'a>,
+        wanted_extra: &[String],
+    ) -> Result<PhysicalOutput> {
+        let GroupedDraft {
+            columns,
+            group_of_item,
+            group_keys,
+            groups,
+            mut keys,
+            extra_keys,
+            aggregates,
+            types,
+            grid,
+            drop_nulls,
+            trailing,
+            ..
+        } = draft;
+        for (pos, src_name) in extra_keys {
+            let index = wanted_extra
+                .iter()
+                .position(|n| n == &src_name)
+                .ok_or_else(|| Error::internal(format!("missing extra column {src_name}")))?;
+            if let KeyLayout::Hash(HashKeyPart::Extra { index: slot, .. }) = &mut keys[pos].1 {
+                *slot = index;
+            }
+        }
         let reduction = ReductionSpec {
             group_of_item: group_of_item.into(),
             group_keys,
@@ -451,12 +637,20 @@ impl Planner<'_> {
             columns: types,
             aggregates,
             grid,
+            drop_nulls,
         };
         let names = |keys: &[(String, KeyLayout)]| keys.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
         let has_cells = reduction.table_schema().is_none();
         let place = if has_cells { Place::Block(0) } else { Place::Whole };
         nautilus_reduce::state_bytes(&reduction, place)
             .map_err(|e| e.at(format!("group_by {}", names(&reduction.keys).join(", "))))?;
+        let (post, zarr_arrays) = if trailing.is_empty() {
+            let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
+            (None, arrays)
+        } else {
+            let (post, arrays) = build_post(&trailing, &reduction, has_cells)?;
+            (Some(Arc::new(post)), arrays)
+        };
         // `order::close` fills in the closing ranks.
         let held = if has_cells { HeldBy::Owners { closes: vec![] } } else { HeldBy::Scan { closes: Arc::new([]) } };
         let per_cell = |verb: &str| {
@@ -477,13 +671,15 @@ impl Planner<'_> {
                         dimensions.join(", ")
                     )));
                 }
+                if zarr_arrays.is_empty() {
+                    return Err(Error::invalid("write_zarr: no array columns remain after select"));
+                }
                 self.check_corner().map_err(|e| e.at("write_zarr"))?;
                 for (name, layout) in &reduction.keys {
                     if let KeyLayout::Cell { dimension } = layout {
                         dimensions[*dimension].clone_from(name);
                     }
                 }
-                let arrays: Vec<_> = reduction.aggregates.iter().map(|a| (a.name.clone(), a.result)).collect();
                 let writer = GroupWriter::new(
                     path,
                     self.writer.clone(),
@@ -491,12 +687,128 @@ impl Planner<'_> {
                     reduction.groups,
                     &reduction.grid,
                     &dimensions,
-                    &arrays,
+                    &zarr_arrays,
                 );
                 (path.clone(), Box::new(writer.map_err(|e| e.at("write_zarr"))?))
             }
         };
-        Ok(PhysicalOutput { name, columns, reduction: Arc::new(reduction), held, sink })
+        Ok(PhysicalOutput { name, columns, reduction: Arc::new(reduction), held, post, sink })
+    }
+
+    fn output_ungrouped(
+        &self,
+        output: &Output,
+        draft: UngroupedDraft,
+        wanted_extra: &[String],
+    ) -> Result<PhysicalOutput> {
+        let UngroupedDraft { columns, selected, types, missing, grid } = draft;
+        let items = self.source.schema().items;
+        let empty_reduction = Arc::new(ReductionSpec {
+            group_of_item: vec![0; items].into(),
+            group_keys: vec![],
+            groups: 0,
+            columns: types.clone(),
+            keys: vec![],
+            aggregates: vec![],
+            grid: grid.clone(),
+            drop_nulls: true,
+        });
+        match &output.sink {
+            SinkCall::Collect | SinkCall::WriteParquet { .. } => {
+                let mut fields = Vec::with_capacity(selected.len());
+                let mut stream_cols = Vec::with_capacity(selected.len());
+                for (name, meaning) in selected {
+                    match meaning {
+                        Meaning::Cells(expr) => {
+                            let idx = columns
+                                .columns
+                                .iter()
+                                .position(|e| e == &expr)
+                                .ok_or_else(|| Error::internal(format!("missing expression for {name}")))?;
+                            fields.push(Field::new(name, types[idx].arrow(), missing[idx]));
+                            stream_cols.push(StreamColumn::Cell { index: idx, value_type: types[idx] });
+                        }
+                        Meaning::Extra { name: src_name, data_type } => {
+                            let index = wanted_extra
+                                .iter()
+                                .position(|n| n == &src_name)
+                                .ok_or_else(|| Error::internal(format!("missing extra column {src_name}")))?;
+                            let nullable = self.source.schema().column(&src_name).is_none_or(|c| c.missing);
+                            fields.push(Field::new(name, data_type, nullable));
+                            stream_cols.push(StreamColumn::Extra { index });
+                        }
+                        Meaning::Item(values) => {
+                            fields.push(Field::new(name, values.data_type().clone(), true));
+                            stream_cols.push(StreamColumn::Item { values });
+                        }
+                        Meaning::Axis { dimension, values } => {
+                            fields.push(Field::new(name, values.data_type().clone(), true));
+                            stream_cols.push(StreamColumn::Axis { dimension, values });
+                        }
+                        Meaning::Dimension(dimension) => {
+                            fields.push(Field::new(name, DataType::Int64, false));
+                            stream_cols.push(StreamColumn::Dimension { dimension });
+                        }
+                        Meaning::Raster(labels) => {
+                            fields.push(Field::new(name, labels.values.data_type().clone(), true));
+                            stream_cols.push(StreamColumn::Raster(labels));
+                        }
+                    }
+                }
+                let schema = Arc::new(Schema::new(fields));
+                let held = HeldBy::Stream(StreamOutput::Table { schema, columns: stream_cols, grid });
+                let (name, sink): (_, Box<dyn Sink>) = match &output.sink {
+                    SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
+                    SinkCall::WriteParquet { path } => {
+                        (path.clone(), Box::new(FileWriter::new(path, self.writer.clone())))
+                    }
+                    SinkCall::WriteZarr { .. } => unreachable!(),
+                };
+                Ok(PhysicalOutput { name, columns, reduction: empty_reduction, held, post: None, sink })
+            }
+            SinkCall::WriteZarr { path } => {
+                if self.source.schema().dimensions.len() < 2 {
+                    return Err(Error::invalid(
+                        "write_zarr: the input is a 1D table and no multi-dimensional array; use write_parquet",
+                    ));
+                }
+                self.check_corner().map_err(|e| e.at("write_zarr"))?;
+                // Build a flat BlockGrid (`item_axis: None`) so every dimension (including items/time) is written as an
+                // array axis with its native chunk sizes.
+                let flat_grid = Arc::new(BlockGrid { axes: grid.axes.clone(), item_axis: None });
+                let dimensions = self.source.schema().dimensions.clone();
+                let mut arrays = Vec::with_capacity(selected.len());
+                let mut out_types = Vec::with_capacity(selected.len());
+                let mut out_exprs = Vec::with_capacity(selected.len());
+                for (name, meaning) in selected {
+                    let Meaning::Cells(expr) = meaning else {
+                        return Err(Error::unsupported(format!(
+                            "write_zarr: {name} is not a per-cell array; only per-cell columns can be written to Zarr"
+                        )));
+                    };
+                    let idx = columns
+                        .columns
+                        .iter()
+                        .position(|e| e == &expr)
+                        .ok_or_else(|| Error::internal(format!("missing expression for {name}")))?;
+                    arrays.push((name, types[idx]));
+                    out_types.push(types[idx]);
+                    out_exprs.push(expr);
+                }
+                let writer = GroupWriter::new(path, self.writer.clone(), &[], 1, &flat_grid, &dimensions, &arrays)
+                    .map_err(|e| e.at("write_zarr"))?;
+                let out_columns = OutputColumns { filter: columns.filter, columns: out_exprs };
+                let held = HeldBy::Stream(StreamOutput::Block { grid, types: out_types });
+                Ok(PhysicalOutput {
+                    name: path.clone(),
+                    columns: out_columns,
+                    reduction: empty_reduction,
+                    held,
+                    post: None,
+                    sink: Box::new(writer),
+                })
+            }
+        }
     }
 
     /// Refuses a window that does not begin at the corner of a block. The chunks of an array begin at its first cell, so
@@ -521,6 +833,219 @@ impl Planner<'_> {
             corner[0], corner[1]
         )))
     }
+}
+
+/// Meaning of a column inside a post-aggregation scope (after `group_by().agg()`).
+#[derive(Clone)]
+enum PostMeaning {
+    /// Expression over numeric/bool columns of the `group_by` output.
+    Numeric(Expr),
+    /// Non-numeric key column (e.g. `Utf8`) from a table `group_by`, identified by its index in the input `RecordBatch`.
+    PassThrough(usize, Arc<Field>),
+    /// Group key / dimension axis on a per-cell Zarr `group_by` (cannot be used in arithmetic; skipped when building
+    /// Zarr output arrays).
+    AxisKey,
+}
+
+/// Compiles trailing `Filter` / `Select` nodes on top of a `group_by` into a [`PostTransform`], and returns the output
+/// Zarr array specs `(name, ValueType)` when `is_block` is true.
+fn build_post(
+    trailing: &[&Node],
+    reduction: &ReductionSpec,
+    is_block: bool,
+) -> Result<(PostTransform, Vec<(String, ValueType)>)> {
+    let mut inputs: Vec<(String, ValueType, usize)> = vec![];
+    let mut input_missing: Vec<bool> = vec![];
+    let mut scope: Vec<(String, PostMeaning)> = vec![];
+
+    if is_block {
+        for (name, _) in &reduction.group_keys {
+            scope.push((name.clone(), PostMeaning::AxisKey));
+        }
+        for (name, _) in &reduction.keys {
+            scope.push((name.clone(), PostMeaning::AxisKey));
+        }
+        for (idx, agg) in reduction.aggregates.iter().enumerate() {
+            inputs.push((agg.name.clone(), agg.result, idx));
+            input_missing.push(agg.function != nautilus_core::physical::Function::Count);
+            scope.push((agg.name.clone(), PostMeaning::Numeric(Expr::column(&agg.name))));
+        }
+    } else {
+        let in_schema = reduction.table_schema().ok_or_else(|| Error::internal("expected table schema"))?;
+        for (idx, field) in in_schema.fields().iter().enumerate() {
+            let name = field.name().clone();
+            if let Some(vt) = ValueType::from_arrow(field.data_type()) {
+                inputs.push((name.clone(), vt, idx));
+                input_missing.push(field.is_nullable());
+                scope.push((name.clone(), PostMeaning::Numeric(Expr::column(&name))));
+            } else {
+                scope.push((name, PostMeaning::PassThrough(idx, field.clone())));
+            }
+        }
+    }
+
+    let expr_cols: Vec<(String, ValueType)> = inputs.iter().map(|(n, vt, _)| (n.clone(), *vt)).collect();
+    let find = |scope: &[(String, PostMeaning)], name: &str, verb: &str| -> Result<PostMeaning> {
+        scope.iter().find(|(n, _)| n == name).map(|(_, m)| m.clone()).ok_or_else(|| {
+            let names: Vec<_> = scope.iter().map(|(n, _)| n.as_str()).collect();
+            Error::invalid(format!("{verb}: there is no column {name}; the columns are {}", names.join(", ")))
+        })
+    };
+    fn rewrite(scope: &[(String, PostMeaning)], expr: &Expr, verb: &str) -> Result<Expr> {
+        let inner = |e: &Expr| rewrite(scope, e, verb).map(Box::new);
+        Ok(match expr {
+            Expr::Column(name) => {
+                let found = scope.iter().find(|(n, _)| n == name).map(|(_, m)| m).ok_or_else(|| {
+                    let names: Vec<_> = scope.iter().map(|(n, _)| n.as_str()).collect();
+                    Error::invalid(format!("{verb}: there is no column {name}; the columns are {}", names.join(", ")))
+                })?;
+                match found {
+                    PostMeaning::Numeric(e) => e.clone(),
+                    PostMeaning::PassThrough(_, field) => {
+                        return Err(Error::unsupported(format!(
+                            "{verb}: the column {} of type {}; expressions compute with numbers and bools",
+                            field.name(),
+                            field.data_type()
+                        )));
+                    }
+                    PostMeaning::AxisKey => {
+                        return Err(Error::unsupported(format!(
+                            "{verb}: {name} is a Zarr group key or dimension and cannot be used in an expression"
+                        )));
+                    }
+                }
+            }
+            Expr::Literal(lit) => Expr::Literal(*lit),
+            Expr::Cast { value, to } => Expr::Cast { value: inner(value)?, to: *to },
+            Expr::Unary { op, value } => Expr::Unary { op: *op, value: inner(value)? },
+            Expr::Binary { op, left, right } => Expr::Binary { op: *op, left: inner(left)?, right: inner(right)? },
+            Expr::When { condition, then, otherwise } => {
+                Expr::When { condition: inner(condition)?, then: inner(then)?, otherwise: inner(otherwise)? }
+            }
+            Expr::Not(value) => Expr::Not(inner(value)?),
+            Expr::IsIn { value, values } => Expr::IsIn { value: inner(value)?, values: values.clone() },
+        })
+    }
+
+    let mut filter: Option<Expr> = None;
+    for node in trailing {
+        match node {
+            Node::Filter { condition, .. } => {
+                let cond = rewrite(&scope, condition, "filter")?;
+                let alone = OutputColumns { filter: Some(cond.clone()), columns: vec![] };
+                nautilus_expr::result_columns(&expr_cols, &input_missing, &alone).map_err(|e| e.at("filter"))?;
+                filter = Some(match filter {
+                    None => cond,
+                    Some(prev) => Expr::binary(BinaryOp::And, prev, cond),
+                });
+            }
+            Node::Select { columns, rasters, keep_existing, drop, .. } => {
+                if !rasters.is_empty() {
+                    return Err(Error::unsupported("select: attaching a raster after group_by is not supported"));
+                }
+                let mut added = Vec::with_capacity(columns.len());
+                for col in columns {
+                    let meaning = match &col.value {
+                        Expr::Column(name) => find(&scope, name, "select")?,
+                        value => {
+                            let rewritten = rewrite(&scope, value, "select")?;
+                            let alone = OutputColumns { filter: None, columns: vec![rewritten.clone()] };
+                            nautilus_expr::result_columns(&expr_cols, &input_missing, &alone)
+                                .map_err(|e| e.at(format!("select: {}", col.name)))?;
+                            PostMeaning::Numeric(rewritten)
+                        }
+                    };
+                    added.push((col.name.clone(), meaning));
+                }
+                if let Some(dup) = names::twice(added.iter().map(|(n, _)| n)) {
+                    return Err(Error::invalid(format!("select: two columns {dup}")));
+                }
+                if *keep_existing {
+                    for name in drop {
+                        find(&scope, name, "select")?;
+                    }
+                    let mut next = Vec::with_capacity(scope.len() + added.len());
+                    for (name, meaning) in scope {
+                        if drop.contains(&name) {
+                            continue;
+                        }
+                        if let Some(pos) = added.iter().position(|(n, _)| n == &name) {
+                            next.push(added.remove(pos));
+                        } else {
+                            next.push((name, meaning));
+                        }
+                    }
+                    next.extend(added);
+                    scope = next;
+                } else {
+                    scope = added;
+                }
+            }
+            _ => return Err(Error::internal("unexpected node in post-aggregation transform")),
+        }
+    }
+
+    let mut expressions = OutputColumns { filter, columns: vec![] };
+    let mut post_cols = vec![];
+    let mut out_fields = vec![];
+    let mut zarr_arrays = vec![];
+
+    // Pre-collect computed expressions so we can resolve their types/nullability in one pass.
+    let mut expr_for_col: Vec<Option<usize>> = Vec::with_capacity(scope.len());
+    for (_, meaning) in &scope {
+        match meaning {
+            PostMeaning::Numeric(expr) => {
+                // Direct pass-through of an existing input column? Still route through expr if filter is set on blocks,
+                // or keep as `Input(idx)` for tables when it's a bare column reference!
+                if !is_block
+                    && let Expr::Column(name) = expr
+                    && let Some((_, _, idx)) = inputs.iter().find(|(n, _, _)| n == name)
+                {
+                    let _ = idx;
+                    expr_for_col.push(None);
+                } else {
+                    expr_for_col.push(Some(place_of(&mut expressions.columns, expr.clone())));
+                }
+            }
+            PostMeaning::PassThrough(_, _) | PostMeaning::AxisKey => expr_for_col.push(None),
+        }
+    }
+    let computed_meta = nautilus_expr::result_columns(&expr_cols, &input_missing, &expressions)?;
+
+    for ((name, meaning), expr_idx) in scope.into_iter().zip(expr_for_col) {
+        match (meaning, expr_idx) {
+            (PostMeaning::AxisKey, _) => {}
+            (PostMeaning::PassThrough(idx, field), _) => {
+                out_fields.push(Field::new(name, field.data_type().clone(), field.is_nullable()));
+                post_cols.push(PostColumn::Input(idx));
+            }
+            (PostMeaning::Numeric(Expr::Column(src)), None) => {
+                let (_, vt, idx) = inputs
+                    .iter()
+                    .find(|(n, _, _)| n == &src)
+                    .ok_or_else(|| Error::internal(format!("missing post input {src}")))?;
+                let nullable = reduction
+                    .table_schema()
+                    .and_then(|s| s.fields().get(*idx).map(|f| f.is_nullable()))
+                    .unwrap_or(true);
+                out_fields.push(Field::new(name, vt.arrow(), nullable));
+                post_cols.push(PostColumn::Input(*idx));
+            }
+            (PostMeaning::Numeric(_), Some(cidx)) => {
+                let meta = computed_meta[cidx];
+                if is_block {
+                    zarr_arrays.push((name, meta.value_type));
+                } else {
+                    out_fields.push(Field::new(name, meta.value_type.arrow(), meta.missing));
+                }
+                post_cols.push(PostColumn::Computed(cidx));
+            }
+            (PostMeaning::Numeric(_), None) => unreachable!(),
+        }
+    }
+
+    let table_schema = (!is_block).then(|| Arc::new(Schema::new(out_fields)));
+    Ok((PostTransform { inputs, expressions, columns: post_cols, table_schema }, zarr_arrays))
 }
 
 /// The place of an expression among the columns of an output, which it is added to unless it is there.

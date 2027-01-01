@@ -275,8 +275,7 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     # Types.
     (lambda: rows.with_column("a", value.cast("int8")).filter(col("a") + 1), ValueError, "filter: the condition is int8"),
     (lambda: labelled.filter(col("r") + 1), ValueError, "filter: the condition is float32"),
-    (lambda: labelled.select(a=col("r") + value.cast("float64")), ValueError, "select: a: add of float32 and float64; cast one"),
-    (lambda: labelled.select(a=value.cast("uint8") * 0.5), ValueError, "select: a: multiply of uint8 and 0.5"),
+    (lambda: labelled.select(a=value.cast("uint64") + value.cast("int64")), ValueError, "select: a: add of uint64 and int64; cast one"),
     (lambda: labelled.select(a=value.cast("int8") - 200), ValueError, "select: a: subtract of int8 and 200"),
     (lambda: labelled.select(a=(value > 0) + 1), ValueError, "select: a: add of bool and 1"),
     (lambda: labelled.filter(col("r") & (value > 1)), ValueError, "filter: & of float32; it takes bools"),
@@ -294,7 +293,6 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: images(16).select(f=fields), ValueError, r"select: f: the raster has the shape \(8, 8\), the window \(16, 16\)"),
     (lambda: labelled.group_by("month", "y").agg(n=nt.count()).write_zarr("o"), ValueError, "write_zarr: the keys month, y leave out 1 of the 2 dimensions"),
     (lambda: labelled.group_by("f").agg(n=nt.count()).write_zarr("o"), ValueError, "write_zarr: the keys f leave out 2 of"),
-    (lambda: pixels.write_zarr("o"), ValueError, "write_zarr: only the result of group_by"),
     (lambda: read(window=nt.Window(0, 0, 0, 8)), ValueError, "read_geotiff: Window"),
     (lambda: read(window=nt.Window(-1, 0, 8, 8)), ValueError, "read_geotiff: Window"),
     # Arguments that are something else.
@@ -303,7 +301,6 @@ MISTAKES: list[tuple[Callable[[], object], type[Exception], str]] = [
     (lambda: rows.rename({}), ValueError, "rename: expected at least one column"),
     (lambda: rows.with_column("a", 1), TypeError, "with_column: a: expected an expression"),
     (lambda: nt.plan([]), ValueError, "a run needs at least one output"),
-    (lambda: rows.group_by(), ValueError, "group_by: expected at least one key"),
     (lambda: rows.group_by(value), TypeError, "group_by: a key is the name"),
     (lambda: rows.group_by("a").agg(), ValueError, "agg: expected at least one aggregate"),
     (lambda: rows.group_by("a").agg(n=value), TypeError, "agg: n: expected an aggregate"),

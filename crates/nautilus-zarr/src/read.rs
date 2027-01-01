@@ -87,6 +87,14 @@ impl Group {
         Group::from_members(fetch, path, &members(fetch, path)?, used, missing)
     }
 
+    /// Opens all compatible arrays and coordinates of a group (used when a plan reads the whole group without
+    /// narrowing columns via `select` or `group_by`).
+    pub fn open_all(fetch: &dyn Fetch, path: &str, missing: Option<Literal>) -> Result<Group> {
+        let members = members(fetch, path)?;
+        let used: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+        Group::from_members(fetch, path, &members, &used, missing)
+    }
+
     /// Opens these arrays of a group and the coordinate array of each of their dimensions that has one, without
     /// looking for others.
     pub fn open(fetch: &dyn Fetch, path: &str, arrays: &[String]) -> Result<Group> {
@@ -418,6 +426,14 @@ impl Decoder for Chunks {
             let column = buffer.load(&mut self.zstd, bytes, shape);
             columns.push(column.map_err(|e| e.at(&split.reads[read].object))?);
         }
-        each(&Chunk { item: split.item, block, offset: Shape::zeros(shape.len()), shape, selected: None, columns })
+        each(&Chunk {
+            item: split.item,
+            block,
+            offset: Shape::zeros(shape.len()),
+            shape,
+            selected: None,
+            columns,
+            extra: vec![],
+        })
     }
 }

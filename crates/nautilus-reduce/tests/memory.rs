@@ -68,6 +68,7 @@ fn spec(keys: Vec<(String, KeyLayout)>, columns: Vec<ValueType>, aggregates: Vec
         aggregates,
         columns,
         grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
+        drop_nulls: true,
     })
 }
 
@@ -79,7 +80,8 @@ fn by_cell() -> Vec<(String, KeyLayout)> {
 fn measure(spec: &Arc<ReductionSpec>, place: Place, columns: &[Column<'static>]) -> Option<(i64, i64)> {
     let mut reduction = build(spec, place, vec![1].into()).unwrap();
     let shape = Shape::new(&[HEIGHT as u32, WIDTH as u32]);
-    let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(2), shape, selected: None, columns: vec![] };
+    let chunk =
+        Chunk { item: 0, block: 0, offset: Shape::zeros(2), shape, selected: None, columns: vec![], extra: vec![] };
     let before = LIVE.get();
     let (folded, folding) = peak(|| {
         chunk.strips().try_for_each(|cells| {
@@ -142,6 +144,7 @@ fn a_cast_count_sets_the_width_of_the_state() {
             shape: Shape::new(&[1, 1]),
             selected: None,
             columns: vec![],
+            extra: vec![],
         };
         let columns = [Column::dense(nautilus_core::Values::Float32(vec![0.5].into()), 2)];
         reduction.update(&Strip { chunk: &chunk, cells: 0..1, selected: None, columns: &columns }).unwrap();

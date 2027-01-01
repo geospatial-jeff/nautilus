@@ -567,7 +567,7 @@ impl Decoder for Tiles {
             });
         }
         let shape = ground.grid.shape(item, block);
-        each(&Chunk { item, block, offset: Shape::zeros(2), shape, selected: None, columns })
+        each(&Chunk { item, block, offset: Shape::zeros(2), shape, selected: None, columns, extra: vec![] })
     }
 }
 

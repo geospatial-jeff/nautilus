@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::DataType;
-use nautilus_core::physical::{HeldBy, KeyLayout, MergerSpec, PhysicalOutput, PhysicalPlan, Place, Route, Share};
+use nautilus_core::physical::{
+    HeldBy, KeyLayout, MergerSpec, PhysicalOutput, PhysicalPlan, Place, Route, Share, StreamOutput,
+};
 use nautilus_core::{BlockId, Error, Result, Split};
 use nautilus_parquet::Summary;
 use serde::{Deserialize, Serialize};
@@ -155,6 +157,10 @@ fn homes(
         let places = match output.held {
             HeldBy::Scan { .. } => 1,
             HeldBy::Owners { .. } => blocks as usize,
+            HeldBy::Stream(_) => {
+                routes.push(vec![]);
+                continue;
+            }
         };
         // Nearly every place has no group that is merged, and all of those share one list.
         let here: Arc<[Route]> = vec![Route::Here; groups].into();
@@ -183,6 +189,7 @@ fn homes(
                 let place = match output.held {
                     HeldBy::Scan { .. } => Place::Whole,
                     HeldBy::Owners { .. } => Place::Block(place as u32),
+                    HeldBy::Stream(_) => continue,
                 };
                 mergers.push(MergerSpec { output: number, place, parts: parts.into() });
             }
@@ -223,6 +230,7 @@ fn contributors(
             match output.held {
                 HeldBy::Scan { .. } => add(0),
                 HeldBy::Owners { .. } => split.blocks.iter().for_each(|&block| add(block as usize)),
+                HeldBy::Stream(_) => {}
             }
         }
     }
@@ -264,10 +272,23 @@ pub fn largest_payload(plan: &PhysicalPlan) -> Result<u64> {
 
 /// The most bytes of a finished part of an output, in the form in which a process without the sink sends it.
 fn part_bytes(output: &PhysicalOutput) -> u64 {
+    if let HeldBy::Stream(stream) = &output.held {
+        return match stream {
+            StreamOutput::Block { types, .. } => (types.len() as u64).saturating_mul(output.sink.encoder_bytes()),
+            StreamOutput::Table { schema, .. } => {
+                let row_bytes: u64 =
+                    schema.fields().iter().map(|f| f.data_type().primitive_width().unwrap_or(16) as u64 + 1).sum();
+                65_536u64.saturating_mul(row_bytes)
+            }
+        };
+    }
     let spec = &output.reduction;
     if spec.table_schema().is_none() {
         // One object per aggregate, and an encoder compresses each into the buffer that it keeps.
         return (spec.aggregates.len() as u64).saturating_mul(output.sink.encoder_bytes());
+    }
+    if spec.keys.iter().any(|(_, key)| matches!(key, KeyLayout::Hash(_))) || spec.keys.len() > 1 {
+        return 1 << 20;
     }
     // A table goes as it is: at most a row for each value of the key that varies within a split.
     let rows: u64 =
@@ -276,7 +297,7 @@ fn part_bytes(output: &PhysicalOutput) -> u64 {
         KeyLayout::Axis { values, .. } => widest(values),
         KeyLayout::Raster(labels) => widest(&labels.values),
         KeyLayout::Range { value_type, .. } => value_type.size() as u64 + 1,
-        KeyLayout::Cell { .. } => 0,
+        KeyLayout::Cell { .. } | KeyLayout::Hash(_) => 0,
     });
     let of_group = spec.group_keys.iter().map(|(_, values)| widest(values));
     let aggregates = spec.aggregates.iter().map(|aggregate| aggregate.result.size() as u64 + 1);

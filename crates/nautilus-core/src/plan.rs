@@ -48,10 +48,13 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
-    /// A Parquet file, or all `*.parquet` files of a directory.
+    /// One or more Parquet files, directories (including nested Hive partitions), or glob patterns.
     ReadParquet {
-        /// A path or an address.
+        /// A path, directory, or glob pattern (or the first path when `paths` is set).
         path: String,
+        /// Explicit list of paths/globs when reading multiple Parquet inputs together.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     /// The arrays of a Zarr group that have the dimensions of its largest one, and their coordinate arrays.
     ReadZarr {
@@ -78,7 +81,7 @@ pub enum Node {
         #[allow(missing_docs)]
         condition: Expr,
     },
-    /// Replaces the columns.
+    /// Replaces (or updates, when `keep_existing` is true) the columns.
     Select {
         #[allow(missing_docs)]
         input: usize,
@@ -87,8 +90,14 @@ pub enum Node {
         /// Columns whose values are labels of a raster. They can only be keys.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rasters: Vec<NamedRaster>,
+        /// When true, retain all columns from `input` not listed in `drop` or replaced by `columns`/`rasters`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_existing: bool,
+        /// Column names removed when `keep_existing` is true.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        drop: Vec<String>,
     },
-    /// One row per distinct value of the keys. Rows with a missing key are skipped.
+    /// One row per distinct value of the keys. Rows with a missing key are skipped unless `drop_nulls` is false.
     GroupBy {
         #[allow(missing_docs)]
         input: usize,
@@ -96,7 +105,18 @@ pub enum Node {
         keys: Vec<String>,
         #[allow(missing_docs)]
         aggregates: Vec<AggregateCall>,
+        /// Whether rows with any missing grouping key are skipped (default `true`).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        drop_nulls: bool,
     },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// A column of a [`Node::Select`].
@@ -206,7 +226,7 @@ pub enum Expr {
         #[allow(missing_docs)]
         to: ValueType,
     },
-    /// Two operands of one type. There is no promotion: the Python side writes the casts.
+    /// Two operands (numeric operands safely promote to a common type).
     Binary {
         #[allow(missing_docs)]
         op: BinaryOp,
@@ -214,6 +234,22 @@ pub enum Expr {
         left: Box<Expr>,
         #[allow(missing_docs)]
         right: Box<Expr>,
+    },
+    /// A unary operation on one operand.
+    Unary {
+        #[allow(missing_docs)]
+        op: UnaryOp,
+        #[allow(missing_docs)]
+        value: Box<Expr>,
+    },
+    /// Conditional expression: `then` where `condition` is true (and not missing), else `otherwise`.
+    When {
+        #[allow(missing_docs)]
+        condition: Box<Expr>,
+        #[allow(missing_docs)]
+        then: Box<Expr>,
+        #[allow(missing_docs)]
+        otherwise: Box<Expr>,
     },
     /// The negation of a bool.
     Not(Box<Expr>),
@@ -226,6 +262,19 @@ pub enum Expr {
     },
 }
 
+/// What [`Expr::Unary`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum UnaryOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Ln,
+    IsNull,
+    IsNotNull,
+}
+
 /// What [`Expr::Binary`] computes. Comparisons give a bool; `and` and `or` take bools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +285,10 @@ pub enum BinaryOp {
     Multiply,
     /// Of integers in float64, as `/` in Python.
     Divide,
+    /// Remainder (`%`). Division by zero produces 0 for integers and NaN for floats.
+    Remainder,
+    /// Power (`**`), evaluated in floating point.
+    Power,
     Equal,
     NotEqual,
     Less,

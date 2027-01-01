@@ -371,6 +371,13 @@ impl Fetch for Cache {
         Ok(found.into_iter().map(|listed| (listed.name, listed.size)).collect())
     }
 
+    fn list_recursive(&self, address: &str) -> Result<Vec<(String, u64)>> {
+        let found = self.timed(|| self.0.store.list_recursive(address))?;
+        let versions = found.iter().filter_map(|listed| Some((listed.name.as_str().into(), listed.version.clone()?)));
+        self.learn(versions.collect());
+        Ok(found.into_iter().map(|listed| (listed.name, listed.size)).collect())
+    }
+
     fn folders(&self, address: &str) -> Result<Vec<String>> {
         self.timed(|| self.0.store.folders(address))
     }

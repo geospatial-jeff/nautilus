@@ -33,6 +33,7 @@ fn keys(case: &Case, item: u32, place: &[usize], at: usize) -> Vec<Option<String
             let valid = column.valid.as_ref().is_none_or(|valid| valid[at] != 0);
             valid.then(|| each_type!(&column.values, values => values[at].to_string()))
         }
+        KeyLayout::Hash(_) => unreachable!("hash keys tested separately"),
     });
     of_group.chain(varying).collect()
 }

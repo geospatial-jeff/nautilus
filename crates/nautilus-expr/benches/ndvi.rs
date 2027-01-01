@@ -63,6 +63,7 @@ fn chunk(tile: &Tile, masks: bool) -> Chunk<'_> {
         shape: Shape::new(&[SIDE as u32; 2]),
         selected: None,
         columns: vec![band(&tile.red), band(&tile.nir)],
+        extra: vec![],
     }
 }
 

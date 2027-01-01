@@ -44,12 +44,16 @@ engine does follows from where the key varies:
 | the place along one axis | `latitude` alone | an array along that axis |
 | a raster given by the user | `field_id` | an array indexed by label |
 | a table column of integers in a narrow range | `key` | an array indexed by value |
-| any other integer column | | none yet: the planner refuses it |
+| wide-range/computed integers, strings, dates/timestamps, multi-column composite keys, or `drop_nulls=False` | `city`, `("region", "acct")` | a hash table (`HashFold`), merged across threads and processes via Arrow IPC key batches |
+| no keys (global aggregation) | `group_by().agg(...)` | a single-slot reduction |
 
 The planner makes this choice, and it is the largest one it makes: an array indexed by key counted 1,776M rows/s where
 a hash table reached 1,279M. A key that is constant within a split may have any type, because the planner turns it
-into an index before the run. There can be any number of those. Of the other rows of this table a `group_by` can use
-one; two keys that vary within a split, such as `latitude` and `field_id`, are not built.
+into an index before the run. There can be any number of those. For keys that vary within a split, a single narrow
+integer key (with `drop_nulls=True`) uses the flat array, all cell dimensions together use a per-block dense array,
+and arbitrary-range integers, strings, dates/timestamps, multi-column composite keys, or `drop_nulls=False` use a
+hash table. Ungrouped outputs (`filter` / `select` without `group_by`) bypass state and stream directly from `scan` to
+`encode`; post-aggregation `filter` / `select` run inside `encode` right before compression.
 
 **Missing is one concept.** A column carries a mask of missing cells. Sources set it only from what the file
 declares to be missing: the nodata value of a GeoTIFF, an Arrow null, the `_FillValue` or `missing_value` attribute

@@ -30,12 +30,21 @@ fn reduction(shape: &[usize], key: KeyLayout, columns: Vec<ValueType>, of: [Aggr
         aggregates: of.into(),
         columns,
         grid: Arc::new(BlockGrid { axes, item_axis: None }),
+        drop_nulls: true,
     };
     build(&Arc::new(spec), Place::Whole, vec![1].into()).unwrap()
 }
 
 fn fold(into: &mut dyn Reduction, shape: Shape, selected: Option<&[u8]>, columns: &[Column<'_>]) {
-    let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(shape.len()), shape, selected: None, columns: vec![] };
+    let chunk = Chunk {
+        item: 0,
+        block: 0,
+        offset: Shape::zeros(shape.len()),
+        shape,
+        selected: None,
+        columns: vec![],
+        extra: vec![],
+    };
     for cells in chunk.strips() {
         let slice = |column: usize| columns[column].slice(cells.clone());
         let selected = selected.map(|kept| &kept[cells.clone()]);

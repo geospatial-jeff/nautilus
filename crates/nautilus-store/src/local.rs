@@ -47,6 +47,15 @@ pub(crate) fn read_local(reads: &[ReadRange], recorder: Option<&StoreRecorder>) 
 
 /// Lists local files directly under `address`, or returns `address` itself if it is a file.
 pub(crate) fn list_local(address: &str) -> Result<Vec<Listed>> {
+    list_local_inner(address, false)
+}
+
+/// Lists all local files recursively under `address`, or returns `address` itself if it is a file.
+pub(crate) fn list_local_recursive(address: &str) -> Result<Vec<Listed>> {
+    list_local_inner(address, true)
+}
+
+fn list_local_inner(address: &str, recursive: bool) -> Result<Vec<Listed>> {
     let path = Path::new(address.strip_prefix("file://").unwrap_or(address));
     let failed = |e: std::io::Error| Error::io(format!("{}: {e}", path.display()));
     let about = path.metadata().map_err(failed)?;
@@ -55,16 +64,24 @@ pub(crate) fn list_local(address: &str) -> Result<Vec<Listed>> {
         return Ok(vec![file(path, about.len())]);
     }
     let mut found = vec![];
-    for entry in path.read_dir().map_err(failed)? {
-        let entry = entry.map_err(failed)?.path();
-        // Not the entry's own metadata: that of a link is not that of the file.
-        let about = entry.metadata().map_err(failed)?;
-        if about.is_file() {
-            found.push(file(&entry, about.len()));
-        }
-    }
+    walk_local(path, recursive, &mut found)?;
     found.sort();
     Ok(found)
+}
+
+fn walk_local(dir: &Path, recursive: bool, found: &mut Vec<Listed>) -> Result<()> {
+    let failed = |p: &Path, e: std::io::Error| Error::io(format!("{}: {e}", p.display()));
+    for entry in dir.read_dir().map_err(|e| failed(dir, e))? {
+        let entry = entry.map_err(|e| failed(dir, e))?.path();
+        // Not the entry's own metadata: that of a link is not that of the file.
+        let about = entry.metadata().map_err(|e| failed(&entry, e))?;
+        if about.is_file() {
+            found.push(Listed { name: entry.display().to_string(), size: about.len(), version: None });
+        } else if recursive && about.is_dir() {
+            walk_local(&entry, true, found)?;
+        }
+    }
+    Ok(())
 }
 
 /// Lists names of subdirectories directly under `address`, sorted.

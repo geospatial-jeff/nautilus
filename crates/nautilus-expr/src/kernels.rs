@@ -3,7 +3,7 @@
 //! No loop but the search in a long list branches on a cell, so that the compiler can turn it into vector instructions.
 //! `benches/ndvi.rs` shows when one of those that NDVI needs has lost them.
 
-use nautilus_core::plan::BinaryOp;
+use nautilus_core::plan::{BinaryOp, UnaryOp};
 use nautilus_core::{Column, Native, Shape, Values, each_type};
 
 /// Runs `$body` with both operands bound to slices of the same type.
@@ -20,7 +20,7 @@ macro_rules! same_type {
 pub fn binary(op: BinaryOp, a: &Values<'_>, b: &Values<'_>, out: &mut Values<'static>, cells: usize) {
     use BinaryOp::*;
     match op {
-        Add | Subtract | Multiply | Divide => {
+        Add | Subtract | Multiply | Divide | Remainder | Power => {
             same_type!(a, b, [Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64], a, b => {
                 arithmetic(op, a, b, typed(out, cells))
             })
@@ -33,6 +33,137 @@ pub fn binary(op: BinaryOp, a: &Values<'_>, b: &Values<'_>, out: &mut Values<'st
     }
 }
 
+/// Unary numeric operations: `Neg`, `Abs`, `Sqrt`, `Ln`.
+pub fn unary(op: UnaryOp, value: &Values<'_>, out: &mut Values<'static>, cells: usize) {
+    match op {
+        UnaryOp::Neg => match (value, out) {
+            (Values::Int8(a), Values::Int8(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_neg())
+            }
+            (Values::Int16(a), Values::Int16(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_neg())
+            }
+            (Values::Int32(a), Values::Int32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_neg())
+            }
+            (Values::Int64(a), Values::Int64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_neg())
+            }
+            (Values::Float32(a), Values::Float32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = -v)
+            }
+            (Values::Float64(a), Values::Float64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = -v)
+            }
+            _ => unreachable!("compile checks signed/float type for neg"),
+        },
+        UnaryOp::Abs => match (value, out) {
+            (Values::Int8(a), Values::Int8(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_abs())
+            }
+            (Values::Int16(a), Values::Int16(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_abs())
+            }
+            (Values::Int32(a), Values::Int32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_abs())
+            }
+            (Values::Int64(a), Values::Int64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.wrapping_abs())
+            }
+            (Values::UInt8(a), Values::UInt8(o)) => o.to_mut()[..cells].copy_from_slice(&a[..cells]),
+            (Values::UInt16(a), Values::UInt16(o)) => o.to_mut()[..cells].copy_from_slice(&a[..cells]),
+            (Values::UInt32(a), Values::UInt32(o)) => o.to_mut()[..cells].copy_from_slice(&a[..cells]),
+            (Values::UInt64(a), Values::UInt64(o)) => o.to_mut()[..cells].copy_from_slice(&a[..cells]),
+            (Values::Float32(a), Values::Float32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.abs())
+            }
+            (Values::Float64(a), Values::Float64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.abs())
+            }
+            _ => unreachable!("compile checks numeric type for abs"),
+        },
+        UnaryOp::Sqrt => match (value, out) {
+            (Values::Float32(a), Values::Float32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.sqrt())
+            }
+            (Values::Float64(a), Values::Float64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.sqrt())
+            }
+            _ => unreachable!("compile promotes sqrt to float"),
+        },
+        UnaryOp::Ln => match (value, out) {
+            (Values::Float32(a), Values::Float32(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.ln())
+            }
+            (Values::Float64(a), Values::Float64(o)) => {
+                o.to_mut()[..cells].iter_mut().zip(a.iter()).for_each(|(o, &v)| *o = v.ln())
+            }
+            _ => unreachable!("compile promotes log to float"),
+        },
+        UnaryOp::IsNull | UnaryOp::IsNotNull => unreachable!("null checks use null_check kernel"),
+    }
+}
+
+/// Computes `is_null` or `is_not_null` from the operand's validity mask.
+pub fn null_check(is_null: bool, mask: Option<&[u8]>, out: &mut Values<'static>, cells: usize) {
+    let out = bools(out, cells);
+    match mask {
+        None => out.fill(u8::from(!is_null)),
+        Some(m) if is_null => out.iter_mut().zip(m).for_each(|(o, &v)| *o = v ^ 1),
+        Some(m) => out.copy_from_slice(&m[..cells]),
+    }
+}
+
+/// Conditional selection: picks `then` where `cond` is true and valid, else `otherwise`.
+pub fn when_values(
+    cond: &[u8],
+    cond_mask: Option<&[u8]>,
+    then: &Values<'_>,
+    otherwise: &Values<'_>,
+    out: &mut Values<'static>,
+    cells: usize,
+) {
+    macro_rules! select_type {
+        ($($variant:ident),*) => {
+            match (then, otherwise, out) {
+                $((Values::$variant(t), Values::$variant(e), Values::$variant(o)) => {
+                    let o = &mut o.to_mut()[..cells];
+                    match cond_mask {
+                        None => {
+                            for i in 0..cells {
+                                o[i] = if cond[i] != 0 { t[i] } else { e[i] };
+                            }
+                        }
+                        Some(cm) => {
+                            for i in 0..cells {
+                                o[i] = if (cond[i] & cm[i]) != 0 { t[i] } else { e[i] };
+                            }
+                        }
+                    }
+                })*
+                _ => unreachable!("compile aligns when branches to one type"),
+            }
+        };
+    }
+    select_type!(Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64);
+}
+
+/// Validity mask for `When`: picks `then_mask` where `cond` is true and valid, else `else_mask`.
+pub fn when_mask(
+    cond: &[u8],
+    cond_mask: Option<&[u8]>,
+    then_mask: Option<&[u8]>,
+    else_mask: Option<&[u8]>,
+    out: &mut [u8],
+) {
+    for (i, dst) in out.iter_mut().enumerate() {
+        let take_then = cond[i] & cond_mask.map_or(1, |m| m[i]);
+        let tv = then_mask.map_or(1, |m| m[i]);
+        let ev = else_mask.map_or(1, |m| m[i]);
+        *dst = if take_then != 0 { tv } else { ev };
+    }
+}
+
 fn zip<T: Copy, O>(a: &[T], b: &[T], out: &mut [O], f: impl Fn(T, T) -> O) {
     out.iter_mut().zip(a.iter().zip(b)).for_each(|(out, (&a, &b))| *out = f(a, b));
 }
@@ -42,6 +173,8 @@ trait Number: Native {
     fn subtract(self, other: Self) -> Self;
     fn multiply(self, other: Self) -> Self;
     fn divide(self, other: Self) -> Self;
+    fn remainder(self, other: Self) -> Self;
+    fn power(self, other: Self) -> Self;
 }
 macro_rules! integers {
     ($($native:ty)*) => {$(impl Number for $native {
@@ -49,6 +182,8 @@ macro_rules! integers {
         fn subtract(self, other: Self) -> Self { self.wrapping_sub(other) }
         fn multiply(self, other: Self) -> Self { self.wrapping_mul(other) }
         fn divide(self, _: Self) -> Self { unreachable!("compile divides integers in float64") }
+        fn remainder(self, other: Self) -> Self { if other == 0 { 0 } else { self.wrapping_rem(other) } }
+        fn power(self, _: Self) -> Self { unreachable!("compile evaluates power in float64") }
     })*};
 }
 macro_rules! floats {
@@ -57,6 +192,8 @@ macro_rules! floats {
         fn subtract(self, other: Self) -> Self { self - other }
         fn multiply(self, other: Self) -> Self { self * other }
         fn divide(self, other: Self) -> Self { self / other }
+        fn remainder(self, other: Self) -> Self { self % other }
+        fn power(self, other: Self) -> Self { self.powf(other) }
     })*};
 }
 integers!(i8 i16 i32 i64 u8 u16 u32 u64);
@@ -67,7 +204,9 @@ fn arithmetic<T: Number>(op: BinaryOp, a: &[T], b: &[T], out: &mut [T]) {
         BinaryOp::Add => zip(a, b, out, T::add),
         BinaryOp::Subtract => zip(a, b, out, T::subtract),
         BinaryOp::Multiply => zip(a, b, out, T::multiply),
-        _ => zip(a, b, out, T::divide),
+        BinaryOp::Divide => zip(a, b, out, T::divide),
+        BinaryOp::Remainder => zip(a, b, out, T::remainder),
+        _ => zip(a, b, out, T::power),
     }
 }
 

@@ -162,14 +162,10 @@ mod tests {
         use BinaryOp::*;
         let column = Expr::column;
         let number = |n| Expr::Literal(Literal::Int(n));
-        let float = |n| Expr::Literal(Literal::Float(n));
         let is_in = |name, value| Expr::IsIn { value: Box::new(column(name)), values: vec![value] };
         let cases = [
             (column("sck"), "there is no column sck; the columns are red, nir, kind, height, clear"),
-            (Expr::binary(Add, column("red"), column("height")), "add of uint16 and float32; cast one of them"),
-            (Expr::binary(Less, column("red"), column("kind")), "less of uint16 and uint8; cast one of them"),
             (Expr::binary(Add, column("kind"), number(300)), "add: 300 is no uint8; cast the other operand"),
-            (Expr::binary(Multiply, float(0.5), column("red")), "multiply: 0.5 is no uint16; cast the other operand"),
             (Expr::binary(Equal, column("clear"), number(1)), "equal: 1 is no bool; cast the other operand"),
             (Expr::binary(Add, column("clear"), column("clear")), "add of bool; it needs numbers"),
             (Expr::binary(And, column("red"), column("nir")), "and of uint16; it needs bools"),
@@ -183,6 +179,18 @@ mod tests {
             assert_eq!((refused.kind, &refused.message[..]), (nautilus_core::ErrorKind::Invalid, message));
             assert_eq!(result_columns(&columns(), &[false; 5], &wrong).unwrap_err().message, message);
         }
+        // Safe numeric promotion works across compatible numeric types.
+        let promoted =
+            result_columns(&columns(), &[false; 5], &output(None, Expr::binary(Add, column("red"), column("height"))))
+                .unwrap();
+        assert_eq!(promoted[0].value_type, ValueType::Float32);
+        let promoted_lit = result_columns(
+            &columns(),
+            &[false; 5],
+            &output(None, Expr::binary(Multiply, Expr::Literal(Literal::Float(0.5)), column("red"))),
+        )
+        .unwrap();
+        assert_eq!(promoted_lit[0].value_type, ValueType::Float64);
         let refused = compile(&columns(), &[output(Some(column("kind")), column("red"))]).err().unwrap();
         assert_eq!(refused.message, "the condition must be bool, not uint8");
     }

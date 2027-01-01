@@ -35,8 +35,8 @@ use nautilus_core::physical::{HeldBy, MergerSpec, NEVER, PhysicalOutput, Place, 
 use nautilus_core::{Error, Operator, Rank, Result, Source, Split, Stage, ValueType, Wanted};
 
 pub use collect::Collect;
-use encode::{LocalEncode, RemoteEncode, Write};
-use scan::{Pixels, Scan, Use};
+use encode::{CompiledPost, LocalEncode, RemoteEncode, Write};
+use scan::{Pixels, Scan, StreamEmitter, Use};
 use state::{BlockOwner, FoldKeeper, Merger, Shares, StateHolder};
 
 pub(crate) const STATE: usize = 1;
@@ -62,6 +62,7 @@ pub fn state_costs(outputs: &[PhysicalOutput], splits: &[Split], instances: usiz
             match output.held {
                 HeldBy::Scan { .. } => open(0),
                 HeldBy::Owners { .. } => split.blocks.iter().for_each(|&block| open(block as usize)),
+                HeldBy::Stream(_) => {}
             }
         }
         for ((place, closes), opens) in places.into_iter().zip(opens) {
@@ -85,6 +86,7 @@ fn places(held: &HeldBy) -> impl Iterator<Item = (Place, &Arc<[Rank]>)> {
     let (whole, blocks) = match held {
         HeldBy::Scan { closes } => (Some((Place::Whole, closes)), &[][..]),
         HeldBy::Owners { closes } => (None, &closes[..]),
+        HeldBy::Stream(_) => (None, &[][..]),
     };
     whole.into_iter().chain((0..).map(Place::Block).zip(blocks))
 }
@@ -154,6 +156,7 @@ pub fn stages(
         let uses = outputs.iter().zip(&first).map(|(output, &first)| match &output.held {
             HeldBy::Scan { closes } => Ok(Use::Fold(Shares::new(output, Place::Whole, closes)?, first)),
             HeldBy::Owners { .. } => Ok(Use::PassOn(Pixels::default(), first)),
+            HeldBy::Stream(stream) => Ok(Use::Stream(StreamEmitter::new(stream.clone()), encode)),
         });
         Ok(Box::new(Scan {
             decoder: source.decoder(wanted)?,
@@ -178,14 +181,21 @@ pub fn stages(
         }))
     };
     let encoder = |_| -> Result<Box<dyn Operator>> {
+        let posts: Vec<_> = outputs
+            .iter()
+            .map(|output| output.post.as_ref().map(CompiledPost::new).transpose())
+            .collect::<Result<_>>()?;
         if has_sinks {
             let encoders = outputs.iter().map(|output| output.sink.encoder()).collect::<Result<_>>()?;
-            Ok(Box::new(LocalEncode { encoders, sink_stage: encode + 1 }))
+            Ok(Box::new(LocalEncode { encoders, posts, sink_stage: encode + 1 }))
         } else {
             let encoders = outputs.iter().map(|output| output.sink.encoder_elsewhere()).collect::<Result<_>>()?;
-            Ok(Box::new(RemoteEncode { encoders, encode_stage: encode }))
+            Ok(Box::new(RemoteEncode { encoders, posts, encode_stage: encode }))
         }
     };
+    if keepers.is_empty() {
+        keepers.push(Box::new(Noop));
+    }
     let stage = |name, op_class, keyed, instances| Stage { name, op_class, keyed, instances };
     let scans = stage("scan", "Scan", false, (0..instances).map(scan).collect::<Result<_>>()?);
     let mergers = share.map(|share| share.mergers.iter().map(merger).collect::<Result<Vec<_>>>()).transpose()?;
@@ -196,7 +206,7 @@ pub fn stages(
     if has_sinks {
         let sinks = outputs.into_iter().enumerate();
         let sinks = sinks.map(|(output, planned)| {
-            let no_rows = planned.reduction.table_schema().map(RecordBatch::new_empty);
+            let no_rows = planned.output_schema().map(RecordBatch::new_empty);
             Box::new(Write { output, name: planned.name, sink: planned.sink, no_rows, end, rows: 0, bytes: 0 }) as _
         });
         stages.push(stage("sink", "Write", true, sinks.collect()));
@@ -254,4 +264,17 @@ fn check_share(share: &Share, outputs: &[PhysicalOutput]) -> Result<()> {
 
 pub(crate) fn unexpected(stage: &str) -> Error {
     Error::internal(format!("the {stage} stage got a payload of another stage"))
+}
+
+/// Placeholder operator for the `state` stage when all outputs stream directly from `scan` to `encode`.
+struct Noop;
+
+impl Operator for Noop {
+    fn on_data(&mut self, _: usize, _: nautilus_core::Payload, _: &dyn nautilus_core::Out) -> Result<()> {
+        Err(unexpected("state"))
+    }
+
+    fn on_advance(&mut self, _: Rank, _: &dyn nautilus_core::Out) -> Result<()> {
+        Ok(())
+    }
 }

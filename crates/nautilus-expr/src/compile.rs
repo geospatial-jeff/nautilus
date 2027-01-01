@@ -1,7 +1,7 @@
 //! From expressions to the list of steps: names and types are checked here, and what is the same becomes one step.
 
 use nautilus_core::physical::OutputColumns;
-use nautilus_core::plan::{BinaryOp, Expr, Literal};
+use nautilus_core::plan::{BinaryOp, Expr, Literal, UnaryOp};
 use nautilus_core::{Error, Result, ValueType, Values, each_type};
 
 use crate::present::where_true;
@@ -15,8 +15,24 @@ pub enum Step {
     Constant(Cells),
     /// Into the type of this step.
     Cast(usize),
-    /// Both operands have one type, for `Divide` a float.
+    /// Both operands have one type, for `Divide` and `Power` a float.
     Binary(BinaryOp, usize, usize),
+    /// A unary value operation (`Neg`, `Abs`, `Sqrt`, `Ln`).
+    Unary(UnaryOp, usize),
+    /// Whether the operand is missing (`is_null = true`) or present (`is_null = false`), reading `mask` (if any).
+    NullCheck {
+        /// `true` for `is_null`, `false` for `is_not_null`.
+        is_null: bool,
+        /// The operand's validity mask in [`Steps::masks`], or `None` if it can never be missing.
+        mask: Option<usize>,
+    },
+    /// Conditional selection: `then` where `cond` is true and valid, else `otherwise`.
+    When {
+        cond: usize,
+        cond_mask: Option<usize>,
+        then: usize,
+        otherwise: usize,
+    },
     Not(usize),
     /// Whether the cell is one of these, which are sorted and have its type.
     IsIn(usize, Cells),
@@ -47,6 +63,8 @@ pub enum Mask {
         left: (usize, Option<usize>),
         right: (usize, Option<usize>),
     },
+    /// Mask of `When`: takes `then` mask where `cond` is true and valid, else `otherwise` mask.
+    When { cond: (usize, Option<usize>), then: Option<usize>, otherwise: Option<usize> },
 }
 
 /// A step and its mask, the latter by its place in [`Steps::masks`]. `None` if nothing can be missing.
@@ -80,6 +98,37 @@ pub struct Steps {
 enum Operand {
     Cells(usize),
     Number(Literal),
+}
+
+/// Safe common numeric type for two operands, or `None` if they cannot be safely promoted.
+pub fn promote(a: ValueType, b: ValueType) -> Option<ValueType> {
+    use ValueType::*;
+    if a == b {
+        return Some(a);
+    }
+    if a == Bool || b == Bool {
+        return None;
+    }
+    let (a, b) = if matches!(a, Float32 | Float64) && !matches!(b, Float32 | Float64) { (b, a) } else { (a, b) };
+    match (a, b) {
+        (Float32, Float64) | (Float64, Float32) => Some(Float64),
+        (Int8 | Int16 | UInt8 | UInt16, Float32) => Some(Float32),
+        (Int32 | Int64 | UInt32 | UInt64, Float32) => Some(Float64),
+        (_, Float64) => Some(Float64),
+        (Int8, Int16) | (Int16, Int8) => Some(Int16),
+        (Int8 | Int16, Int32) | (Int32, Int8 | Int16) => Some(Int32),
+        (Int8 | Int16 | Int32, Int64) | (Int64, Int8 | Int16 | Int32) => Some(Int64),
+        (UInt8, UInt16) | (UInt16, UInt8) => Some(UInt16),
+        (UInt8 | UInt16, UInt32) | (UInt32, UInt8 | UInt16) => Some(UInt32),
+        (UInt8 | UInt16 | UInt32, UInt64) | (UInt64, UInt8 | UInt16 | UInt32) => Some(UInt64),
+        (UInt8, Int8 | Int16) | (Int8 | Int16, UInt8) => Some(Int16),
+        (UInt8, Int32) | (Int32, UInt8) => Some(Int32),
+        (UInt8, Int64) | (Int64, UInt8) => Some(Int64),
+        (UInt16, Int8 | Int16 | Int32) | (Int8 | Int16 | Int32, UInt16) => Some(Int32),
+        (UInt16, Int64) | (Int64, UInt16) => Some(Int64),
+        (UInt32, Int8 | Int16 | Int32 | Int64) | (Int8 | Int16 | Int32 | Int64, UInt32) => Some(Int64),
+        _ => None,
+    }
 }
 
 pub fn steps(columns: &[(String, ValueType)], outputs: &[OutputColumns]) -> Result<Steps> {
@@ -127,6 +176,7 @@ impl Steps {
                 Mask::Load(column) => missing[*column],
                 Mask::Both(a, b) => possible[*a] || possible[*b],
                 Mask::Decided { left, right, .. } => [left.1, right.1].iter().flatten().any(|&mask| possible[mask]),
+                Mask::When { then, otherwise, .. } => [*then, *otherwise].iter().flatten().any(|&mask| possible[mask]),
             });
         }
         possible
@@ -138,6 +188,7 @@ impl Steps {
 
     /// The step that computes `expr`.
     fn add(&mut self, columns: &[(String, ValueType)], expr: &Expr) -> Result<usize> {
+        let no_present = vec![false; columns.len()];
         match expr {
             Expr::Column(name) => {
                 let Some(at) = columns.iter().position(|(column, _)| column == name) else {
@@ -154,9 +205,31 @@ impl Steps {
                 let value = self.add(columns, value)?;
                 Ok(self.cast(value, *to))
             }
+            Expr::Unary { op, value } => {
+                let value = self.add(columns, value)?;
+                self.unary(*op, value, &no_present)
+            }
             Expr::Binary { op, left, right } => {
                 let (left, right) = (self.operand(columns, left)?, self.operand(columns, right)?);
                 self.binary(*op, left, right)
+            }
+            Expr::When { condition, then, otherwise } => {
+                let cond = self.add(columns, condition)?;
+                if self.type_of(cond) != ValueType::Bool {
+                    return Err(Error::invalid(format!(
+                        "when condition must be bool, not {}",
+                        self.type_of(cond).name()
+                    )));
+                }
+                let cond_mask = self.mask(cond, &no_present);
+                let then_op = self.operand(columns, then)?;
+                let else_op = self.operand(columns, otherwise)?;
+                let (then_step, else_step) = self.align_branches(then_op, else_op)?;
+                let result_type = self.type_of(then_step);
+                Ok(place_of(
+                    &mut self.steps,
+                    (Step::When { cond, cond_mask, then: then_step, otherwise: else_step }, result_type),
+                ))
             }
             Expr::Not(value) => {
                 let value = self.add(columns, value)?;
@@ -170,6 +243,81 @@ impl Steps {
                 self.is_in(value, values)
             }
         }
+    }
+
+    fn unary(&mut self, op: UnaryOp, value: usize, present: &[bool]) -> Result<usize> {
+        let vt = self.type_of(value);
+        match op {
+            UnaryOp::IsNull | UnaryOp::IsNotNull => {
+                let mask = self.mask(value, present);
+                Ok(place_of(
+                    &mut self.steps,
+                    (Step::NullCheck { is_null: op == UnaryOp::IsNull, mask }, ValueType::Bool),
+                ))
+            }
+            UnaryOp::Neg => {
+                if matches!(
+                    vt,
+                    ValueType::Bool | ValueType::UInt8 | ValueType::UInt16 | ValueType::UInt32 | ValueType::UInt64
+                ) {
+                    return Err(Error::invalid(format!("neg of {}; cast to a signed type", vt.name())));
+                }
+                Ok(place_of(&mut self.steps, (Step::Unary(op, value), vt)))
+            }
+            UnaryOp::Abs => {
+                if vt == ValueType::Bool {
+                    return Err(Error::invalid("abs of bool; it needs numbers"));
+                }
+                Ok(place_of(&mut self.steps, (Step::Unary(op, value), vt)))
+            }
+            UnaryOp::Sqrt | UnaryOp::Ln => {
+                if vt == ValueType::Bool {
+                    let op_name = if op == UnaryOp::Sqrt { "sqrt" } else { "log" };
+                    return Err(Error::invalid(format!("{op_name} of bool; it needs numbers")));
+                }
+                let value = self.for_float(value);
+                let out = self.type_of(value);
+                Ok(place_of(&mut self.steps, (Step::Unary(op, value), out)))
+            }
+        }
+    }
+
+    fn align_branches(&mut self, then: Operand, otherwise: Operand) -> Result<(usize, usize)> {
+        match (then, otherwise) {
+            (Operand::Cells(a), Operand::Cells(b)) => {
+                let (ta, tb) = (self.type_of(a), self.type_of(b));
+                let target = promote(ta, tb).ok_or_else(|| {
+                    Error::invalid(format!("when of {} and {}; cast one of them", ta.name(), tb.name()))
+                })?;
+                Ok((self.cast(a, target), self.cast(b, target)))
+            }
+            (Operand::Cells(a), Operand::Number(num)) => {
+                let (a, b) = self.align_with_literal("when", a, num)?;
+                Ok((a, b))
+            }
+            (Operand::Number(num), Operand::Cells(b)) => {
+                let (b, a) = self.align_with_literal("when", b, num)?;
+                Ok((a, b))
+            }
+            (Operand::Number(a), Operand::Number(b)) => {
+                let (ta, tb) = (own_type(a), own_type(b));
+                let target = promote(ta, tb).ok_or_else(|| {
+                    Error::invalid(format!("when of {} and {}; cast one of them", ta.name(), tb.name()))
+                })?;
+                Ok((self.constant(a, target)?, self.constant(b, target)?))
+            }
+        }
+    }
+
+    fn align_with_literal(&mut self, op_name: &str, cells: usize, number: Literal) -> Result<(usize, usize)> {
+        let vt = self.type_of(cells);
+        if matches!(number, Literal::Float(_)) && vt.is_integer() {
+            let promoted = self.cast(cells, ValueType::Float64);
+            let c = self.constant(number, ValueType::Float64).map_err(|e| e.at(op_name))?;
+            return Ok((promoted, c));
+        }
+        let c = self.constant(number, vt).map_err(|e| e.at(op_name))?;
+        Ok((cells, c))
     }
 
     fn operand(&mut self, columns: &[(String, ValueType)], expr: &Expr) -> Result<Operand> {
@@ -196,49 +344,59 @@ impl Steps {
     fn binary(&mut self, op: BinaryOp, left: Operand, right: Operand) -> Result<usize> {
         use BinaryOp::*;
         let compares = matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual);
+        let needs_float = matches!(op, Divide | Power);
         let (op, left, right) = match (left, right) {
             (left @ Operand::Number(_), right @ Operand::Cells(_)) if compares => (mirrored(op), right, left),
             other => (op, other.0, other.1),
         };
-        // Both operands of one type.
+        // Both operands of one type (with safe numeric promotion).
         let (op, left, right) = match (left, right) {
-            (Operand::Cells(left), Operand::Cells(right)) => (op, left, right),
+            (Operand::Cells(left), Operand::Cells(right)) => {
+                let (a, b) = (self.type_of(left), self.type_of(right));
+                if a != b {
+                    let target = promote(a, b).ok_or_else(|| {
+                        Error::invalid(format!("{} of {} and {}; cast one of them", name(op), a.name(), b.name()))
+                    })?;
+                    (op, self.cast(left, target), self.cast(right, target))
+                } else {
+                    (op, left, right)
+                }
+            }
             (Operand::Cells(left), Operand::Number(number)) if compares => {
                 let (op, left, number) = self.comparable(op, left, number)?;
                 (op, left, self.constant(number, self.type_of(left)).map_err(|e| e.at(name(op)))?)
             }
             (Operand::Cells(left), Operand::Number(number)) => {
-                let left = if op == Divide { self.for_division(left) } else { left };
-                (op, left, self.constant(number, self.type_of(left)).map_err(|e| e.at(name(op)))?)
+                let left = if needs_float { self.for_float(left) } else { left };
+                let (left, right) = self.align_with_literal(name(op), left, number)?;
+                (op, left, right)
             }
             (Operand::Number(number), Operand::Cells(right)) => {
-                let right = if op == Divide { self.for_division(right) } else { right };
-                (op, self.constant(number, self.type_of(right)).map_err(|e| e.at(name(op)))?, right)
+                let right = if needs_float { self.for_float(right) } else { right };
+                let (right, left) = self.align_with_literal(name(op), right, number)?;
+                (op, left, right)
             }
             (Operand::Number(left), Operand::Number(right)) => {
-                let float = |number| matches!(number, Literal::Float(_));
-                let to = if float(left) { ValueType::Float64 } else { own_type(right) };
+                let (ta, tb) = (own_type(left), own_type(right));
+                let to = promote(ta, tb).ok_or_else(|| {
+                    Error::invalid(format!("{} of {} and {}; cast one of them", name(op), ta.name(), tb.name()))
+                })?;
                 (op, self.constant(left, to)?, self.constant(right, to)?)
             }
         };
-        let (a, b) = (self.type_of(left), self.type_of(right));
-        if a != b {
-            let (op, a, b) = (name(op), a.name(), b.name());
-            return Err(Error::invalid(format!("{op} of {a} and {b}; cast one of them")));
-        }
+        let a = self.type_of(left);
         let logic = matches!(op, And | Or);
         if logic != (a == ValueType::Bool) && !compares {
             let needs = if logic { "bools" } else { "numbers" };
             return Err(Error::invalid(format!("{} of {}; it needs {needs}", name(op), a.name())));
         }
-        let (left, right) =
-            if op == Divide { (self.for_division(left), self.for_division(right)) } else { (left, right) };
+        let (left, right) = if needs_float { (self.for_float(left), self.for_float(right)) } else { (left, right) };
         let result = if logic || compares { ValueType::Bool } else { self.type_of(left) };
         Ok(place_of(&mut self.steps, (Step::Binary(op, left, right), result)))
     }
 
-    /// Integers are divided in float64.
-    fn for_division(&mut self, value: usize) -> usize {
+    /// Integers are promoted to float64 for floating-point operations (`/`, `**`, `sqrt`, `log`).
+    fn for_float(&mut self, value: usize) -> usize {
         if self.type_of(value).is_integer() { self.cast(value, ValueType::Float64) } else { value }
     }
 
@@ -303,10 +461,20 @@ impl Steps {
     /// matter to the output.
     fn mask(&mut self, step: usize, present: &[bool]) -> Option<usize> {
         let mask = match self.steps[step].0 {
-            Step::Constant(_) => return None,
+            Step::Constant(_) | Step::NullCheck { .. } => return None,
             Step::Load(column) if present[column] => return None,
             Step::Load(column) => Mask::Load(column),
-            Step::Cast(value) | Step::Not(value) | Step::IsIn(value, _) => return self.mask(value, present),
+            Step::Cast(value) | Step::Unary(_, value) | Step::Not(value) | Step::IsIn(value, _) => {
+                return self.mask(value, present);
+            }
+            Step::When { cond, cond_mask, then, otherwise } => {
+                let then_m = self.mask(then, present);
+                let else_m = self.mask(otherwise, present);
+                if then_m.is_none() && else_m.is_none() {
+                    return None;
+                }
+                Mask::When { cond: (cond, cond_mask), then: then_m, otherwise: else_m }
+            }
             Step::Binary(op, left, right) => match (op, self.mask(left, present), self.mask(right, present)) {
                 (_, None, None) => return None,
                 (BinaryOp::And | BinaryOp::Or, a, b) => {
@@ -388,6 +556,8 @@ fn name(op: BinaryOp) -> &'static str {
         BinaryOp::Subtract => "subtract",
         BinaryOp::Multiply => "multiply",
         BinaryOp::Divide => "divide",
+        BinaryOp::Remainder => "remainder",
+        BinaryOp::Power => "power",
         BinaryOp::Equal => "equal",
         BinaryOp::NotEqual => "not_equal",
         BinaryOp::Less => "less",

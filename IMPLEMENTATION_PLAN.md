@@ -43,21 +43,25 @@ machine or across worker daemons, inside a hard memory limit with no Python on t
 
 ---
 
-## Phase 2: Core query completeness
+## Phase 2: Core query completeness *(complete)*
 
 Lift the expression and grouping restrictions that block common real-world pipelines on Parquet, Zarr, and GeoTIFF.
 
-1. **Ungrouped outputs.** Allow `filter` / `select` pipelines to write to Parquet/Zarr or `collect()` without a
-   `group_by`.
-2. **Hash-table `group_by` for general keys.** Support arbitrary-range integers, strings, dates, and multi-column
-   composite keys alongside the existing narrow-range array fast path (`KeyLayout::Range`). Scan instances fold into
-   local hash tables and send hash-partitioned states to mergers; memory is accounted against the process budget and
-   fails with a clear error if state alone exceeds the limit (no spill to disk initially).
-3. **Post-aggregation transforms.** Allow `filter`, `select`, and a second `group_by` after `group_by(...).agg(...)`.
-4. **Broader Parquet inputs.** Accept lists of paths, globs, and nested directories, including files with missing
-   optional columns (schema union with nulls).
-5. **Expression gaps.** Add `when`/`otherwise`, `abs`, `between`, `lit`, mixed numeric promotion where safe, and
-   explicit null-key group handling.
+1. **Ungrouped outputs & global aggregations** *(done)*: `filter`/`select`/`with_column`/`drop`/`rename` pipelines
+   stream directly from `scan` to `encode` for `collect()`, `write_parquet()`, and `write_zarr()`, and 0-key
+   `group_by().agg(...)` computes global summaries.
+2. **Hash-table `group_by` for general keys** *(done)*: `HashFold` supports arbitrary-range and computed integers,
+   `Utf8`/`LargeUtf8` strings, `Date32`/`Date64`/`Timestamp`, multi-column composite keys, and explicit
+   `drop_nulls=False` alongside the existing flat-array fast path (`KeyLayout::Range`), with distributed wire merging
+   over Arrow IPC key batches (`State::keys`).
+3. **Post-aggregation transforms** *(done)*: `CompiledPost` runs post-aggregation `filter` (`HAVING`) and `select`
+   inside `LocalEncode`/`RemoteEncode` on both table and Zarr block outputs.
+4. **Broader Parquet inputs** *(done)*: `read_parquet` accepts lists of paths, globs (`*`, `**`, `?`, `[abc]`), and
+   nested Hive-partitioned directories on local disk and S3, unioning differing file schemas by column name with nulls
+   for missing optional columns and refusing type conflicts clearly.
+5. **Expressions & statistical aggregates** *(done)*: added `when`/`then`/`otherwise`, `lit`, unary `-a`, `abs`,
+   `sqrt`, `log`, `is_null`, `is_not_null`, `fill_null`, `between`, `%`, `**`, safe numeric promotion, Welford/Chan
+   parallel `var(ddof=0|1)` and `std(ddof=0|1)`, and boolean `any()`/`all()`.
 
 ---
 

@@ -62,6 +62,9 @@ pub struct State {
     /// Private to the reduction: only one built from the same
     /// [`ReductionSpec`](crate::physical::ReductionSpec) and place may read them.
     pub columns: Vec<Values<'static>>,
+    /// Distinct within-split keys for hash-table reductions (`None` for fixed-slot reductions). Row `i` corresponds to
+    /// slot `i` of every array in `columns`.
+    pub keys: Option<RecordBatch>,
     /// What was paid for it.
     pub lease: Lease,
 }

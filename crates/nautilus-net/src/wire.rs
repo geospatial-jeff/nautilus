@@ -390,8 +390,8 @@ pub(crate) fn check_crosses(payload: &Payload) -> Result<()> {
 enum Body {
     None,
     Bytes(Bytes),
-    /// The cells of its columns, one column after the other.
-    State(State),
+    /// The cells of its columns, one column after the other, plus optional Arrow IPC stream of hash keys.
+    State(State, Option<Bytes>),
     /// The objects one after the other.
     Files(Vec<Bytes>),
 }
@@ -401,7 +401,10 @@ impl Body {
         match self {
             Body::None => 0,
             Body::Bytes(bytes) => bytes.len() as u64,
-            Body::State(state) => state.columns.iter().map(|column| column.bytes()).sum(),
+            Body::State(state, keys) => {
+                state.columns.iter().map(|column| column.bytes()).sum::<u64>()
+                    + keys.as_ref().map_or(0, |b| b.len() as u64)
+            }
             Body::Files(files) => files.iter().map(|file| file.len() as u64).sum(),
         }
     }
@@ -467,7 +470,19 @@ impl Frame {
                     head.u8(type_code(column.value_type()));
                     head.len(column.len());
                 }
-                Body::State(state)
+                let keys_bytes = match &state.keys {
+                    Some(batch) => {
+                        let stream = Bytes::from(table_to_stream(batch)?);
+                        head.u8(1);
+                        head.len(stream.len());
+                        Some(stream)
+                    }
+                    None => {
+                        head.u8(0);
+                        None
+                    }
+                };
+                Body::State(state, keys_bytes)
             }
             Payload::NoState { group } => {
                 head.u8(NO_STATE);
@@ -509,7 +524,12 @@ impl Frame {
         match &self.body {
             Body::None => {}
             Body::Bytes(bytes) => parts.push(&bytes[..]),
-            Body::State(state) => parts.extend(state.columns.iter().map(|column| column.as_bytes())),
+            Body::State(state, keys) => {
+                parts.extend(state.columns.iter().map(|column| column.as_bytes()));
+                if let Some(keys) = keys {
+                    parts.push(&keys[..]);
+                }
+            }
             Body::Files(files) => parts.extend(files.iter().map(|file| &file[..])),
         }
         parts
@@ -530,11 +550,12 @@ pub(crate) struct Arriving {
 
 /// What the head of a payload says about its body.
 enum What {
-    /// The type and the number of cells of every column.
+    /// The type and the number of cells of every column, plus optional Arrow stream length of hash keys.
     State {
         group: u32,
         block: Option<BlockId>,
         columns: Vec<(ValueType, usize)>,
+        keys_len: Option<u64>,
     },
     NoState {
         group: u32,
@@ -576,7 +597,16 @@ impl Arriving {
                     add((cells as u64).checked_mul(value_type.size() as u64));
                     columns.push((value_type, cells));
                 }
-                What::State { group, block: (has_block != 0).then_some(block), columns }
+                let keys_len = match head.u8()? {
+                    0 => None,
+                    1 => {
+                        let len = head.u64()?;
+                        add(Some(len));
+                        Some(len)
+                    }
+                    code => return Err(Error::internal(format!("invalid state keys flag {code}"))),
+                };
+                What::State { group, block: (has_block != 0).then_some(block), columns, keys_len }
             }
             NO_STATE => What::NoState { group: head.u32()? },
             FILES => {
@@ -608,14 +638,18 @@ impl Arriving {
     /// their only copy on this side.
     pub(crate) async fn read<R: AsyncRead + Unpin>(self, reader: &mut R, body: u64) -> io::Result<Arrived> {
         let body = match self.what {
-            What::State { group, block, columns } => {
+            What::State { group, block, columns, keys_len } => {
                 let mut cells = Vec::with_capacity(columns.len());
                 for (value_type, len) in columns {
                     let mut column = Values::zeros(value_type, len);
                     reader.read_exact(column.as_bytes_mut()).await?;
                     cells.push(column);
                 }
-                Unchecked::State(State { group, block, columns: cells, lease: Lease::none() })
+                let keys_stream = match keys_len {
+                    Some(len) => Some(read_bytes(reader, len).await?),
+                    None => None,
+                };
+                Unchecked::State(State { group, block, columns: cells, keys: None, lease: Lease::none() }, keys_stream)
             }
             What::NoState { group } => Unchecked::Whole(Payload::NoState { group }),
             What::Files { name, cells, files } => {
@@ -645,8 +679,8 @@ pub(crate) struct Arrived {
 enum Unchecked {
     /// Nothing.
     Whole(Payload),
-    /// Its bools are to be looked at.
-    State(State),
+    /// Its bools are to be looked at, and its optional key stream decoded.
+    State(State, Option<Vec<u8>>),
     /// The Arrow stream of a table, to be read.
     Stream(Vec<u8>),
 }
@@ -657,10 +691,13 @@ impl Arrived {
     pub(crate) fn payload(self) -> Result<Payload> {
         match self.body {
             Unchecked::Whole(payload) => Ok(payload),
-            Unchecked::State(state) => {
+            Unchecked::State(mut state, keys_stream) => {
                 let is_wrong = |cells: &[u8]| cells.iter().any(|cell| *cell > 1);
                 if state.columns.iter().any(|column| matches!(column, Values::Bool(cells) if is_wrong(cells))) {
                     return Err(Error::internal("a state on the wire has a bool that is neither 0 nor 1"));
+                }
+                if let Some(stream) = keys_stream {
+                    state.keys = Some(table_from_stream(&stream)?);
                 }
                 Ok(Payload::State(state))
             }
@@ -810,7 +847,7 @@ mod tests {
             f64::values(vec![f64::NAN, 1e-300, f64::MAX]),
         ];
         let sent: Vec<_> = columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
-        let state = State { group: 9, block: Some(4), columns, lease: Lease::none() };
+        let state = State { group: 9, block: Some(4), columns, keys: None, lease: Lease::none() };
         let to = To::Instance { stage: 2, instance: 5 };
         let (got_to, output, payload) = cross(to, 3, Payload::State(state));
         assert_eq!((got_to, output), (to, 3));
@@ -823,7 +860,7 @@ mod tests {
 
     #[test]
     fn a_state_of_all_blocks_and_one_without_columns_cross() {
-        let state = State { group: 0, block: None, columns: vec![], lease: Lease::none() };
+        let state = State { group: 0, block: None, columns: vec![], keys: None, lease: Lease::none() };
         let (to, _, payload) = cross(To::Any { stage: 3 }, 0, Payload::State(state));
         assert_eq!(to, To::Any { stage: 3 });
         let Payload::State(state) = payload else { panic!("{payload:?} is no state") };
@@ -887,7 +924,8 @@ mod tests {
 
     #[test]
     fn a_bool_that_is_neither_0_nor_1_is_refused() {
-        let state = State { group: 0, block: None, columns: vec![u8::values(vec![0, 2])], lease: Lease::none() };
+        let state =
+            State { group: 0, block: None, columns: vec![u8::values(vec![0, 2])], keys: None, lease: Lease::none() };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let mut bytes = frame.parts().concat();
         // The code of the column's type follows the receiver, the output, the kind, the group, the block and the
@@ -907,7 +945,13 @@ mod tests {
 
     #[test]
     fn a_head_that_does_not_fit_its_body_is_an_error_and_no_panic() {
-        let state = State { group: 1, block: None, columns: vec![u16::values(vec![1, 2, 3])], lease: Lease::none() };
+        let state = State {
+            group: 1,
+            block: None,
+            columns: vec![u16::values(vec![1, 2, 3])],
+            keys: None,
+            lease: Lease::none(),
+        };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let bytes = frame.parts().concat();
         let header = Header::decode(bytes[..HEADER].try_into().unwrap()).unwrap();

@@ -128,7 +128,15 @@ pub enum Leader {
 pub fn arrange(splits: &mut [Split], outputs: &mut [PhysicalOutput], blocks: u32, instances: usize) -> Result<Leader> {
     let mut best = (Leader::Source, u64::MAX);
     let mut last = Leader::Source;
-    for leader in std::iter::once(Leader::Source).chain((0..outputs.len()).map(Leader::Output)) {
+    let leaders = std::iter::once(Leader::Source).chain(
+        outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| !matches!(output.held, HeldBy::Stream(_)))
+            .map(|(at, _)| Leader::Output(at)),
+    );
+    let candidates: Vec<_> = leaders.collect();
+    for leader in candidates {
         sort(splits, outputs, leader);
         close(splits, outputs, blocks);
         last = leader;
@@ -176,6 +184,7 @@ pub fn close(splits: &[Split], outputs: &mut [PhysicalOutput], blocks: u32) {
                 }
                 *closes = found.into_iter().map(Into::into).collect();
             }
+            HeldBy::Stream(_) => {}
         }
     }
 }

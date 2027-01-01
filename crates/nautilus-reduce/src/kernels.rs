@@ -354,6 +354,163 @@ pub(crate) fn mark(state: &Values<'_>, seen: &mut [u8]) {
     each_type!(state, state => mark(state, seen));
 }
 
+/// Sets the slots whose count is at least `min_count`.
+pub(crate) fn mark_at_least(counts: &Values<'_>, min_count: i64, seen: &mut [u8]) {
+    let Values::Int64(counts) = counts else { unreachable!("welford count is int64") };
+    seen.iter_mut().zip(counts.iter()).for_each(|(s, &n)| *s |= u8::from(n >= min_count));
+}
+
+/// Online Welford update for `(count, mean, m2)` across a strip.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn welford_update(
+    slots: Slots<'_>,
+    kept: Kept<'_>,
+    values: &Values<'_>,
+    counts: &mut Values<'static>,
+    means: &mut Values<'static>,
+    m2s: &mut Values<'static>,
+) {
+    let (Values::Int64(counts), Values::Float64(means), Values::Float64(m2s)) = (counts, means, m2s) else {
+        unreachable!("welford state must be (int64, float64, float64)")
+    };
+    let (counts, means, m2s) = (counts.to_mut(), means.to_mut(), m2s.to_mut());
+    each_type!(values, cells => {
+        welford_cells(slots, kept, cells, counts, means, m2s, |v| v as f64)
+    });
+}
+
+fn welford_cells<T: Copy>(
+    slots: Slots<'_>,
+    kept: Kept<'_>,
+    cells: &[T],
+    counts: &mut [i64],
+    means: &mut [f64],
+    m2s: &mut [f64],
+    to: impl Fn(T) -> f64 + Copy,
+) {
+    let mut step = |slot: usize, v: T| {
+        let x = to(v);
+        let n = counts[slot] + 1;
+        counts[slot] = n;
+        let delta = x - means[slot];
+        means[slot] += delta / (n as f64);
+        let delta2 = x - means[slot];
+        m2s[slot] += delta * delta2;
+    };
+    match (slots, kept) {
+        (Slots::One(slot), None) => {
+            for &v in cells {
+                step(slot, v);
+            }
+        }
+        (Slots::One(slot), Some(kept)) => {
+            for (&v, &k) in cells.iter().zip(kept) {
+                if k != 0 {
+                    step(slot, v);
+                }
+            }
+        }
+        (Slots::Cells(first), None) => {
+            for (i, &v) in cells.iter().enumerate() {
+                step(first + i, v);
+            }
+        }
+        (Slots::Cells(first), Some(kept)) => {
+            for (i, (&v, &k)) in cells.iter().zip(kept).enumerate() {
+                if k != 0 {
+                    step(first + i, v);
+                }
+            }
+        }
+        (Slots::Runs(runs), None) => {
+            for &(from, to_idx, slot) in runs {
+                for &v in &cells[from as usize..to_idx as usize] {
+                    step(slot as usize, v);
+                }
+            }
+        }
+        (Slots::Runs(runs), Some(kept)) => {
+            for &(from, to_idx, slot) in runs {
+                for (&v, &k) in cells[from as usize..to_idx as usize].iter().zip(&kept[from as usize..to_idx as usize])
+                {
+                    if k != 0 {
+                        step(slot as usize, v);
+                    }
+                }
+            }
+        }
+        (Slots::Index(index), None) => {
+            for (&slot, &v) in index.iter().zip(cells) {
+                step(slot as usize, v);
+            }
+        }
+        (Slots::Index(index), Some(kept)) => {
+            for ((&slot, &v), &k) in index.iter().zip(cells).zip(kept) {
+                if k != 0 {
+                    step(slot as usize, v);
+                }
+            }
+        }
+    }
+}
+
+/// Chan's parallel merge for two Welford `(count, mean, m2)` states.
+pub(crate) fn welford_merge(
+    n_a: &mut Values<'static>,
+    mean_a: &mut Values<'static>,
+    m2_a: &mut Values<'static>,
+    n_b: &Values<'_>,
+    mean_b: &Values<'_>,
+    m2_b: &Values<'_>,
+) {
+    let (
+        Values::Int64(n_a),
+        Values::Float64(mean_a),
+        Values::Float64(m2_a),
+        Values::Int64(n_b),
+        Values::Float64(mean_b),
+        Values::Float64(m2_b),
+    ) = (n_a, mean_a, m2_a, n_b, mean_b, m2_b)
+    else {
+        unreachable!("welford merge requires (int64, float64, float64)")
+    };
+    let (n_a, mean_a, m2_a) = (n_a.to_mut(), mean_a.to_mut(), m2_a.to_mut());
+    for i in 0..n_a.len() {
+        let nb = n_b[i];
+        if nb == 0 {
+            continue;
+        }
+        let na = n_a[i];
+        if na == 0 {
+            n_a[i] = nb;
+            mean_a[i] = mean_b[i];
+            m2_a[i] = m2_b[i];
+            continue;
+        }
+        let total = na + nb;
+        let delta = mean_b[i] - mean_a[i];
+        let (naf, nbf, totf) = (na as f64, nb as f64, total as f64);
+        mean_a[i] += delta * (nbf / totf);
+        m2_a[i] += m2_b[i] + delta * delta * (naf * nbf / totf);
+        n_a[i] = total;
+    }
+}
+
+/// Converts Welford `m2` + `counts` into variance or standard deviation with `ddof` (`0` or `1`).
+pub(crate) fn welford_finish(m2s: &mut Values<'static>, counts: &Values<'_>, ddof: i64, take_sqrt: bool) {
+    let (Values::Float64(m2s), Values::Int64(counts)) = (m2s, counts) else {
+        unreachable!("welford finish requires (float64, int64)")
+    };
+    for (m2, &n) in m2s.to_mut().iter_mut().zip(counts.iter()) {
+        if n <= ddof {
+            *m2 = f64::NAN;
+        } else {
+            let var = (*m2 / ((n - ddof) as f64)).max(0.0);
+            *m2 = if take_sqrt { var.sqrt() } else { var };
+        }
+    }
+}
+
 /// Turns sums into means. A slot without values becomes NaN, which its mask hides.
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn divide(sums: &mut Values<'static>, counts: &Values<'_>) {

@@ -21,6 +21,7 @@ fn replay(plan: &PhysicalPlan) -> Vec<u64> {
                 match output.held {
                     HeldBy::Scan { .. } => vec![(at, None, group)],
                     HeldBy::Owners { .. } => split.blocks.iter().map(|&block| (at, Some(block), group)).collect(),
+                    HeldBy::Stream(_) => vec![],
                 }
             };
             plan.outputs.iter().enumerate().flat_map(of).collect()

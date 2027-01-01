@@ -13,4 +13,6 @@ TESTS = {
     "satellite-images": "satellite",
     "crop-moisture": "moisture",
     "monthly-means": "monthly",
+    "provider-zones": "queries",
+    "high-fare-trips": "queries",
 }

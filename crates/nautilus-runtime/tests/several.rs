@@ -154,7 +154,13 @@ impl Peers for Port {
 }
 
 fn part(sum: u64, lease: Lease) -> Payload {
-    Payload::State(State { group: 0, block: None, columns: vec![Values::UInt64(Cow::Owned(vec![sum]))], lease })
+    Payload::State(State {
+        group: 0,
+        block: None,
+        keys: None,
+        columns: vec![Values::UInt64(Cow::Owned(vec![sum]))],
+        lease,
+    })
 }
 
 /// The sum that a part brings, `None` for a process that had no split.

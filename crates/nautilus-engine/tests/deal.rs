@@ -344,6 +344,7 @@ fn every_process_finds_the_same_home_for_every_group() {
             let blocks: Vec<Option<u32>> = match &output.held {
                 HeldBy::Scan { .. } => vec![None],
                 HeldBy::Owners { closes } => (0..closes.len() as u32).map(Some).collect(),
+                HeldBy::Stream(_) => vec![],
             };
             for (place, &block) in blocks.iter().enumerate() {
                 for group in 0..output.reduction.groups {
@@ -355,6 +356,7 @@ fn every_process_finds_the_same_home_for_every_group() {
                         let closes = match &planned.physical.outputs[number].held {
                             HeldBy::Scan { closes } => closes[group as usize],
                             HeldBy::Owners { closes } => closes[place][group as usize],
+                            HeldBy::Stream(_) => NEVER,
                         };
                         let has_splits = who.contains(&(process as u32));
                         assert_eq!(closes != NEVER, has_splits, "{at}");

@@ -189,6 +189,18 @@ impl Store {
         local::list_local(address)
     }
 
+    /// All objects recursively under an address, sorted by name; the object itself if the address is one.
+    pub fn list_recursive(&self, address: &str) -> Result<Vec<Listed>> {
+        if is_s3(address) {
+            return self.remote.to_wait()?.io()?.block_on(self.remote.list_recursive(address));
+        }
+        if !Store::is_local(address) {
+            let message = format!("{address}: only local directories and s3:// addresses can be listed");
+            return Err(Error::unsupported(message));
+        }
+        local::list_local_recursive(address)
+    }
+
     /// The names, not the paths, of the folders directly under a local directory, sorted.
     pub fn folders(&self, address: &str) -> Result<Vec<String>> {
         local::folders_local(address)

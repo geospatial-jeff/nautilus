@@ -22,7 +22,7 @@ signatures and types, see the [API reference](api.md).
 
 | Function | What it does |
 |---|---|
-| `read_parquet(path)` | The rows of a Parquet file, or of all `*.parquet` files of a folder, on this machine or in an S3 bucket (`s3://bucket/folder`). |
+| `read_parquet(path)` | The rows of one or more Parquet files, directories (including nested Hive partitions), or glob patterns (`*`, `**`, `?`, `[abc]`), on this machine or in S3 (`s3://bucket/prefix`). Accepts a single path/glob or a list of paths; differing file schemas are unioned by column name with nulls for missing optional columns. |
 | `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr group (format 3), with its coordinates. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
 | `read_geotiff(source, window=…)` | The pixels of GeoTIFFs that show the same ground, a row per item and pixel. `window` is a `Window(row, column, height, width)` in pixels of the finest band, and a coarser band is repeated onto that grid. |
 
@@ -51,7 +51,7 @@ Python code runs between the start of a run and its result.
 | `.drop(*names)` | Remove these columns and keep the others. |
 | `.rename({old: new})` | Rename columns and keep the others. |
 | `.with_column(name, value)` | Add a column, or replace the one of this name, and keep the others. `value` is an expression or an `nt.raster`. |
-| `.group_by(*keys).agg(name=…)` | Grouped `sum`/`count`/`mean`/`min`/`max` per key. Each keyword names an output column, e.g. `.group_by("lat").agg(mean=col("temp").mean(), hi=col("temp").max())`. `col("temp").count()` is `COUNT(col)` — the values of that column that are not missing; `nt.count()` is the separate `COUNT(*)`, rows per key. Rows with a missing key are left out. `.cast("uint16")` on an aggregate sets its type. |
+| `.group_by(*keys, drop_nulls=True).agg(name=…)` | Grouped `sum`/`count`/`mean`/`var`/`std`/`min`/`max`/`any`/`all` per key, or global 0-key `.group_by().agg(…)`. Each keyword names an output column, e.g. `.group_by("lat").agg(mean=col("temp").mean(), sd=col("temp").std())`. `col("temp").count()` is `COUNT(col)` — non-missing values of that column; `nt.count()` is `COUNT(*)`. `drop_nulls=False` keeps missing keys as their own `null` group. `.cast("uint16")` on an aggregate sets its type. Post-aggregation `.filter(...)` (`HAVING`) and `.select(...)` are supported on both tables and Zarr arrays. |
 | `.count_by(key, count_col="count")` | Rows per key: short for `.group_by(key).agg(count=nt.count())`. |
 
 There is no `map`, `flat_map`, `apply`, `map_async`, `tokenize` or `explode`: the first four take a Python
@@ -74,15 +74,20 @@ warm.drop("temperature").group_by("site").agg(warmest=col("f").max()).collect()
 
 ### Expressions
 
-`col("name")` is a value per cell, and operators make others from it. Two columns must have the same type;
-nothing is converted unless you say so with `.cast`.
+`col("name")` is a value per cell, `nt.lit(value)` wraps a scalar literal, and operators make others from them.
+Mixed numeric types promote automatically when lossless (e.g. `int16 + int64 -> int64`, `uint8 * 0.5 -> float64`,
+`float32 + float64 -> float64`); incompatible pairs such as `uint64 + int64` require an explicit `.cast(...)`.
 
 | Expression | What it gives |
 |---|---|
-| `a + b`, `a - b`, `a * b` | The type of the operands. A number takes the type of the column, so `col("n") * 0.5` needs a float column. Integers wrap around as in numpy. |
-| `a / b` | The type of the operands for floats, float64 for integers. |
-| `==`, `!=`, `<`, `<=`, `>`, `>=` | A bool. An integer column can also be compared with a number such as `0.5`. |
+| `a + b`, `a - b`, `a * b`, `a % b` | Promoted numeric type of the operands. Integers wrap around as in numpy. |
+| `a / b`, `a ** b` | Promoted float type (`float32` if both are `float32`, otherwise `float64`). |
+| `-a`, `a.abs()` | Negation and absolute value (same numeric type). |
+| `a.sqrt()`, `a.log()` | Square root and natural logarithm (`float32` for `float32`, otherwise `float64`). |
+| `==`, `!=`, `<`, `<=`, `>`, `>=`, `a.between(lo, hi)` | A bool. An integer column can also be compared with a float literal such as `0.5`. |
 | `a & b`, `a \| b`, `~a` | A bool, from bools. Put each comparison in parentheses: `(col("a") > 0) & (col("b") < 5)`. |
+| `a.is_null()`, `a.is_not_null()`, `a.fill_null(v)` | Null predicates (bool) and null replacement. |
+| `nt.when(cond).then(a).otherwise(b)` | Conditional expression (missing `cond` selects `otherwise`). |
 | `.is_in([4, 5, 6])` | Whether the value is one of these numbers. |
 | `.cast("float32")` | The value in another type, named and converted as in numpy. |
 
@@ -99,20 +104,19 @@ fahrenheit.group_by("station").agg(warmest=col("warm").max(), rows=nt.count()).c
 
 ### Which keys work
 
-What a key can be depends on where its value changes. A key that cannot be used raises
-`NotImplementedError` before any data is read.
-
-| Key | Example | How many |
+| Key | Example | Notes |
 |---|---|---|
-| A column of the items of images, of any type | `"month"` | any number, beside one of the rows below |
-| The coordinate along which a Zarr array is read, if it has one value per chunk | `"time"` | one, beside one of the rows below |
-| All other dimensions of the cells | `"y", "x"` | together; the result has one value per cell, for `.write_zarr` |
-| Another coordinate of a Zarr group | `"latitude"` | one |
-| A raster | `field=nt.raster(fields)` | one |
-| An integer column whose values span at most 4,194,304 | `"station"` | one |
+| No keys (global aggregation) | `.group_by().agg(…)` | One summary row for the whole dataset |
+| Narrow-range integer column (≤ 4,194,304 span) | `"station"` | Uses a fast flat-array state when single key with `drop_nulls=True` |
+| Arbitrary-range integers, computed integers, strings (`Utf8`/`LargeUtf8`), `Date32`/`Date64`/`Timestamp` | `"city"`, `"acct_id"`, `"day"` | Uses a hash table, alone or in multi-column composite keys (`group_by("city", "day")`), and with `drop_nulls=False` |
+| A column of the items of images, of any type | `"month"` | Constant within a split; any number beside the rows above or below |
+| The coordinate along which a Zarr array is read, if it has one value per chunk | `"time"` | Constant within a split |
+| All other dimensions of the cells | `"y", "x"` | One value per cell, for `.write_zarr` |
+| Another coordinate of a Zarr group or a raster | `"latitude"`, `field=nt.raster(fields)` | Works alone or combined in multi-column keys |
 
-A computed key has no range in the headers, so cast it to an integer type of 8 or 16 bits. Columns of the
-items, coordinates, dimensions and rasters can be keys and nothing else: they cannot stand in an expression.
+String, date, and timestamp columns can be used as grouping keys and carried through ungrouped projections,
+but cannot appear inside numeric expressions. Columns of items, coordinates, dimensions, and rasters can be
+keys or ungrouped output columns.
 
 ## Joining
 
@@ -135,9 +139,10 @@ To give every pixel the number of its field, no join is needed: a raster of labe
 
 ## Union
 
-There is no `.union`. A folder of Parquet files is read as one table — every row from all files, duplicates
-kept, like SQL `UNION ALL`. The files must have the same columns, in the same order and of the same types; a
-mismatch raises when the dataset runs, not when you build it.
+There is no `.union`. `read_parquet` accepts a directory (including nested Hive-partitioned subdirectories),
+a glob pattern (`data/**/*.parquet`), or a list of paths and reads them as one table — every row from all
+files, duplicates kept, like SQL `UNION ALL`. Files with differing columns are unioned by column name with
+nulls for missing optional columns; a type conflict on the same column name raises `NotImplementedError`.
 
 ```python
 import pathlib
@@ -164,8 +169,9 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 | `nt.explain([outputs])` | What a run would do, as text, without running it. Takes `threads`, `memory` and `daemons` of `nt.run`. |
 | `nt.plan([outputs])` | The plan document as a dict, for a program to inspect, store or compare. It says what you asked for and not how the engine would do it, and opens no file. |
 
-Only the result of `.group_by(…).agg(…)` can be collected or written, and no verb can follow it. All outputs
-of a run must read the same input. An output that exists already is refused and not replaced.
+Ungrouped pipelines (`filter`/`select`/`with_column`/`drop`/`rename`), `.group_by(…).agg(…)` (including
+0-key global aggregations), and post-aggregation `.filter(…)` / `.select(…)` can all be collected or written.
+All outputs of a run must read the same input. An output that exists already is refused and not replaced.
 
 There is no whole-dataset `count`, `sort`, or `limit` combinator. Get the rows with `.collect()`, then count,
 sort, or slice the `pyarrow.Table`.

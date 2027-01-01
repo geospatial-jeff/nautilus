@@ -24,7 +24,7 @@ from nautilus._dataset import (
     run,
     run_async,
 )
-from nautilus._expr import Aggregate, Expr, col, count
+from nautilus._expr import Aggregate, Expr, col, count, lit, when
 from nautilus._native import Raster
 from nautilus._result import RunResult
 from nautilus._sources import Band, ImageSource
@@ -49,6 +49,7 @@ __all__ = [
     "col",
     "count",
     "explain",
+    "lit",
     "plan",
     "raster",
     "read_geotiff",
@@ -56,4 +57,5 @@ __all__ = [
     "read_zarr",
     "run",
     "run_async",
+    "when",
 ]

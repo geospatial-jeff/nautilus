@@ -142,6 +142,7 @@ impl World {
             keys,
             aggregates,
             grid: Arc::new(self.source.grid.clone()),
+            drop_nulls: true,
         }
     }
 
@@ -157,7 +158,7 @@ impl World {
         let columns =
             OutputColumns { filter: self.filter.clone(), columns: vec![Expr::column("value"), Expr::column("key")] };
         let reduction = Arc::new(self.spec(keys.clone()));
-        PhysicalOutput { name: name.to_string(), columns, reduction, held, sink: Box::new(sink) }
+        PhysicalOutput { name: name.to_string(), columns, reduction, held, post: None, sink: Box::new(sink) }
     }
 
     /// Deals the splits to this many processes, each a range of the rank order that may be empty, and gives each the

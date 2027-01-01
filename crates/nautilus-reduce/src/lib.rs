@@ -18,6 +18,7 @@
 //!
 //! Not built: more than one key that varies within a split, except the cell's place along all dimensions together.
 
+mod hash;
 mod kernels;
 
 use std::sync::Arc;
@@ -46,10 +47,17 @@ pub fn result_type(function: Function, value: Option<ValueType>) -> Result<Value
     match (function, value) {
         (Function::Count, _) => Ok(Int64),
         (_, None) => Err(Error::invalid("only a count needs no column")),
-        (Function::Mean, _) | (Function::Sum, Some(Float32 | Float64)) => Ok(Float64),
+        (Function::Mean | Function::Var | Function::VarPop | Function::Std | Function::StdPop, _)
+        | (Function::Sum, Some(Float32 | Float64)) => Ok(Float64),
         (Function::Sum, Some(Int8 | Int16 | Int32 | Int64)) => Ok(Int64),
         (Function::Sum, Some(Bool | UInt8 | UInt16 | UInt32 | UInt64)) => Ok(UInt64),
         (Function::Min | Function::Max, Some(value)) => Ok(value),
+        (Function::Any | Function::All, Some(Bool)) => Ok(Bool),
+        (Function::Any | Function::All, Some(other)) => Err(Error::invalid(format!(
+            "{} of {}; it needs a bool",
+            format!("{function:?}").to_lowercase(),
+            other.name()
+        ))),
     }
 }
 
@@ -63,6 +71,9 @@ pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Re
         )));
     }
     let layout = Layout::new(spec, place)?;
+    if place == Place::Whole && hash::should_use_hash(spec) {
+        return Ok(Box::new(hash::HashFold::new(spec.clone(), layout, closes)?));
+    }
     let groups = (0..spec.groups).map(|_| None).collect();
     let buffers = Buffers::default();
     Ok(Box::new(Fold { spec: spec.clone(), layout, closes, groups, open: 0, buffers }))
@@ -75,6 +86,11 @@ pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Re
 /// This is where a plan is refused that this crate cannot reduce, for its keys, its types or its casts.
 pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
     let layout = Layout::new(spec, place)?;
+    if place == Place::Whole && hash::should_use_hash(spec) {
+        // Validate hash key types upfront, then return conservative baseline per group.
+        let _ = hash::hash_parts(spec)?;
+        return Ok(hash::HASH_STATE_BASELINE);
+    }
     let mut per_slot = layout.parts.iter().map(|part| part.value_type.size()).sum::<usize>();
     if matches!(layout.mode, Mode::Block { .. }) {
         for (aggregate, from) in spec.aggregates.iter().zip(&layout.sources) {
@@ -89,32 +105,36 @@ pub fn state_bytes(spec: &ReductionSpec, place: Place) -> Result<u64> {
 
 /// One array of the state.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Part {
-    kind: Kind,
+pub(crate) struct Part {
+    pub(crate) kind: Kind,
     /// `None` for all rows.
-    column: Option<usize>,
-    value_type: ValueType,
+    pub(crate) column: Option<usize>,
+    pub(crate) value_type: ValueType,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Sum,
     Min,
     Max,
     Count,
     /// A bool: whether there was a value.
     Seen,
+    /// Dedicated Welford/Chan state triple `(count, mean, m2)` for `var` / `std`.
+    WelfordCount,
+    WelfordMean,
+    WelfordM2,
 }
 
 /// The parts that an aggregate is made of.
 #[derive(Clone, Copy)]
-struct Source {
-    values: usize,
+pub(crate) struct Source {
+    pub(crate) values: usize,
     /// A count or a flag, which says in which slots there is a result.
-    marks: usize,
+    pub(crate) marks: usize,
     /// Whether the aggregate may take `values` and needs no copy, because it is the last that reads them. Counts are
     /// finished after all others, which still read them.
-    last: bool,
+    pub(crate) last: bool,
 }
 
 /// Whether this reduction outputs per-cell blocks or grouped table rows.
@@ -126,12 +146,12 @@ enum Mode {
 }
 
 /// What follows from the spec and the place, before any cell is seen.
-struct Layout {
+pub(crate) struct Layout {
     slots: usize,
     mode: Mode,
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
     /// One per aggregate.
-    sources: Vec<Source>,
+    pub(crate) sources: Vec<Source>,
 }
 
 impl Layout {
@@ -146,12 +166,23 @@ impl Layout {
             if *result == ValueType::Bool && value_type != ValueType::Bool {
                 return Err(Error::unsupported(format!("{name}: an aggregate as bool")));
             }
-            let marks = layout.part(marks(spec, *column));
+            let marks = match function {
+                Function::Var | Function::VarPop | Function::Std | Function::StdPop => {
+                    layout.part(Part { kind: Kind::WelfordCount, column: *column, value_type: ValueType::Int64 })
+                }
+                _ => layout.part(marks(spec, *column)),
+            };
             let values = match function {
                 Function::Count => marks,
                 Function::Sum | Function::Mean => layout.part(Part { kind: Kind::Sum, column: *column, value_type }),
-                Function::Min => layout.part(Part { kind: Kind::Min, column: *column, value_type }),
-                Function::Max => layout.part(Part { kind: Kind::Max, column: *column, value_type }),
+                Function::Min | Function::All => layout.part(Part { kind: Kind::Min, column: *column, value_type }),
+                Function::Max | Function::Any => layout.part(Part { kind: Kind::Max, column: *column, value_type }),
+                Function::Var | Function::VarPop | Function::Std | Function::StdPop => {
+                    // Always place WelfordMean immediately before WelfordM2 right after WelfordCount.
+                    let _ =
+                        layout.part(Part { kind: Kind::WelfordMean, column: *column, value_type: ValueType::Float64 });
+                    layout.part(Part { kind: Kind::WelfordM2, column: *column, value_type: ValueType::Float64 })
+                }
             };
             layout.sources.push(Source { values, marks, last: false });
         }
@@ -193,6 +224,11 @@ impl Layout {
                 return Ok((shape.cells(), Mode::Block { block, shape }));
             }
             (Place::Whole, []) => 1,
+            (Place::Whole, _) if hash::should_use_hash(spec) => {
+                // Validate hash keys upfront; slots grow dynamically per group.
+                let _ = hash::hash_parts(spec)?;
+                0
+            }
             (Place::Whole, [(name, key)]) => match key {
                 KeyLayout::Cell { .. } => return refused(format!("the scan cannot hold a value per {name}")),
                 KeyLayout::Axis { dimension, values, .. } if *dimension < dimensions => values.len(),
@@ -203,12 +239,10 @@ impl Layout {
                     }
                     *len as usize
                 }
+                KeyLayout::Hash(_) => 0,
                 _ => return refused(format!("the key {name} for cells of {dimensions} dimensions")),
             },
-            (Place::Whole, keys) => {
-                let names: Vec<_> = keys.iter().map(|(name, _)| name.as_str()).collect();
-                return refused(format!("grouping by {}, which all vary within a split", names.join(", ")));
-            }
+            (Place::Whole, _) => 0,
         };
         let schema = spec.table_schema().ok_or_else(|| Error::internal("table reduction without a table schema"))?;
         Ok((slots, Mode::Table { schema }))
@@ -224,7 +258,9 @@ impl Layout {
 
     fn empty(&self) -> Vec<Values<'static>> {
         let empty = |part: &Part| match part.kind {
-            Kind::Sum | Kind::Count | Kind::Seen => Values::zeros(part.value_type, self.slots),
+            Kind::Sum | Kind::Count | Kind::Seen | Kind::WelfordCount | Kind::WelfordMean | Kind::WelfordM2 => {
+                Values::zeros(part.value_type, self.slots)
+            }
             Kind::Min => kernels::no_extreme::<false>(part.value_type, self.slots),
             Kind::Max => kernels::no_extreme::<true>(part.value_type, self.slots),
         };
@@ -260,7 +296,7 @@ fn marks(spec: &ReductionSpec, column: Option<usize>) -> Part {
 }
 
 /// The aggregates in the order in which `finish` makes them, see [`Source::last`].
-fn finishing_order(spec: &ReductionSpec) -> Vec<usize> {
+pub(crate) fn finishing_order(spec: &ReductionSpec) -> Vec<usize> {
     let mut order: Vec<usize> = (0..spec.aggregates.len()).collect();
     order.sort_by_key(|&at| spec.aggregates[at].function == Function::Count);
     order
@@ -369,7 +405,7 @@ fn find<'a>(
             }
             Ok(rows.contains(&1).then_some((Slots::Index(index), Some(rows))))
         }
-        KeyLayout::Cell { .. } => Err(Error::internal("a value per cell without a block")),
+        KeyLayout::Cell { .. } | KeyLayout::Hash(_) => Err(Error::internal("unexpected key layout in flat Fold")),
     }
 }
 
@@ -411,7 +447,7 @@ impl Fold {
     fn table(&self, schema: &SchemaRef, group: u32, parts: Vec<Values<'static>>) -> Result<RecordBatch> {
         let mut seen = vec![0; self.layout.slots];
         for (part, state) in self.layout.parts.iter().zip(&parts) {
-            if matches!(part.kind, Kind::Count | Kind::Seen) {
+            if matches!(part.kind, Kind::Count | Kind::Seen | Kind::WelfordCount) {
                 kernels::mark(state, &mut seen);
             }
         }
@@ -436,7 +472,9 @@ impl Fold {
                         keys.ok_or_else(|| Error::internal("a range beyond the type of its key"))?.into_arrow(None)
                     }
                 }
-                KeyLayout::Cell { .. } => return Err(Error::internal("cells are not rows")),
+                KeyLayout::Cell { .. } | KeyLayout::Hash(_) => {
+                    return Err(Error::internal("unexpected key layout in flat Fold"));
+                }
             });
         }
         for column in self.results(parts)? {
@@ -453,13 +491,32 @@ impl Fold {
             let (aggregate, Source { values, marks, last }) = (&self.spec.aggregates[at], self.layout.sources[at]);
             let valid = (aggregate.function != Function::Count).then(|| {
                 let mut valid = vec![0; self.layout.slots];
-                parts[marks].iter().for_each(|marks| kernels::mark(marks, &mut valid));
+                match aggregate.function {
+                    Function::Var | Function::Std => {
+                        if let Some(counts) = &parts[marks] {
+                            kernels::mark_at_least(counts, 2, &mut valid);
+                        }
+                    }
+                    Function::VarPop | Function::StdPop => {
+                        if let Some(counts) = &parts[marks] {
+                            kernels::mark_at_least(counts, 1, &mut valid);
+                        }
+                    }
+                    _ => {
+                        parts[marks].iter().for_each(|marks| kernels::mark(marks, &mut valid));
+                    }
+                }
                 valid
             });
             let part = if last { parts[values].take() } else { parts[values].clone() };
             let mut part = part.ok_or_else(|| Error::internal("a part was taken before its last reader"))?;
-            if let (Function::Mean, Some(counts)) = (aggregate.function, &parts[marks]) {
-                kernels::divide(&mut part, counts);
+            match (aggregate.function, &parts[marks]) {
+                (Function::Mean, Some(counts)) => kernels::divide(&mut part, counts),
+                (Function::Var, Some(counts)) => kernels::welford_finish(&mut part, counts, 1, false),
+                (Function::VarPop, Some(counts)) => kernels::welford_finish(&mut part, counts, 0, false),
+                (Function::Std, Some(counts)) => kernels::welford_finish(&mut part, counts, 1, true),
+                (Function::StdPop, Some(counts)) => kernels::welford_finish(&mut part, counts, 0, true),
+                _ => {}
             }
             if part.value_type() != aggregate.result {
                 part = kernels::cast(&part, valid.as_deref(), aggregate.result).ok_or_else(|| {
@@ -523,6 +580,13 @@ impl Reduction for Fold {
                 kernels::sum_and_count(slots, kept, &column.values, sums, state);
                 continue;
             }
+            if part.kind == Kind::WelfordCount {
+                let Some((column, _)) = column else { return Err(Error::internal("welford without column")) };
+                let (_, (_, means)) = parts.next().ok_or_else(|| Error::internal("missing welford mean"))?;
+                let (_, (_, m2s)) = parts.next().ok_or_else(|| Error::internal("missing welford m2"))?;
+                kernels::welford_update(slots, kept, &column.values, state, means, m2s);
+                continue;
+            }
             let fits = match (part.kind, column) {
                 (Kind::Count, _) => kernels::count(slots, kept, strip.cells.len(), state),
                 // Every row of this strip has a value in some column, and that column's part says so already.
@@ -540,6 +604,9 @@ impl Reduction for Fold {
                     kernels::extreme::<true>(slots, kept, &column.values, state);
                     true
                 }
+                (Kind::WelfordCount | Kind::WelfordMean | Kind::WelfordM2, _) => {
+                    return Err(Error::internal("unexpected standalone welford part"));
+                }
                 (_, None) => return Err(Error::internal("a part without a column")),
             };
             if !fits {
@@ -556,7 +623,8 @@ impl Reduction for Fold {
             self.open += 1;
             return Ok(());
         };
-        for (at, ((part, into), from)) in self.layout.parts.iter().zip(parts).zip(&state.columns).enumerate() {
+        let mut iter = self.layout.parts.iter().zip(parts).zip(&state.columns).enumerate();
+        while let Some((at, ((part, into), from))) = iter.next() {
             match part.kind {
                 Kind::Sum | Kind::Count => {
                     if !kernels::add(into, from) {
@@ -565,6 +633,16 @@ impl Reduction for Fold {
                 }
                 Kind::Min => kernels::extreme::<false>(Slots::Cells(0), None, from, into),
                 Kind::Max | Kind::Seen => kernels::extreme::<true>(Slots::Cells(0), None, from, into),
+                Kind::WelfordCount => {
+                    let (_, ((_, mean_into), mean_from)) =
+                        iter.next().ok_or_else(|| Error::internal("missing welford mean in merge"))?;
+                    let (_, ((_, m2_into), m2_from)) =
+                        iter.next().ok_or_else(|| Error::internal("missing welford m2 in merge"))?;
+                    kernels::welford_merge(into, mean_into, m2_into, from, mean_from, m2_from);
+                }
+                Kind::WelfordMean | Kind::WelfordM2 => {
+                    return Err(Error::internal("unexpected standalone welford part in merge"));
+                }
             }
         }
         Ok(())
@@ -575,7 +653,7 @@ impl Reduction for Fold {
         let closing =
             self.groups.iter_mut().zip(self.closes.iter()).enumerate().filter(|(_, (_, rank))| **rank <= mark);
         let states = closing.filter_map(|(group, (parts, _))| {
-            parts.take().map(|columns| State { group: group as u32, block, columns, lease: Lease::none() })
+            parts.take().map(|columns| State { group: group as u32, block, columns, keys: None, lease: Lease::none() })
         });
         let states: Vec<_> = states.collect();
         self.open -= states.len() as u64;
@@ -585,7 +663,7 @@ impl Reduction for Fold {
     fn take(&mut self, group: u32) -> Option<State> {
         let columns = self.groups.get_mut(group as usize)?.take()?;
         self.open -= 1;
-        Some(State { group, block: self.block(), columns, lease: Lease::none() })
+        Some(State { group, block: self.block(), columns, keys: None, lease: Lease::none() })
     }
 
     fn finish(&self, state: State) -> Result<ResultPart> {
@@ -630,13 +708,14 @@ mod tests {
             aggregates: vec![of],
             columns: vec![value, ValueType::Int64],
             grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
+            drop_nulls: true,
         })
     }
 
     /// Folds the first row.
     fn fold(into: &mut dyn Reduction, values: Values<'_>, keys: [i64; 4], selected: [u8; 4]) -> Result<()> {
         let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
-        let chunk = Chunk { item: 0, block: 0, offset, shape, selected: None, columns: vec![] };
+        let chunk = Chunk { item: 0, block: 0, offset, shape, selected: None, columns: vec![], extra: vec![] };
         let columns = [Column::dense(values, 2), Column::dense(Values::Int64(keys.to_vec().into()), 2)];
         into.update(&Strip { chunk: &chunk, cells: 0..4, selected: Some(&selected), columns: &columns })
     }
@@ -680,7 +759,7 @@ mod tests {
             let spec = Arc::new(ReductionSpec { group_of_item: vec![0, 1, 2].into(), groups: 3, ..(*one).clone() });
             let fold = |into: &mut dyn Reduction, item: u32, value: i64| {
                 let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
-                let chunk = Chunk { item, block: 0, offset, shape, selected: None, columns: vec![] };
+                let chunk = Chunk { item, block: 0, offset, shape, selected: None, columns: vec![], extra: vec![] };
                 let columns = [value, 0].map(|value| Column::dense(Values::Int64(vec![value; 4].into()), 2));
                 into.update(&Strip { chunk: &chunk, cells: 0..4, selected: None, columns: &columns }).unwrap();
             };
@@ -744,7 +823,6 @@ mod tests {
         refused(std::slice::from_ref(&y), count(), Place::Block(0), "grouping by y");
         refused(&[y.clone(), x, ("field", labels())], count(), Place::Block(0), "y, x, field");
         refused(&[y], count(), Place::Whole, "a value per y");
-        refused(&[("field", labels()), ("zone", labels())], count(), Place::Whole, "field, zone");
         let key = KeyLayout::Range { column: 0, low: 0, len: 1, value_type: ValueType::Float32 };
         refused(&[("key", key)], count(), Place::Whole, "the key key, a range of float32");
         refused(&[], aggregate(Function::Mean, ValueType::Bool), Place::Whole, "found: an aggregate as bool");

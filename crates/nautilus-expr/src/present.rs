@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use nautilus_core::plan::{BinaryOp, Expr};
+use nautilus_core::plan::{BinaryOp, Expr, UnaryOp};
 
 pub type Names<'a> = BTreeSet<&'a str>;
 
@@ -32,6 +32,14 @@ fn present(expr: &Expr) -> Present<'_> {
             let of = present(value);
             Present { when_true: of.when_false, when_false: of.when_true }
         }
+        Expr::Unary { op: UnaryOp::IsNotNull, value } => {
+            Present { when_true: either_way(value), when_false: Names::new() }
+        }
+        Expr::Unary { op: UnaryOp::IsNull, value } => {
+            Present { when_true: Names::new(), when_false: either_way(value) }
+        }
+        Expr::Unary { value, .. } => both_ways(either_way(value)),
+        Expr::When { then, otherwise, .. } => both_ways(&either_way(then) & &either_way(otherwise)),
         // All others give a missing cell as soon as an operand is missing.
         Expr::Binary { left, right, .. } => both_ways(&either_way(left) | &either_way(right)),
         Expr::Cast { value, .. } | Expr::IsIn { value, .. } => both_ways(either_way(value)),

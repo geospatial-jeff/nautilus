@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow::array::ArrayRef;
+
 use crate::{Column, ValueType};
 
 /// The place of a split in the order of a run, counted from 0. The planner gives it; nothing else orders splits.
@@ -154,8 +156,11 @@ impl Split {
 /// Which columns of a source a plan uses. Their order is the order of the columns in every chunk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wanted {
-    /// Names from the source's schema, each once, and none that varies only by item or along an axis.
+    /// Numeric/bool cell columns from the source's schema, each once, fed into `nautilus-expr`.
     pub columns: Vec<String>,
+    /// Non-numeric per-row Arrow columns (`Utf8`, `LargeUtf8`, `Date32`, `Date64`, `Timestamp`, etc.) passed through
+    /// as zero-copy [`ArrayRef`]s in [`Chunk::extra`].
+    pub extra: Vec<String>,
 }
 
 /// Cells of one block, or of a part of it.
@@ -172,8 +177,10 @@ pub struct Chunk<'a> {
     /// The filter: one byte per cell, 1 for those it kept; `None` keeps all. It is never folded into
     /// [`Column::valid`]: a dropped cell is no row, a missing one is a row that a count of rows includes.
     pub selected: Option<Cow<'a, [u8]>>,
-    /// The columns, in the order that the plan gives them.
+    /// The numeric/bool columns, in the order of [`Wanted::columns`].
     pub columns: Vec<Column<'a>>,
+    /// Non-numeric Arrow columns (length `shape.cells()`), in the order of [`Wanted::extra`].
+    pub extra: Vec<ArrayRef>,
 }
 
 impl Chunk<'_> {
@@ -228,7 +235,8 @@ mod tests {
         for shape in [&[5][..], &[3000], &[2, 1440], &[1, 3, 1024], &[4, 1]] {
             let shape = Shape::new(shape);
             let zero = Shape::zeros(shape.len());
-            let chunk = Chunk { item: 0, block: 0, offset: zero, shape, selected: None, columns: vec![] };
+            let chunk =
+                Chunk { item: 0, block: 0, offset: zero, shape, selected: None, columns: vec![], extra: vec![] };
             let mut next = 0;
             for strip in chunk.strips() {
                 assert_eq!(strip.start, next);
@@ -243,7 +251,8 @@ mod tests {
     #[test]
     fn a_strip_counts_what_its_filter_keeps() {
         let shape = Shape::new(&[STRIP_CELLS as u32]);
-        let chunk = Chunk { item: 0, block: 0, offset: Shape::zeros(1), shape, selected: None, columns: vec![] };
+        let chunk =
+            Chunk { item: 0, block: 0, offset: Shape::zeros(1), shape, selected: None, columns: vec![], extra: vec![] };
         let strip = |selected| Strip { chunk: &chunk, cells: 0..1000, selected, columns: &[] };
         assert_eq!(strip(None).kept(), 1000);
         assert_eq!(strip(Some(&[1; 1000][..])).kept(), 1000);

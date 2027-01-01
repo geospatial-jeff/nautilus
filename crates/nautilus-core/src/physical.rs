@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::plan::Expr;
 use crate::{BlockId, Error, Native, Rank, Result, Sink, Source, Split, ValueType, Wanted};
@@ -45,8 +45,104 @@ pub struct PhysicalOutput {
     pub reduction: Arc<ReductionSpec>,
     /// Who holds the state, and when groups close.
     pub held: HeldBy,
+    /// Optional post-aggregation `filter` and/or `select` applied before encoding.
+    pub post: Option<Arc<PostTransform>>,
     /// Where the result goes.
     pub sink: Box<dyn Sink>,
+}
+
+impl PhysicalOutput {
+    /// The Arrow schema of a table output (or `None` for a per-cell array output).
+    pub fn output_schema(&self) -> Option<SchemaRef> {
+        match &self.held {
+            HeldBy::Stream(StreamOutput::Table { schema, .. }) => Some(schema.clone()),
+            HeldBy::Stream(StreamOutput::Block { .. }) => None,
+            HeldBy::Scan { .. } | HeldBy::Owners { .. } => match &self.post {
+                Some(post) => post.table_schema.clone(),
+                None => self.reduction.table_schema(),
+            },
+        }
+    }
+}
+
+/// One column of an ungrouped streaming table output.
+#[derive(Clone, Debug)]
+pub enum StreamColumn {
+    /// Column computed by `Program`, indexed into `strip.columns`.
+    Cell {
+        /// Index into `strip.columns`.
+        index: usize,
+        /// Cell type.
+        value_type: ValueType,
+    },
+    /// Constant value per item (e.g. GeoTIFF scene metadata).
+    Item {
+        /// One value per item.
+        values: ArrayRef,
+    },
+    /// Coordinate value along one dimension.
+    Axis {
+        /// Dimension index.
+        dimension: usize,
+        /// One value per coordinate along `dimension`.
+        values: ArrayRef,
+    },
+    /// Zero-based coordinate index along one dimension (emitted as `int64`).
+    Dimension {
+        /// Dimension index.
+        dimension: usize,
+    },
+    /// Label from a 2D raster.
+    Raster(Arc<Labels>),
+    /// Non-numeric Arrow column from `chunk.extra[index]`.
+    Extra {
+        /// Index into `chunk.extra`.
+        index: usize,
+    },
+}
+
+/// How an ungrouped output streams chunks directly from `Scan` to `Encode` without holding reduction state.
+#[derive(Clone, Debug)]
+pub enum StreamOutput {
+    /// Emits Arrow `RecordBatch`es directly (for `write_parquet` and `collect`).
+    Table {
+        /// Output Arrow schema.
+        schema: SchemaRef,
+        /// Output column sources in schema order.
+        columns: Vec<StreamColumn>,
+        /// Grid of the source, for computing coordinates of each cell.
+        grid: Arc<crate::BlockGrid>,
+    },
+    /// Emits per-block `ResultData::Block` directly (for `write_zarr`), one block per `(item, block)`.
+    Block {
+        /// Source grid (with its `item_axis`), used to compute the flat output block ID.
+        grid: Arc<crate::BlockGrid>,
+        /// Output array value types in order, matching `strip.columns`.
+        types: Vec<ValueType>,
+    },
+}
+
+/// One column of a post-aggregation `select`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostColumn {
+    /// Pass-through of a column from the `group_by` result (by index in the input table or block columns).
+    Input(usize),
+    /// Computed by `PostTransform::expressions`, indexed into its output columns.
+    Computed(usize),
+}
+
+/// Post-aggregation `filter` and/or `select` applied to finished `ResultPart`s before encoding.
+#[derive(Clone, Debug)]
+pub struct PostTransform {
+    /// Numeric/bool columns from the `group_by` result fed to `nautilus-expr::compile`, paired with their index in
+    /// the input `RecordBatch` (or block `columns`).
+    pub inputs: Vec<(String, ValueType, usize)>,
+    /// Expressions compiled by `nautilus-expr` (`filter` and computed columns).
+    pub expressions: OutputColumns,
+    /// Output columns in order.
+    pub columns: Vec<PostColumn>,
+    /// Output Arrow schema when transforming `ResultData::Table`; `None` for `ResultData::Block`.
+    pub table_schema: Option<SchemaRef>,
 }
 
 /// The expressions of one output, compiled by `nautilus-expr`.
@@ -62,7 +158,7 @@ pub struct OutputColumns {
 ///
 /// A closing rank is the rank of the last split of a group plus one, so the group closes when the mark reaches it. It
 /// is [`NEVER`] for a group without a split.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum HeldBy {
     /// Every instance of the scan folds its own copy, and one keeper adds them up. For state that is small.
     Scan {
@@ -74,7 +170,29 @@ pub enum HeldBy {
         /// Per block, then per group: a block may be done with a group long before the last block is.
         closes: Vec<Arc<[Rank]>>,
     },
+    /// No reduction state: scan streams filtered/projected strips directly to Encode.
+    Stream(StreamOutput),
 }
+
+impl PartialEq for HeldBy {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (HeldBy::Scan { closes: a }, HeldBy::Scan { closes: b }) => a == b,
+            (HeldBy::Owners { closes: a }, HeldBy::Owners { closes: b }) => a == b,
+            (
+                HeldBy::Stream(StreamOutput::Table { schema: a, .. }),
+                HeldBy::Stream(StreamOutput::Table { schema: b, .. }),
+            ) => a == b,
+            (
+                HeldBy::Stream(StreamOutput::Block { types: a, .. }),
+                HeldBy::Stream(StreamOutput::Block { types: b, .. }),
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HeldBy {}
 
 /// Bytes that the reader pays for state together with the first split that needs it, and that are given back once the
 /// group's result is written.
@@ -106,6 +224,8 @@ pub struct ReductionSpec {
     pub aggregates: Vec<Aggregate>,
     /// The blocks of the source, with which a strip finds its place in the window.
     pub grid: Arc<crate::BlockGrid>,
+    /// Whether rows with any missing within-split key are skipped (default `true`).
+    pub drop_nulls: bool,
 }
 
 impl ReductionSpec {
@@ -118,19 +238,60 @@ impl ReductionSpec {
             fields.push(Field::new(name, values.data_type().clone(), true));
         }
         for (name, key) in &self.keys {
-            let data_type = match key {
+            let (data_type, nullable) = match key {
                 KeyLayout::Cell { .. } => return None,
-                KeyLayout::Axis { values, .. } => values.data_type().clone(),
-                KeyLayout::Raster(labels) => labels.values.data_type().clone(),
-                KeyLayout::Range { value_type, .. } => value_type.arrow(),
+                KeyLayout::Axis { values, .. } => (values.data_type().clone(), !self.drop_nulls),
+                KeyLayout::Raster(labels) => (labels.values.data_type().clone(), !self.drop_nulls),
+                KeyLayout::Range { value_type, .. } => (value_type.arrow(), false),
+                KeyLayout::Hash(part) => (part.data_type(), !self.drop_nulls),
             };
-            fields.push(Field::new(name, data_type, false));
+            fields.push(Field::new(name, data_type, nullable));
         }
         for aggregate in &self.aggregates {
             // Only a count has a value for a group whose values are all missing.
             fields.push(Field::new(&aggregate.name, aggregate.result.arrow(), aggregate.function != Function::Count));
         }
         Some(Arc::new(Schema::new(fields)))
+    }
+}
+
+/// One component of a hash-table grouping key ([`KeyLayout::Hash`]).
+#[derive(Clone, Debug)]
+pub enum HashKeyPart {
+    /// Numeric/bool column from `strip.columns[column]`.
+    Cell {
+        /// Index into `strip.columns`.
+        column: usize,
+        /// Cell value type.
+        value_type: ValueType,
+    },
+    /// Non-numeric Arrow column (`Utf8`, `LargeUtf8`, `Date32`, `Date64`, `Timestamp`, etc.) from `chunk.extra[index]`.
+    Extra {
+        /// Index into `chunk.extra`.
+        index: usize,
+        /// Arrow column data type.
+        data_type: DataType,
+    },
+    /// Coordinate value along one dimension.
+    Axis {
+        /// Dimension index.
+        dimension: usize,
+        /// Coordinate values along `dimension`.
+        values: ArrayRef,
+    },
+    /// Label from a 2D raster.
+    Raster(Arc<Labels>),
+}
+
+impl HashKeyPart {
+    /// Arrow data type of this key component.
+    pub fn data_type(&self) -> DataType {
+        match self {
+            HashKeyPart::Cell { value_type, .. } => value_type.arrow(),
+            HashKeyPart::Extra { data_type, .. } => data_type.clone(),
+            HashKeyPart::Axis { values, .. } => values.data_type().clone(),
+            HashKeyPart::Raster(labels) => labels.values.data_type().clone(),
+        }
     }
 }
 
@@ -167,15 +328,17 @@ pub enum KeyLayout {
         /// The type of the column, which is that of the key in the result.
         value_type: ValueType,
     },
+    /// General hash-table key (arbitrary-range integers, strings, dates, timestamps, or composite multi-column keys).
+    Hash(HashKeyPart),
 }
 
 impl KeyLayout {
     /// The group of a place that belongs to none.
     pub const MISSING: u32 = u32::MAX;
-    /// Number of groups that this key can have; `None` for [`KeyLayout::Cell`], where the block decides.
+    /// Number of groups that this key can have; `None` for [`KeyLayout::Cell`] or [`KeyLayout::Hash`].
     pub fn group_count(&self) -> Option<usize> {
         match self {
-            KeyLayout::Cell { .. } => None,
+            KeyLayout::Cell { .. } | KeyLayout::Hash(_) => None,
             KeyLayout::Axis { values, .. } => Some(values.len()),
             KeyLayout::Raster(labels) => Some(labels.values.len()),
             KeyLayout::Range { len, .. } => Some(*len as usize),
@@ -305,6 +468,18 @@ pub enum Function {
     Max,
     /// A float64 sum divided by the count.
     Mean,
+    /// Sample variance (ddof = 1), float64.
+    Var,
+    /// Population variance (ddof = 0), float64.
+    VarPop,
+    /// Sample standard deviation (ddof = 1), float64.
+    Std,
+    /// Population standard deviation (ddof = 0), float64.
+    StdPop,
+    /// Logical OR over booleans.
+    Any,
+    /// Logical AND over booleans.
+    All,
 }
 
 /// The place of a reduction, which decides the size of its state.

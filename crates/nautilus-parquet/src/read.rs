@@ -1,14 +1,15 @@
 //! Parquet files as a dataset of row groups.
 //!
 //! Only the footers say how many row groups there are, what rows they have and which values. So the process that calls
-//! a run looks at all of them, and gives what it has learned to the others as a [`Summary`]. Each of those reads the footer
-//! of the first file, for the types of the columns, and of the files whose row groups it is given.
+//! a run looks at all of them, and gives what it has learned to the others as a [`Summary`]. Each of those reads only
+//! the footers that define the union schema, and of the files whose row groups it is given.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Array, ArrayRef, AsArray, new_null_array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::{Buf, Bytes};
 use nautilus_core::{
     Axis, BlockGrid, Chunk, Column, DatasetSchema, Decoder, Error, Fetch, ReadRange, Result, SchemaColumn, Shape,
@@ -33,13 +34,12 @@ const BATCH_ROWS: usize = 65_536;
 pub struct Files {
     path: String,
     schema: DatasetSchema,
+    union_schema: SchemaRef,
     grid: BlockGrid,
     summary: Summary,
     files: Arc<Vec<File>>,
     /// Per item the file and its row group.
     items: Arc<Vec<(usize, usize)>>,
-    /// Per column the number of its column chunk in a row group; `None` for a nested one, which has several.
-    leaves: Vec<Option<usize>>,
 }
 
 /// [`SchemaColumn::range`] and [`SchemaColumn::missing`].
@@ -50,9 +50,11 @@ type FoundValues = (Option<(i64, i64)>, bool);
 pub struct Summary {
     /// The files with their sizes, in the order of their row groups.
     files: Vec<(String, u64)>,
+    /// Minimal ordered indices into `files` whose footers together define every column of the union schema.
+    schema_files: Vec<usize>,
     /// Of each file the rows of its row groups.
     rows: Vec<Vec<u64>>,
-    /// Of each column.
+    /// Of each union column.
     columns: Vec<FoundValues>,
 }
 
@@ -70,62 +72,118 @@ impl std::fmt::Debug for Files {
 }
 
 impl Files {
-    /// Reads the footers of a file, or of all `*.parquet` files of a directory.
+    /// Reads the footers of a file, a directory (including nested directories), or a glob pattern.
     pub fn open(fetch: &dyn Fetch, path: &str) -> Result<Files> {
-        let mut found = fetch.list(path)?;
-        if !matches!(&found[..], [(only, _)] if only == path) {
-            found.retain(|(name, _)| name.ends_with(".parquet"));
+        Files::open_many(fetch, &[path.to_string()])
+    }
+
+    /// Reads the footers of one or more Parquet files, directories (including nested Hive partitions), or glob
+    /// patterns, unioning schemas across files by column name.
+    pub fn open_many(fetch: &dyn Fetch, paths: &[String]) -> Result<Files> {
+        if paths.is_empty() {
+            return Err(Error::invalid("read_parquet needs at least one path"));
         }
+        let label = if paths.len() == 1 { paths[0].clone() } else { format!("{} ({} paths)", paths[0], paths.len()) };
+        let found = discover(fetch, paths)?;
         if found.is_empty() {
-            return Err(Error::invalid(format!("{path} has no *.parquet files")));
+            return Err(Error::invalid(format!("{label} has no *.parquet files")));
         }
         let mut files = files(&found);
-        read_footers(fetch, &mut files, &(0..found.len()).collect::<Vec<_>>())?;
-        let arrow_schema = files[0].metadata()?.schema().clone();
-        let leaves = leaves(files[0].metadata()?);
-        let mut row_groups = vec![];
+        let all_places: Vec<usize> = (0..found.len()).collect();
+        load_footers(fetch, &mut files, &all_places)?;
+        let (union_schema, schema_files) = merge_schemas(&files, &all_places)?;
+
+        let mut row_groups = Vec::with_capacity(files.len());
+        let mut file_leaves = Vec::with_capacity(files.len());
         for file in &files {
-            row_groups.push(file.metadata()?.metadata().row_groups());
+            let meta = file.metadata()?;
+            row_groups.push(meta.metadata().row_groups());
+            file_leaves.push(leaves_by_name(meta));
         }
-        let all: Vec<_> = row_groups.iter().copied().flatten().collect();
-        let column = |(field, &leaf): (&Arc<Field>, &Option<usize>)| {
-            let has_nulls = |leaf| all.iter().any(|group| nulls(group, leaf) != Some(0));
-            let range = leaf.and_then(|leaf| range(&all, leaf, field.data_type()));
-            (range, field.is_nullable() && leaf.is_none_or(has_nulls))
-        };
+
+        let mut columns = Vec::with_capacity(union_schema.fields().len());
+        for field in union_schema.fields() {
+            let is_nested = field.data_type().is_nested();
+            let mut any_absent = false;
+            let mut present_groups: Vec<(&RowGroupMetaData, usize)> = vec![];
+            for (f_idx, groups) in row_groups.iter().enumerate() {
+                match file_leaves[f_idx].iter().find(|(n, _)| n == field.name()) {
+                    Some((_, Some(leaf))) => {
+                        for group in *groups {
+                            present_groups.push((group, *leaf));
+                        }
+                    }
+                    Some((_, None)) => {} // nested
+                    None => any_absent = true,
+                }
+            }
+            let has_nulls = any_absent
+                || (field.is_nullable()
+                    && (is_nested || present_groups.iter().any(|&(group, leaf)| nulls(group, leaf) != Some(0))));
+            let col_range = (!is_nested).then(|| range_pairs(&present_groups, field.data_type())).flatten();
+            columns.push((col_range, has_nulls));
+        }
+
         let summary = Summary {
             files: found,
+            schema_files,
             rows: row_groups.iter().map(|groups| rows(groups)).collect(),
-            columns: arrow_schema.fields().iter().zip(&leaves).map(column).collect(),
+            columns,
         };
-        Files::new(path, summary, files)
+        Files::new(&label, union_schema, summary, files)
     }
 
-    /// As [`open`](Files::open), after another process has read all footers. Reads that of the first file.
+    /// As [`open`](Files::open), after another process has read all footers. Reads only the schema-defining footers.
     pub fn open_with(fetch: &dyn Fetch, path: &str, summary: Summary) -> Result<Files> {
         let mut files = files(&summary.files);
-        if files.is_empty() {
+        if files.is_empty() || summary.schema_files.is_empty() {
             return Err(Error::internal("a summary without files"));
         }
-        read_footers(fetch, &mut files, &[0])?;
-        let files = Files::new(path, summary, files)?;
-        files.check(0)?;
-        Ok(files)
+        if summary.schema_files.iter().any(|&at| at >= files.len()) {
+            return Err(Error::internal("a summary names a file out of range"));
+        }
+        load_footers(fetch, &mut files, &summary.schema_files)?;
+        let (union_schema, _) = merge_schemas(&files, &summary.schema_files)?;
+        let opened = Files::new(path, union_schema, summary, files)?;
+        for &at in &opened.summary.schema_files {
+            opened.check(at)?;
+        }
+        Ok(opened)
     }
 
-    /// Fails unless the open file at this place has the row groups that the summary says.
+    /// Fails unless the open file at this place has the row groups and compatible schema that the summary says.
     fn check(&self, at: usize) -> Result<()> {
         let file = &self.files[at];
-        if rows(file.metadata()?.metadata().row_groups()) == self.summary.rows[at] {
-            return Ok(());
+        let meta = file.metadata()?;
+        if rows(meta.metadata().row_groups()) != self.summary.rows[at] {
+            return Err(Error::data(format!(
+                "{}: it reads other inputs than the calling process: the footers differ",
+                file.object
+            )));
         }
-        Err(Error::data(format!("{}: it reads other inputs than the calling process: the footers differ", file.object)))
+        for field in meta.schema().fields() {
+            let Ok(u_field) = self.union_schema.field_with_name(field.name()) else {
+                return Err(Error::data(format!(
+                    "{}: it reads other inputs than the calling process: unexpected column {}",
+                    file.object,
+                    field.name()
+                )));
+            };
+            if u_field.data_type() != field.data_type() {
+                return Err(Error::data(format!(
+                    "{}: it reads other inputs than the calling process: column {} has type {} instead of {}",
+                    file.object,
+                    field.name(),
+                    field.data_type(),
+                    u_field.data_type()
+                )));
+            }
+        }
+        Ok(())
     }
 
-    /// The first of `files` has its footer.
-    fn new(path: &str, summary: Summary, files: Vec<File>) -> Result<Files> {
-        let first = files[0].metadata()?;
-        let fields = first.schema().fields();
+    fn new(path: &str, union_schema: SchemaRef, summary: Summary, files: Vec<File>) -> Result<Files> {
+        let fields = union_schema.fields();
         if fields.len() != summary.columns.len() || files.len() != summary.rows.len() {
             return Err(Error::data(format!(
                 "{path}: it reads other inputs than the calling process: the columns differ"
@@ -149,8 +207,8 @@ impl Files {
         Ok(Files {
             path: path.to_string(),
             schema: DatasetSchema { dimensions: vec!["row".into()], items: items.len(), columns },
+            union_schema,
             grid: BlockGrid { axes: vec![Axis { starts }], item_axis: Some(0) },
-            leaves: leaves(first),
             summary,
             files: Arc::new(files),
             items: Arc::new(items),
@@ -162,14 +220,31 @@ impl Files {
         &self.summary
     }
 
-    /// The places of the columns in the files.
-    fn leaves(&self, wanted: &Wanted) -> Result<Vec<usize>> {
-        let find = |name: &String| {
-            let at = self.schema.columns.iter().position(|column| column.name == *name);
-            let at = at.ok_or_else(|| Error::invalid(format!("{} has no column {name}", self.path)))?;
-            self.leaves[at].ok_or_else(|| Error::unsupported(format!("{}: the nested column {name}", self.path)))
-        };
-        wanted.columns.iter().map(find).collect()
+    /// Validates that every requested column exists in the union schema and is not nested.
+    fn check_wanted(&self, wanted: &Wanted) -> Result<()> {
+        for name in wanted.columns.iter().chain(&wanted.extra) {
+            let Some(col) = self.schema.column(name) else {
+                return Err(Error::invalid(format!("{} has no column {name}", self.path)));
+            };
+            if col.data_type.is_nested() {
+                return Err(Error::unsupported(format!("{}: the nested column {name}", self.path)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns deduplicated leaf indices present in `file` for all wanted columns (`wanted.columns` + `wanted.extra`).
+    fn file_leaves(&self, file_idx: usize, wanted: &Wanted) -> Result<Vec<usize>> {
+        let map = leaves_by_name(self.files[file_idx].metadata()?);
+        let mut out = Vec::with_capacity(wanted.columns.len() + wanted.extra.len());
+        for name in wanted.columns.iter().chain(&wanted.extra) {
+            if let Some((_, Some(leaf))) = map.iter().find(|(n, _)| n == name)
+                && !out.contains(leaf)
+            {
+                out.push(*leaf);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -183,33 +258,206 @@ impl File {
     }
 }
 
+/// Discovers Parquet files across one or more paths, directories (including nested Hive partitions), or glob patterns.
+fn discover(fetch: &dyn Fetch, paths: &[String]) -> Result<Vec<(String, u64)>> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, u64)> = vec![];
+    for path in paths {
+        let matches = if has_glob(path) {
+            let prefix = glob_prefix(path)?;
+            let mut listed = fetch.list_recursive(&prefix)?;
+            listed.retain(|(name, _)| glob_matches(path, name));
+            listed
+        } else {
+            let listed = fetch.list(path)?;
+            if matches!(&listed[..], [(only, _)] if only == path) {
+                listed
+            } else {
+                let mut direct: Vec<_> = listed.into_iter().filter(|(name, _)| name.ends_with(".parquet")).collect();
+                if direct.is_empty() {
+                    direct = fetch
+                        .list_recursive(path)?
+                        .into_iter()
+                        .filter(|(name, _)| name.ends_with(".parquet"))
+                        .collect();
+                }
+                direct
+            }
+        };
+        for (name, size) in matches {
+            if seen.insert(name.clone()) {
+                out.push((name, size));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+/// Static directory/prefix before the first glob metacharacter, suitable for `Fetch::list_recursive`.
+fn glob_prefix(pattern: &str) -> Result<String> {
+    let wild = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+    let static_part = &pattern[..wild];
+    if let Some(rest) = pattern.strip_prefix("s3://") {
+        let bucket_end = rest.find('/').map(|i| 5 + i).unwrap_or(pattern.len());
+        if wild < bucket_end {
+            return Err(Error::invalid(format!("{pattern}: glob wildcards cannot appear in the bucket name")));
+        }
+        return match static_part.rfind('/') {
+            Some(slash) if slash >= bucket_end => Ok(pattern[..slash].to_string()),
+            _ => Ok(pattern[..bucket_end].to_string()),
+        };
+    }
+    match static_part.rfind('/') {
+        Some(0) => Ok("/".to_string()),
+        Some(slash) => Ok(static_part[..slash].to_string()),
+        None => Ok(".".to_string()),
+    }
+}
+
+/// Matches `candidate` against a glob `pattern` supporting `*`, `**`, `?`, and `[...]` character classes.
+fn glob_matches(pattern: &str, candidate: &str) -> bool {
+    let p_str = pattern.strip_prefix("./").unwrap_or(pattern);
+    let c_str = candidate.strip_prefix("./").unwrap_or(candidate);
+    let p: Vec<char> = p_str.chars().collect();
+    let c: Vec<char> = c_str.chars().collect();
+    let mut memo = vec![vec![None; c.len() + 1]; p.len() + 1];
+    glob_dp(&p, &c, 0, 0, &mut memo)
+}
+
+fn glob_dp(p: &[char], c: &[char], pi: usize, ci: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+    if let Some(ans) = memo[pi][ci] {
+        return ans;
+    }
+    let ans = if pi == p.len() {
+        ci == c.len()
+    } else if p[pi] == '*' {
+        if pi + 1 < p.len() && p[pi + 1] == '*' {
+            // `**/` can match zero path segments (skip both `**` and `/`).
+            let skip_slash = pi + 2 < p.len() && p[pi + 2] == '/' && glob_dp(p, c, pi + 3, ci, memo);
+            skip_slash || glob_dp(p, c, pi + 2, ci, memo) || (ci < c.len() && glob_dp(p, c, pi, ci + 1, memo))
+        } else {
+            // Single `*` matches any characters except `/`.
+            glob_dp(p, c, pi + 1, ci, memo) || (ci < c.len() && c[ci] != '/' && glob_dp(p, c, pi, ci + 1, memo))
+        }
+    } else if p[pi] == '?' {
+        ci < c.len() && c[ci] != '/' && glob_dp(p, c, pi + 1, ci + 1, memo)
+    } else if p[pi] == '['
+        && let Some(close) = p[pi + 1..].iter().position(|&ch| ch == ']').map(|off| pi + 1 + off)
+    {
+        ci < c.len()
+            && c[ci] != '/'
+            && char_class_matches(&p[pi + 1..close], c[ci])
+            && glob_dp(p, c, close + 1, ci + 1, memo)
+    } else {
+        ci < c.len() && p[pi] == c[ci] && glob_dp(p, c, pi + 1, ci + 1, memo)
+    };
+    memo[pi][ci] = Some(ans);
+    ans
+}
+
+fn char_class_matches(class: &[char], ch: char) -> bool {
+    let (negated, body) = match class.first() {
+        Some('!' | '^') => (true, &class[1..]),
+        _ => (false, class),
+    };
+    let mut matched = false;
+    let mut i = 0;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == '-' {
+            if body[i] <= ch && ch <= body[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if body[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
 /// None of them is opened.
 fn files(found: &[(String, u64)]) -> Vec<File> {
     found.iter().map(|(object, size)| File { object: object.as_str().into(), size: *size, metadata: None }).collect()
 }
 
-/// Opens the files at these places. All must have the columns of the first, which is among them or is open.
-fn read_footers(fetch: &dyn Fetch, files: &mut [File], places: &[usize]) -> Result<()> {
+/// Loads footers for `files[places]` without requiring identical schemas (checked by [`merge_schemas`] or [`Files::check`]).
+fn load_footers(fetch: &dyn Fetch, files: &mut [File], places: &[usize]) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
     let named: Vec<_> = places.iter().map(|&at| (files[at].object.to_string(), files[at].size)).collect();
     for (&at, metadata) in places.iter().zip(footers(fetch, &named)?) {
         let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default()).map_err(data)?;
         files[at].metadata = Some(metadata);
-        let (first, file) = (&files[0], &files[at]);
-        if !same_columns(first.metadata()?.schema(), file.metadata()?.schema()) {
-            return Err(Error::unsupported(format!("{} and {} differ in their columns", first.object, file.object)));
-        }
     }
     Ok(())
 }
 
-/// Per column the number of its column chunk in a row group; `None` for a nested one, which has several.
-fn leaves(metadata: &ArrowReaderMetadata) -> Vec<Option<usize>> {
+/// Unions the Arrow schemas of `files[places]` by column name. Fails clearly if two files disagree on a column's type.
+/// Also returns the minimal ordered list of file indices that together introduce every union column.
+fn merge_schemas(files: &[File], places: &[usize]) -> Result<(SchemaRef, Vec<usize>)> {
+    let mut fields: Vec<Field> = vec![];
+    let mut first_file: Vec<usize> = vec![];
+    let mut schema_files: Vec<usize> = vec![];
+    for (seen_count, &at) in places.iter().enumerate() {
+        let file = &files[at];
+        let schema = file.metadata()?.schema();
+        let mut introduced = false;
+        for field in schema.fields() {
+            if let Some(pos) = fields.iter().position(|f| f.name() == field.name()) {
+                if fields[pos].data_type() != field.data_type() {
+                    return Err(Error::unsupported(format!(
+                        "{} and {} have different types for column {}: {} and {}",
+                        files[first_file[pos]].object,
+                        file.object,
+                        field.name(),
+                        fields[pos].data_type(),
+                        field.data_type()
+                    )));
+                }
+                if field.is_nullable() && !fields[pos].is_nullable() {
+                    fields[pos] = fields[pos].clone().with_nullable(true);
+                }
+            } else {
+                let nullable = field.is_nullable() || seen_count > 0;
+                fields.push(field.as_ref().clone().with_nullable(nullable));
+                first_file.push(at);
+                introduced = true;
+            }
+        }
+        for field in &mut fields {
+            if !field.is_nullable() && schema.index_of(field.name()).is_err() {
+                *field = field.clone().with_nullable(true);
+            }
+        }
+        if introduced || schema_files.is_empty() {
+            schema_files.push(at);
+        }
+    }
+    Ok((Arc::new(Schema::new(fields)), schema_files))
+}
+
+/// Per column name in a file, the index of its leaf column chunk (`None` if nested).
+fn leaves_by_name(metadata: &ArrowReaderMetadata) -> Vec<(String, Option<usize>)> {
     let descriptor = metadata.metadata().file_metadata().schema_descr();
     let roots: Vec<_> = (0..descriptor.num_columns()).map(|leaf| descriptor.get_column_root_idx(leaf)).collect();
-    let leaf = |(at, field): (usize, &Arc<Field>)| {
-        (!field.data_type().is_nested()).then(|| roots.iter().position(|root| *root == at)).flatten()
-    };
-    metadata.schema().fields().iter().enumerate().map(leaf).collect()
+    metadata
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(at, field)| {
+            let leaf = (!field.data_type().is_nested()).then(|| roots.iter().position(|root| *root == at)).flatten();
+            (field.name().clone(), leaf)
+        })
+        .collect()
 }
 
 fn rows(groups: &[RowGroupMetaData]) -> Vec<u64> {
@@ -247,25 +495,18 @@ fn footers(fetch: &dyn Fetch, files: &[(String, u64)]) -> Result<Vec<ParquetMeta
     readers.into_iter().zip(files).map(finish).collect()
 }
 
-/// Whether two files have columns of the same names and types in the same order. Whether one can have nulls and what
-/// its writer noted beside it makes no difference.
-fn same_columns(a: &Schema, b: &Schema) -> bool {
-    let column = |field: &Arc<Field>| (field.name().clone(), field.data_type().clone());
-    a.fields().iter().map(column).eq(b.fields().iter().map(column))
-}
-
 /// The number of nulls, if the file states it.
 fn nulls(group: &RowGroupMetaData, leaf: usize) -> Option<u64> {
     group.column(leaf).statistics()?.null_count_opt()
 }
 
-/// The smallest and largest value of an integer column over all row groups, if each that has a value states both. Any
-/// range is true of a column without values, and 0 to 0 is the smallest: a key without a range would be refused.
-fn range(groups: &[&RowGroupMetaData], leaf: usize, data_type: &DataType) -> Option<(i64, i64)> {
+/// The smallest and largest value of an integer column over all row groups where the column is present, if each that
+/// has a value states both. Any range is true of a column without values, and 0 to 0 is the smallest.
+fn range_pairs(groups: &[(&RowGroupMetaData, usize)], data_type: &DataType) -> Option<(i64, i64)> {
     if !data_type.is_integer() {
         return None;
     }
-    let of_group = |group: &&RowGroupMetaData| {
+    let of_group = |&(group, leaf): &(&RowGroupMetaData, usize)| {
         let statistics = group.column(leaf).statistics()?;
         // Old writers compared unsigned numbers as if they were signed.
         if data_type.is_unsigned_integer() && statistics.is_min_max_deprecated() {
@@ -284,8 +525,9 @@ fn range(groups: &[&RowGroupMetaData], leaf: usize, data_type: &DataType) -> Opt
         }
     };
     // A row group without rows need not state how many nulls it has.
-    let has_values =
-        |group: &&&RowGroupMetaData| group.num_rows() > 0 && nulls(group, leaf) != Some(group.num_rows() as u64);
+    let has_values = |&&(group, leaf): &&(&RowGroupMetaData, usize)| {
+        group.num_rows() > 0 && nulls(group, leaf) != Some(group.num_rows() as u64)
+    };
     let all: Option<Vec<_>> = groups.iter().filter(has_values).map(of_group).collect();
     Some(all?.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((0, 0)))
 }
@@ -301,10 +543,12 @@ impl Source for Files {
 
     /// Not for files that were opened by a [`Summary`], which does not say how large the columns are.
     fn outline(&self, wanted: &Wanted) -> Result<Vec<Split>> {
-        let leaves = self.leaves(wanted)?;
+        self.check_wanted(wanted)?;
+        let per_file: Vec<Vec<usize>> =
+            (0..self.files.len()).map(|f| self.file_leaves(f, wanted)).collect::<Result<_>>()?;
         let part = |(item, &(file, group)): (usize, &(usize, usize))| {
-            let group = self.files[file].row_group(group)?;
-            let bytes = leaves.iter().map(|&leaf| group.column(leaf).byte_range().1).sum();
+            let rg = self.files[file].row_group(group)?;
+            let bytes = per_file[file].iter().map(|&leaf| rg.column(leaf).byte_range().1).sum();
             Ok(Split { item: item as u32, blocks: vec![0], reads: vec![], decoded_bytes: bytes })
         };
         self.items.iter().enumerate().map(part).collect()
@@ -315,20 +559,31 @@ impl Source for Files {
         let files = files.ok_or_else(|| Error::internal("files with a decoder open no item"))?;
         let places: BTreeSet<_> = items.iter().map(|&item| self.items[item as usize].0).collect();
         let places: Vec<_> = places.into_iter().filter(|&at| files[at].metadata.is_none()).collect();
-        read_footers(fetch, files, &places)?;
+        load_footers(fetch, files, &places)?;
         places.into_iter().try_for_each(|at| self.check(at))
     }
 
     fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>> {
-        let leaves = self.leaves(wanted)?;
-        let types: Vec<_> = wanted.columns.iter().filter_map(|name| self.schema.column(name)).collect();
+        self.check_wanted(wanted)?;
+        let types: Vec<_> =
+            wanted.columns.iter().chain(&wanted.extra).filter_map(|name| self.schema.column(name)).collect();
         let cell = |column: &&SchemaColumn| {
-            ValueType::from_arrow(&column.data_type).map_or(0, |of| of.size()) as u64 + column.missing as u64
+            let width = ValueType::from_arrow(&column.data_type)
+                .map(|of| of.size())
+                .or_else(|| column.data_type.primitive_width())
+                .unwrap_or(16) as u64;
+            width + column.missing as u64
         };
         let bytes_per_row: u64 = types.iter().map(cell).sum();
-        let split = |part: &Split| {
-            let (file, group) = self.items[part.item as usize];
-            let (file, group) = (&self.files[file], self.files[file].row_group(group)?);
+        let mut leaves_cache: Vec<Option<Vec<usize>>> = vec![None; self.files.len()];
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (file_idx, group_idx) = self.items[part.item as usize];
+            if leaves_cache[file_idx].is_none() {
+                leaves_cache[file_idx] = Some(self.file_leaves(file_idx, wanted)?);
+            }
+            let leaves = leaves_cache[file_idx].as_deref().unwrap();
+            let (file, group) = (&self.files[file_idx], self.files[file_idx].row_group(group_idx)?);
             let chunk = |&leaf: &usize| {
                 let column = group.column(leaf);
                 if !matches!(
@@ -346,43 +601,48 @@ impl Source for Files {
             };
             let rows = u64::try_from(group.num_rows())
                 .map_err(|_| Error::data(format!("{}: negative row count in row group", file.object)))?;
-            Ok(Split {
+            out.push(Split {
                 item: part.item,
                 blocks: vec![0],
                 reads: leaves.iter().map(chunk).collect::<Result<_>>()?,
                 decoded_bytes: bytes_per_row.saturating_mul(rows),
-            })
-        };
-        parts.iter().map(split).collect()
+            });
+        }
+        Ok(out)
     }
 
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>> {
-        let leaves = self.leaves(wanted)?;
-        // A batch has its columns in the order of the file, deduplicated by ProjectionMask.
-        let mut in_file = leaves.clone();
-        in_file.sort_unstable();
-        in_file.dedup();
-        let place = |leaf: &usize| in_file.iter().position(|other| other == leaf).unwrap_or(0);
-        Ok(Box::new(RowGroups {
-            files: self.files.clone(),
-            items: self.items.clone(),
-            places: leaves.iter().map(place).collect(),
-            leaves,
-        }))
+        self.check_wanted(wanted)?;
+        let col_specs: Vec<(String, DataType)> = wanted
+            .columns
+            .iter()
+            .map(|name| {
+                let col = self.schema.column(name).unwrap();
+                (name.clone(), col.data_type.clone())
+            })
+            .collect();
+        let extra_specs: Vec<(String, DataType)> = wanted
+            .extra
+            .iter()
+            .map(|name| {
+                let col = self.schema.column(name).unwrap();
+                (name.clone(), col.data_type.clone())
+            })
+            .collect();
+        Ok(Box::new(RowGroups { files: self.files.clone(), items: self.items.clone(), col_specs, extra_specs }))
     }
 
     fn decoder_bytes(&self, wanted: &Wanted) -> u64 {
         // Batches and pages, which live for one batch.
-        wanted.columns.len() as u64 * (BATCH_ROWS as u64 * 8 + (1 << 20))
+        (wanted.columns.len() + wanted.extra.len()) as u64 * (BATCH_ROWS as u64 * 8 + (1 << 20))
     }
 }
 
 struct RowGroups {
     files: Arc<Vec<File>>,
     items: Arc<Vec<(usize, usize)>>,
-    leaves: Vec<usize>,
-    /// Where each wanted column is in a batch.
-    places: Vec<usize>,
+    col_specs: Vec<(String, DataType)>,
+    extra_specs: Vec<(String, DataType)>,
 }
 
 impl Decoder for RowGroups {
@@ -399,7 +659,18 @@ impl Decoder for RowGroups {
         let parts = split.reads[split.reads_of(index)].iter().zip(bytes);
         let parts = parts.filter_map(|(read, bytes)| Some((read.range.as_ref()?.start, bytes.clone()))).collect();
         let metadata = file.metadata()?;
-        let mask = ProjectionMask::leaves(metadata.metadata().file_metadata().schema_descr(), self.leaves.clone());
+        let map = leaves_by_name(metadata);
+        let resolve = |(name, _): &(String, DataType)| map.iter().find(|(n, _)| n == name).and_then(|(_, l)| *l);
+        let col_leaves: Vec<Option<usize>> = self.col_specs.iter().map(resolve).collect();
+        let extra_leaves: Vec<Option<usize>> = self.extra_specs.iter().map(resolve).collect();
+        let mut all_leaves: Vec<usize> = col_leaves.iter().chain(&extra_leaves).flatten().copied().collect();
+        all_leaves.sort_unstable();
+        all_leaves.dedup();
+        let place = |leaf: Option<usize>| leaf.map(|l| all_leaves.iter().position(|&other| other == l).unwrap_or(0));
+        let col_places: Vec<Option<usize>> = col_leaves.into_iter().map(place).collect();
+        let extra_places: Vec<Option<usize>> = extra_leaves.into_iter().map(place).collect();
+
+        let mask = ProjectionMask::leaves(metadata.metadata().file_metadata().schema_descr(), all_leaves);
         let fetched = Fetched { size: file.size, parts };
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, metadata.clone())
             .with_row_groups(vec![group])
@@ -410,13 +681,39 @@ impl Decoder for RowGroups {
         let mut offset = Shape::zeros(1);
         for batch in reader {
             let batch = batch.map_err(|e| failed(e.to_string()))?;
-            let shape = Shape::new(&[batch.num_rows() as u32]);
-            let columns = self.places.iter().map(|&at| cells(batch.column(at))).collect::<Result<_>>()?;
-            each(&Chunk { item: split.item, block: 0, offset, shape, selected: None, columns })?;
+            let nrows = batch.num_rows();
+            let shape = Shape::new(&[nrows as u32]);
+            let columns: Vec<Column<'_>> = col_places
+                .iter()
+                .zip(&self.col_specs)
+                .map(|(at, (_, dt))| match at {
+                    Some(at) => cells(batch.column(*at)),
+                    None => null_column(dt, nrows),
+                })
+                .collect::<Result<_>>()?;
+            let extra: Vec<ArrayRef> = extra_places
+                .iter()
+                .zip(&self.extra_specs)
+                .map(|(at, (_, dt))| match at {
+                    Some(at) => batch.column(*at).clone(),
+                    None => new_null_array(dt, nrows),
+                })
+                .collect();
+            each(&Chunk { item: split.item, block: 0, offset, shape, selected: None, columns, extra })?;
             offset = offset.plus(&shape);
         }
         Ok(())
     }
+}
+
+/// An all-null numeric/bool column emitted when a file omits an optional union column.
+fn null_column(data_type: &DataType, len: usize) -> Result<Column<'static>> {
+    let Some(vt) = ValueType::from_arrow(data_type) else {
+        return Err(Error::unsupported(format!("Parquet columns of type {data_type}")));
+    };
+    let values = Values::zeros(vt, len);
+    let valid = (len > 0).then(|| Cow::Owned(vec![0u8; len]));
+    Ok(Column { valid, ..Column::dense(values, 1) })
 }
 
 /// An Arrow array as a column that borrows from it.
@@ -484,5 +781,35 @@ impl ChunkReader for Fetched {
             return Err(ParquetError::EOF(format!("{length} bytes from {start} on were not fetched")));
         }
         Ok(bytes.slice(..length))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_matching_rules() {
+        assert!(glob_matches("*.parquet", "a.parquet"));
+        assert!(glob_matches("*.parquet", "./a.parquet"));
+        assert!(!glob_matches("*.parquet", "sub/a.parquet"));
+        assert!(glob_matches("data/**/*.parquet", "data/a.parquet"));
+        assert!(glob_matches("data/**/*.parquet", "data/year=2024/month=01/part.parquet"));
+        assert!(glob_matches("s3://bucket/hits_1*.parquet", "s3://bucket/hits_10.parquet"));
+        assert!(!glob_matches("s3://bucket/hits_1*.parquet", "s3://bucket/hits_20.parquet"));
+        assert!(glob_matches("part_?.parquet", "part_3.parquet"));
+        assert!(!glob_matches("part_?.parquet", "part_33.parquet"));
+        assert!(glob_matches("part_[1-3].parquet", "part_2.parquet"));
+        assert!(!glob_matches("part_[1-3].parquet", "part_4.parquet"));
+        assert!(glob_matches("part_[!1-3].parquet", "part_9.parquet"));
+    }
+
+    #[test]
+    fn glob_prefix_extraction() {
+        assert_eq!(glob_prefix("s3://bucket/dir/hits_1*.parquet").unwrap(), "s3://bucket/dir");
+        assert_eq!(glob_prefix("s3://bucket/hits_*.parquet").unwrap(), "s3://bucket");
+        assert_eq!(glob_prefix("/tmp/data/**/*.parquet").unwrap(), "/tmp/data");
+        assert_eq!(glob_prefix("*.parquet").unwrap(), ".");
+        assert!(glob_prefix("s3://my*bucket/a.parquet").is_err());
     }
 }

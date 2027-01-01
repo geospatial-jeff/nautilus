@@ -111,6 +111,13 @@ def write(folder: pathlib.Path) -> None:
     (folder / "differ").mkdir()
     pq.write_table(table, folder / "differ/a.parquet")
     pq.write_table(table.rename_columns(["key", "other"]), folder / "differ/b.parquet")
+    (folder / "conflict").mkdir()
+    pq.write_table(
+        pa.table({"key": pa.array([1, 2, 3], pa.int64())}), folder / "conflict/a.parquet"
+    )
+    pq.write_table(
+        pa.table({"key": pa.array(["1", "2", "3"], pa.string())}), folder / "conflict/b.parquet"
+    )
     (folder / "none").mkdir()
     (folder / "cases.json").write_text(json.dumps(cases))
 

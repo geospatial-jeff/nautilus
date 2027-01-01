@@ -1,21 +1,32 @@
-//! Scan operator: decodes blocks, evaluates expressions, and folds small state or batches chunks for block owners.
+//! Scan operator: decodes blocks, evaluates expressions, and folds small state, batches chunks for block owners,
+//! or streams ungrouped outputs directly to encode.
 
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
+use arrow::compute::take;
+use arrow::datatypes::SchemaRef;
+use nautilus_core::physical::{KeyLayout, StreamColumn, StreamOutput};
 use nautilus_core::{
-    Chunk, Column, Decoder, Operator, Out, Payload, Program, Rank, Result, STRIP_CELLS, Shape, Strip, To, Values,
+    BlockGrid, BlockId, Chunk, Column, Decoder, Lease, Operator, Out, Payload, Program, Rank, Result, ResultData,
+    ResultPart, STRIP_CELLS, Shape, Strip, To, ValueType, Values,
 };
 
 use crate::state::Shares;
 use crate::{STATE, unexpected};
 
-/// What the scan does with the cells of one output. The number is the first instance of the output in the state stage.
+/// What the scan does with the cells of one output. The number is the target stage instance (or encode stage for
+/// streaming outputs).
 pub(crate) enum Use {
     /// Folds them here. The keeper that adds up what all instances of the scan have folded is that instance.
     Fold(Shares, usize),
     /// Collects the cells of a chunk and sends them to the owner, which is that instance plus the block.
     PassOn(Pixels, usize),
+    /// Streams filtered/projected outputs directly to the encode stage without state.
+    Stream(StreamEmitter, usize),
 }
 
-/// Decodes a block, evaluates the expressions of all outputs, and folds or passes on their cells.
+/// Decodes a block, evaluates the expressions of all outputs, and folds, passes on, or streams their cells.
 pub(crate) struct Scan {
     pub(crate) decoder: Box<dyn Decoder>,
     pub(crate) program: Box<dyn Program>,
@@ -42,6 +53,12 @@ impl Operator for Scan {
                     Use::PassOn(pixels, first) => {
                         let to = To::Instance { stage: STATE, instance: *first + chunk.block as usize };
                         pixels.add(strip, rows).map_or(Ok(()), |piece| out.send(to, output, piece))
+                    }
+                    Use::Stream(emitter, encode) => {
+                        if let Some(part) = emitter.add(strip)? {
+                            out.send(To::Any { stage: *encode }, output, Payload::Result(part))?;
+                        }
+                        Ok(())
                     }
                 }
             })
@@ -74,6 +91,274 @@ impl Scan {
     fn state_bytes(&self) -> u64 {
         let held = |of: &Use| if let Use::Fold(shares, _) = of { shares.reduction.state_bytes() } else { 0 };
         self.uses.iter().map(held).sum()
+    }
+}
+
+/// Emits ungrouped streaming results directly from `Scan` to `Encode`.
+pub(crate) enum StreamEmitter {
+    Table {
+        schema: SchemaRef,
+        columns: Vec<StreamColumn>,
+        grid: Arc<BlockGrid>,
+        /// Accumulated kept cell offsets within the current chunk.
+        offsets: Vec<usize>,
+        /// Accumulated values/validity for each `StreamColumn::Cell` in `columns` order.
+        cells: Vec<(Values<'static>, Option<Vec<u8>>)>,
+    },
+    Block {
+        grid: Arc<BlockGrid>,
+        types: Vec<ValueType>,
+        /// In-progress block buffer: `(item, block, shape, columns, filled_cells)`.
+        current: Option<BlockBuffer>,
+    },
+}
+
+pub(crate) struct BlockBuffer {
+    item: u32,
+    block: BlockId,
+    shape: Shape,
+    columns: Vec<(Values<'static>, Option<Vec<u8>>)>,
+    filled: usize,
+}
+
+impl StreamEmitter {
+    pub(crate) fn new(spec: StreamOutput) -> Self {
+        match spec {
+            StreamOutput::Table { schema, columns, grid } => {
+                let cells = columns
+                    .iter()
+                    .filter_map(|col| match col {
+                        StreamColumn::Cell { value_type, .. } => Some((Values::with_capacity(*value_type, 0), None)),
+                        _ => None,
+                    })
+                    .collect();
+                StreamEmitter::Table { schema, columns, grid, offsets: Vec::new(), cells }
+            }
+            StreamOutput::Block { grid, types } => StreamEmitter::Block { grid, types, current: None },
+        }
+    }
+
+    fn add(&mut self, strip: &Strip<'_>) -> Result<Option<ResultPart>> {
+        match self {
+            StreamEmitter::Table { schema, columns, grid, offsets, cells } => {
+                let chunk = strip.chunk;
+                let mut cell_idx = 0;
+                for col in columns.iter() {
+                    if let StreamColumn::Cell { index, .. } = col {
+                        let src = &strip.columns[*index];
+                        let (dst_vals, dst_valid) = &mut cells[cell_idx];
+                        append_filtered(dst_vals, dst_valid, src, strip.selected);
+                        cell_idx += 1;
+                    }
+                }
+                match strip.selected {
+                    Some(sel) => {
+                        for (i, &kept) in sel.iter().enumerate() {
+                            if kept != 0 {
+                                offsets.push(strip.cells.start + i);
+                            }
+                        }
+                    }
+                    None => offsets.extend(strip.cells.clone()),
+                }
+                if strip.cells.end < chunk.shape.cells() {
+                    return Ok(None);
+                }
+                let kept_offsets = std::mem::take(offsets);
+                let built_cells: Vec<_> = cells
+                    .iter_mut()
+                    .map(|(v, m)| {
+                        let vt = v.value_type();
+                        (std::mem::replace(v, Values::with_capacity(vt, 0)), m.take())
+                    })
+                    .collect();
+                let rows = kept_offsets.len();
+                if rows == 0 {
+                    return Ok(None);
+                }
+                let origin = grid.origin(chunk.item, chunk.block);
+                let mut cell_iter = built_cells.into_iter();
+                let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+                for col in columns.iter() {
+                    match col {
+                        StreamColumn::Cell { .. } => {
+                            let (vals, valid) = cell_iter.next().unwrap();
+                            arrays.push(vals.into_arrow(valid.as_deref()));
+                        }
+                        StreamColumn::Item { values } => {
+                            let idx = UInt32Array::from(vec![chunk.item; rows]);
+                            arrays.push(take(values, &idx, None)?);
+                        }
+                        StreamColumn::Axis { dimension, values } => {
+                            let dim = *dimension;
+                            let idx = UInt32Array::from_iter_values(kept_offsets.iter().map(|&c| {
+                                let p = chunk.shape.place(c).plus(&chunk.offset);
+                                (origin[dim] + p[dim] as u64) as u32
+                            }));
+                            arrays.push(take(values, &idx, None)?);
+                        }
+                        StreamColumn::Dimension { dimension } => {
+                            let dim = *dimension;
+                            let vals = Int64Array::from_iter_values(kept_offsets.iter().map(|&c| {
+                                let p = chunk.shape.place(c).plus(&chunk.offset);
+                                (origin[dim] + p[dim] as u64) as i64
+                            }));
+                            arrays.push(Arc::new(vals));
+                        }
+                        StreamColumn::Raster(labels) => {
+                            let dims = chunk.shape.len();
+                            let idx = UInt32Array::from_iter(kept_offsets.iter().map(|&c| {
+                                let p = chunk.shape.place(c).plus(&chunk.offset);
+                                let row = (origin[dims - 2] + p[dims - 2] as u64) as usize;
+                                let col = (origin[dims - 1] + p[dims - 1] as u64) as usize;
+                                labels
+                                    .runs(row, col..col + 1)
+                                    .next()
+                                    .map(|(_, _, g)| g)
+                                    .filter(|&g| g != KeyLayout::MISSING)
+                            }));
+                            arrays.push(take(&labels.values, &idx, None)?);
+                        }
+                        StreamColumn::Extra { index } => {
+                            let arr = &chunk.extra[*index];
+                            if rows == chunk.shape.cells() {
+                                arrays.push(arr.clone());
+                            } else {
+                                let idx = UInt32Array::from_iter_values(kept_offsets.iter().map(|&c| c as u32));
+                                arrays.push(take(arr, &idx, None)?);
+                            }
+                        }
+                    }
+                }
+                let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+                Ok(Some(ResultPart { data: ResultData::Table(batch), lease: Lease::none() }))
+            }
+            StreamEmitter::Block { grid, types, current } => {
+                let chunk = strip.chunk;
+                let full_shape = grid.shape(chunk.item, chunk.block);
+                let total_cells = full_shape.cells();
+                let buf = current.get_or_insert_with(|| BlockBuffer {
+                    item: chunk.item,
+                    block: chunk.block,
+                    shape: full_shape,
+                    columns: types.iter().map(|&vt| (Values::with_capacity(vt, total_cells), None)).collect(),
+                    filled: 0,
+                });
+                let len = strip.cells.len();
+                for ((dst_vals, dst_valid), src) in buf.columns.iter_mut().zip(strip.columns) {
+                    dst_vals.extend(&src.values);
+                    match (src.valid.as_deref(), strip.selected) {
+                        (None, None) => {
+                            if let Some(mask) = dst_valid {
+                                mask.resize(mask.len() + len, 1);
+                            }
+                        }
+                        (Some(v), None) => {
+                            let mask = dst_valid.get_or_insert_with(|| vec![1; buf.filled]);
+                            mask.extend_from_slice(v);
+                        }
+                        (None, Some(sel)) => {
+                            let mask = dst_valid.get_or_insert_with(|| vec![1; buf.filled]);
+                            mask.extend_from_slice(sel);
+                        }
+                        (Some(v), Some(sel)) => {
+                            let mask = dst_valid.get_or_insert_with(|| vec![1; buf.filled]);
+                            mask.extend(v.iter().zip(sel).map(|(a, b)| a & b));
+                        }
+                    }
+                }
+                buf.filled += len;
+                if buf.filled < total_cells {
+                    return Ok(None);
+                }
+                let done = current.take().unwrap();
+                let dims = done.shape.len();
+                let columns = done
+                    .columns
+                    .into_iter()
+                    .map(|(vals, valid)| Column { valid: valid.map(Into::into), ..Column::dense(vals, dims) })
+                    .collect();
+                let flat_block =
+                    if grid.item_axis.is_some() { done.item * grid.blocks() + done.block } else { done.block };
+                Ok(Some(ResultPart {
+                    data: ResultData::Block { group: 0, block: flat_block, shape: done.shape, columns },
+                    lease: Lease::none(),
+                }))
+            }
+        }
+    }
+}
+
+/// Appends cells from `src` that pass `selected` into `(dst_vals, dst_valid)`.
+pub(crate) fn append_filtered(
+    dst_vals: &mut Values<'static>,
+    dst_valid: &mut Option<Vec<u8>>,
+    src: &Column<'_>,
+    selected: Option<&[u8]>,
+) {
+    let prev_len = dst_vals.len();
+    match selected {
+        None => {
+            dst_vals.extend(&src.values);
+            match (&mut *dst_valid, src.valid.as_deref()) {
+                (Some(mask), Some(v)) => mask.extend_from_slice(v),
+                (Some(mask), None) => mask.resize(mask.len() + src.values.len(), 1),
+                (None, Some(v)) => {
+                    let mut mask = vec![1; prev_len];
+                    mask.extend_from_slice(v);
+                    *dst_valid = Some(mask);
+                }
+                (None, None) => {}
+            }
+        }
+        Some(sel) => {
+            let kept_count = sel.iter().filter(|&&k| k != 0).count();
+            if kept_count == 0 {
+                return;
+            }
+            if kept_count == sel.len() {
+                return append_filtered(dst_vals, dst_valid, src, None);
+            }
+            macro_rules! push_kept {
+                ($($variant:ident),*) => {
+                    match (dst_vals, &src.values) {
+                        $((Values::$variant(dst), Values::$variant(src_slice)) => {
+                            let dst = dst.to_mut();
+                            dst.reserve(kept_count);
+                            for (&val, &k) in src_slice.iter().zip(sel) {
+                                if k != 0 {
+                                    dst.push(val);
+                                }
+                            }
+                        })*
+                        _ => unreachable!("mismatched column types in append_filtered"),
+                    }
+                };
+            }
+            push_kept!(Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64);
+            match (&mut *dst_valid, src.valid.as_deref()) {
+                (Some(mask), Some(v)) => {
+                    mask.reserve(kept_count);
+                    for (&val, &k) in v.iter().zip(sel) {
+                        if k != 0 {
+                            mask.push(val);
+                        }
+                    }
+                }
+                (Some(mask), None) => mask.resize(mask.len() + kept_count, 1),
+                (None, Some(v)) => {
+                    let mut mask = Vec::with_capacity(prev_len + kept_count);
+                    mask.resize(prev_len, 1);
+                    for (&val, &k) in v.iter().zip(sel) {
+                        if k != 0 {
+                            mask.push(val);
+                        }
+                    }
+                    *dst_valid = Some(mask);
+                }
+                (None, None) => {}
+            }
+        }
     }
 }
 
@@ -150,6 +435,7 @@ impl Pixels {
             shape,
             selected: selected.map(Into::into),
             columns: columns.into_iter().map(whole).collect(),
+            extra: vec![],
         };
         Some(Payload::Chunk { chunk, rows })
     }

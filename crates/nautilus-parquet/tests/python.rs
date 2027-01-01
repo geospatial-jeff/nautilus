@@ -52,7 +52,7 @@ fn reads_only_what_is_used(folder: &Path) {
     let footers: u64 = disk.reads.lock().unwrap().drain(..).map(|read| read.size).sum();
     assert!(footers <= 2 * 65_536, "{footers} bytes to open two files");
 
-    let wanted = Wanted { columns: vec!["float64".into(), "int32".into()] };
+    let wanted = Wanted { columns: vec!["float64".into(), "int32".into()], extra: vec![] };
     let of_two = splits(&files, &wanted).unwrap();
     // What pyarrow says of the places of the column chunks, by way of the footers.
     let mut expected = vec![];
@@ -90,7 +90,7 @@ fn reads_only_what_is_used(folder: &Path) {
 
 fn refuses(folder: &Path) {
     let disk = Disk::default();
-    let used = |name: &str| Wanted { columns: vec![name.into()] };
+    let used = |name: &str| Wanted { columns: vec![name.into()], extra: vec![] };
     let refused = |error: nautilus_core::Error, kind, parts: &[&str]| {
         assert_eq!(error.kind, kind, "{error}");
         parts.iter().for_each(|part| assert!(error.message.contains(part), "{error}: no {part}"));
@@ -100,7 +100,12 @@ fn refuses(folder: &Path) {
     refused(splits(&odd, &used("kei")).unwrap_err(), ErrorKind::Invalid, &["kei"]);
     let gzip = open(&disk, folder, "gzip.parquet").unwrap();
     refused(splits(&gzip, &used("key")).unwrap_err(), ErrorKind::Unsupported, &["gzip.parquet", "GZIP", "key"]);
-    refused(open(&disk, folder, "differ").unwrap_err(), ErrorKind::Unsupported, &["a.parquet", "b.parquet"]);
+    let differ = open(&disk, folder, "differ").unwrap();
+    let names: Vec<_> = differ.schema().columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["key", "text", "other"]);
+    assert!(differ.schema().column("text").unwrap().missing);
+    assert!(differ.schema().column("other").unwrap().missing);
+    refused(open(&disk, folder, "conflict").unwrap_err(), ErrorKind::Unsupported, &["a.parquet", "b.parquet", "key"]);
     refused(open(&disk, folder, "none").unwrap_err(), ErrorKind::Invalid, &["no *.parquet files"]);
 
     // A file that does not state a range has none. Any range is true of an empty one, and 0 to 0 the smallest.

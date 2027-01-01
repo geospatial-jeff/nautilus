@@ -136,6 +136,11 @@ pub trait Fetch: Send + Sync {
     fn read(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>>;
     /// The objects under an address with their sizes, sorted by name; the object itself if the address is one.
     fn list(&self, address: &str) -> Result<Vec<(String, u64)>>;
+    /// All objects recursively under an address with their sizes, sorted by name; the object itself if the address is
+    /// one. Defaults to [`Fetch::list`] for test fakes without nested directories.
+    fn list_recursive(&self, address: &str) -> Result<Vec<(String, u64)>> {
+        self.list(address)
+    }
     /// The names, not the paths, of the folders directly under an address, sorted; none if it has none. An error where
     /// a store cannot list, as the default says for all addresses.
     fn folders(&self, address: &str) -> Result<Vec<String>> {
