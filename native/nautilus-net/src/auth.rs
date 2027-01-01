@@ -8,8 +8,6 @@
 //!
 //! - **The messages have fixed sizes,** so nothing is allocated for a peer that has not proved the secret.
 //! - **A proof is compared in constant time,** so the time of a refusal says nothing about the right proof.
-//! - **The bytes and the messages are those of the Python engine on the branch `main`.** `conformance/vectors.json`
-//!   holds a proof that it computed, and a test of this crate computes the same one.
 
 use std::io;
 use std::time::Duration;
@@ -37,7 +35,7 @@ pub(crate) const LISTENER_LIMIT: Duration = Duration::from_secs(12);
 
 /// What a side sends to prove that it holds `secret`: an HMAC-SHA256 over both nonces and `tag`, which is `b"C"` for
 /// the caller and `b"S"` for the listener, so that neither proof can be sent back as the other.
-pub fn proof(secret: &[u8], server_nonce: &[u8], client_nonce: &[u8], tag: &[u8]) -> [u8; PROOF] {
+fn proof(secret: &[u8], server_nonce: &[u8], client_nonce: &[u8], tag: &[u8]) -> [u8; PROOF] {
     let mut context = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, secret));
     for part in [VERSION, server_nonce, client_nonce, tag] {
         context.update(part);

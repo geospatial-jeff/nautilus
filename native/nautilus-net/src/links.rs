@@ -427,8 +427,8 @@ impl Links {
         self.arrived(process, Arrival::Gone(error));
     }
 
-    /// What is known of a connection that ended. Where the process with the sinks loses a daemon, the words are
-    /// those of the Python engine on the branch `main`, which numbers the daemons from 0.
+    /// What is known of a connection that ended. Where the process with the sinks loses a daemon, the message
+    /// numbers the daemons from 0.
     fn why_gone(&self, process: usize, broken: Option<&str>) -> String {
         match (self.process, process.checked_sub(1), broken) {
             (0, Some(worker), None) => format!("worker {worker} control connection closed before reporting Done"),

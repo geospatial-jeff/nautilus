@@ -420,7 +420,6 @@ fn a_connection_that_is_cut_fails_the_run_on_both_sides() {
     let [here, there] = runs.map(|run| ended(run).expect_err("a run without its connection ended well"));
     assert!(start.elapsed() < Duration::from_secs(5), "the runs took {:?} to end", start.elapsed());
     assert_eq!(here.kind, ErrorKind::Lost, "{here}");
-    // Process 0 says of a daemon what the Python engine said.
     let gone = "worker-0@127.0.0.1 is gone: worker 0 control connection closed before reporting Done";
     assert!(here.message.starts_with(gone), "{here}");
     assert_eq!(there.kind, ErrorKind::Lost, "{there}");

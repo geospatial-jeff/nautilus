@@ -30,7 +30,7 @@
 //! What this crate cannot see: a process whose threads of the net run while the rest of it does nothing. It goes
 //! on writing frames.
 
-pub mod auth;
+mod auth;
 mod link;
 mod links;
 mod tls;
@@ -143,7 +143,7 @@ pub struct TlsFiles {
 
 /// Refuses to listen on `host` without a secret, unless `host` is the local machine ([`is_loopback`]). A process in
 /// a container has to listen on all interfaces, so the address it listens on cannot keep others out; the secret
-/// does. The error has the kind `Invalid` and the text of the Python engine on the branch `main`.
+/// does. The error has the kind `Invalid`.
 pub fn must_have_secret(host: &str, security: &Security) -> Result<()> {
     if security.secret.is_some() || is_loopback(host) {
         return Ok(());
@@ -256,8 +256,7 @@ impl Net {
     ///
     /// Errors: kind `Io` with `daemon at {host}:{port} never accepted within {patience}s` and the cause of the last
     /// attempt, which names the lookup or the connect that failed, if no attempt connected, and for a failure of
-    /// TLS; kind `Invalid` for a failed handshake, with `{host}:{port}: ` and then the texts of the Python engine
-    /// on the branch `main`.
+    /// TLS; kind `Invalid` for a failed handshake, with `{host}:{port}: ` and then the cause.
     pub fn dial(&self, host: &str, port: u16, patience: Duration) -> Result<Connection> {
         not_on_net_thread("Net::dial")?;
         let (done, wait) = bounded(1);

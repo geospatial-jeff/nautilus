@@ -1484,7 +1484,6 @@ dependencies = [
  "nautilus-store",
  "rustls",
  "rustls-pki-types",
- "serde_json",
  "socket2",
  "tempfile",
  "tokio",

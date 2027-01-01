@@ -26,5 +26,4 @@ crossbeam-channel.workspace = true
 [dev-dependencies]
 nautilus-cache.workspace = true
 nautilus-store.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
