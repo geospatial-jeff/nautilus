@@ -144,10 +144,12 @@ pub fn explain_on(
     // The connections are closed here, so no daemon is kept from other work while this process plans.
     let welcomes: Vec<_> = welcomes.into_iter().map(|(welcomed, _)| welcomed).collect();
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
-    // It reads the headers of its own part alone, for which it needs no other process.
-    let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
-    let team = Team::new(limits, &welcomes);
     let plan = Plan::from_json(document)?;
+    // It reads the headers of its own part alone, for which it needs no other process.
+    let store = Store::with_recorder(REQUESTS, recorder.clone());
+    crate::configure_store(&store, &plan);
+    let cache = Cache::alone(store);
+    let team = Team::new(limits, &welcomes);
     let (deal, planned) = attended(&cache, &mut || cancel.ask(), || {
         let mut outline = Outline::open(&plan, constants, &cache)?;
         let deal = outline.deal(&team.threads())?;
@@ -187,6 +189,7 @@ fn run_with_daemons(
     send_jobs(document, constants, &run, &team, &connections, registry)?;
 
     let store = Store::with_recorder(REQUESTS, registry.store());
+    crate::configure_store(&store, &plan);
     // Multiplexes cache traffic onto the existing connections to every worker (no second TCP clique).
     let (cache, _cache_links) = CacheLinks::start(store, kept.clone(), 0, names.len(), &connections)?;
     let (outline, deal) = attended(&cache, &mut || cancel.ask(), || {

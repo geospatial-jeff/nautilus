@@ -43,6 +43,13 @@ from nautilus._expr import (
 )
 from nautilus._result import RunResult
 from nautilus._sources import Band, ImageSource
+from nautilus._virtual import (
+    extract_virtual_manifest,
+    is_virtual_zarr_source,
+    merge_storage_configs,
+    normalize_storage_options,
+    normalize_virtual_containers,
+)
 from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
 
 _VERSION = 2
@@ -503,17 +510,148 @@ def read_parquet(
     raise TypeError(f"read_parquet: expected a path or sequence of paths, not {path!r}")
 
 
-def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) -> Dataset:
-    """Read data arrays and 1-D coordinate arrays from a Zarr v3 group over local disk, HTTP(S), or ``s3://``.
+def read_zarr(
+    source: PathLike | Any,
+    *,
+    missing: Number | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+) -> Dataset:
+    """Read a Zarr v3 group, Kerchunk Parquet store, or VirtualiZarr ``ManifestStore`` / virtual ``xarray.Dataset``.
 
-    Supports uncompressed, Zstd, and ``sharding_indexed`` codecs. Cells matching ``_FillValue``, ``missing_value``, or
-    ``missing`` are treated as null (``fill_value`` is treated as an ordinary value).
+    Supports full Zarr v3 codec chains via ``zarrs`` (``zstd``, ``gzip``, ``blosc``, ``sharding_indexed``,
+    ``transpose``, ``crc32c``, ``numcodecs.zlib``, ``numcodecs.shuffle``, ``numcodecs.fletcher32``,
+    ``numcodecs.bitround``, little- and big-endian ``bytes``) over local disk, HTTP(S), or ``s3://``.
+
+    ``source`` can be:
+
+    - **A Zarr v3 group path or URI** (local directory, ``s3://...``, or ``https://...``).
+    - **A Kerchunk Parquet reference directory** (created by ``vds.vz.to_kerchunk(path, format="parquet")``),
+      auto-detected from ``.zmetadata`` + ``refs.*.parq`` partitions.
+    - **An in-memory VirtualiZarr ``ManifestStore``** or **virtual ``xarray.Dataset``** containing
+      ``ManifestArray`` objects (no HDF5/NetCDF C libraries required).
+
+    Args:
+        source: Path/URI to a Zarr v3 group or Kerchunk Parquet directory, or a VirtualiZarr
+            ``ManifestStore`` / virtual ``xarray.Dataset``.
+        missing: Extra sentinel value treated as null alongside ``_FillValue`` and ``missing_value`` attributes
+            (``fill_value`` is treated as an ordinary value).
+        storage_options: Explicit per-bucket S3 configuration (never silently falls back from 403 to anonymous).
+            Either a flat mapping ``{"region": "us-east-1", "anonymous": True, "endpoint": ...}`` when ``source``
+            is an ``s3://`` URI, or a per-bucket mapping
+            ``{"noaa-goes16": {"region": "us-east-1", "anonymous": True}}`` (bucket names or ``s3://`` prefixes).
     """
-    arguments: dict[str, Any] = {"path": os.fspath(path)}
-    if missing is not None:
-        with _naming("read_zarr"), _naming("missing"):
-            arguments["missing"] = literal(missing)
-    return Dataset("read_zarr", arguments)
+    with _naming("read_zarr"):
+        missing_lit = None
+        if missing is not None:
+            with _naming("missing"):
+                missing_lit = literal(missing)
+
+        if isinstance(source, str | os.PathLike):
+            resolved = os.fspath(source)
+            storage = normalize_storage_options(storage_options, default_uri=resolved)
+            arguments: dict[str, Any] = {"path": resolved}
+            if missing_lit is not None:
+                arguments["missing"] = missing_lit
+            if storage:
+                arguments["storage"] = storage
+            return Dataset("read_zarr", arguments)
+
+        if is_virtual_zarr_source(source):
+            label, metadata_json, manifest_table, registry_storage = extract_virtual_manifest(
+                source
+            )
+            explicit_storage = normalize_storage_options(storage_options, default_uri=None)
+            storage = merge_storage_configs(registry_storage, explicit_storage)
+            arguments = {
+                "label": label,
+                "metadata": metadata_json,
+                "manifest": manifest_table,
+            }
+            if missing_lit is not None:
+                arguments["missing"] = missing_lit
+            if storage:
+                arguments["storage"] = storage
+            return Dataset("read_virtual_zarr", arguments)
+
+        raise TypeError(
+            "expected a path/URI to a Zarr v3 or Kerchunk Parquet store, or a VirtualiZarr "
+            f"ManifestStore / virtual Dataset, not {source!r}"
+        )
+
+
+def read_icechunk(
+    path: PathLike,
+    *,
+    branch: str | None = None,
+    tag: str | None = None,
+    snapshot: str | None = None,
+    group: str = "/",
+    virtual_chunk_containers: Sequence[str] | Mapping[str, Mapping[str, Any] | None] | None = None,
+    missing: Number | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+) -> Dataset:
+    """Read an Icechunk repository (Spec V1 or V2) over local disk, HTTP(S), or ``s3://``.
+
+    Reads Icechunk snapshots, manifests, native chunks, inline chunks, and authorized virtual chunks directly
+    through Nautilus's streaming I/O engine without external HDF5/NetCDF libraries.
+
+    Args:
+        path: Repository root path or URI (local directory, ``s3://...``, or ``https://...``).
+        branch: Optional branch name to open (defaults to ``"main"`` when ``branch``, ``tag``, and
+            ``snapshot`` are all omitted). Mutually exclusive with ``tag`` and ``snapshot``.
+        tag: Optional immutable tag name to open. Mutually exclusive with ``branch`` and ``snapshot``.
+        snapshot: Optional explicit snapshot ID to open. Mutually exclusive with ``branch`` and ``tag``.
+        group: Group path inside the Icechunk repository (default ``"/"``).
+        virtual_chunk_containers: Authorized virtual chunk URL prefixes (safe-by-default: omitted means virtual
+            chunk references are refused). Pass either a sequence of URL prefixes (e.g.
+            ``["s3://noaa-goes16/"]``) or a mapping of prefix to per-container options such as
+            ``{"s3://noaa-goes16/": {"region": "us-east-1", "anonymous": True}}`` (optional ``"name"`` sets the
+            V2 relative container key for ``vcc://<name>/...`` references).
+        missing: Extra sentinel value treated as null alongside ``_FillValue`` and ``missing_value`` attributes.
+        storage_options: Explicit S3 configuration for the repository bucket (flat dict when ``path`` is
+            ``s3://``) or per-bucket mapping ``{"bucket": {"region": ..., "anonymous": True, "endpoint": ...}}``.
+    """
+    with _naming("read_icechunk"):
+        if not isinstance(path, str | os.PathLike):
+            raise TypeError(f"expected a path or URI, not {path!r}")
+        resolved = os.fspath(path)
+
+        specified = [
+            name
+            for name, val in (("branch", branch), ("tag", tag), ("snapshot", snapshot))
+            if val is not None
+        ]
+        if len(specified) > 1:
+            raise ValueError(
+                f"specify at most one of branch, tag, or snapshot (got {', '.join(specified)})"
+            )
+        for ref_name, ref_val in (("branch", branch), ("tag", tag), ("snapshot", snapshot)):
+            if ref_val is not None and (not isinstance(ref_val, str) or not ref_val):
+                raise ValueError(f"{ref_name} must be a non-empty string, not {ref_val!r}")
+        if not isinstance(group, str) or not group:
+            raise ValueError(f"group must be a non-empty string, not {group!r}")
+
+        containers, container_storage = normalize_virtual_containers(virtual_chunk_containers)
+        explicit_storage = normalize_storage_options(storage_options, default_uri=resolved)
+        storage = merge_storage_configs(container_storage, explicit_storage)
+
+        arguments: dict[str, Any] = {"path": resolved}
+        if group != "/":
+            arguments["group"] = group
+        if branch is not None:
+            arguments["branch"] = branch
+        if tag is not None:
+            arguments["tag"] = tag
+        if snapshot is not None:
+            arguments["snapshot"] = snapshot
+        if containers:
+            arguments["virtual_containers"] = containers
+        if missing is not None:
+            with _naming("missing"):
+                arguments["missing"] = literal(missing)
+        if storage:
+            arguments["storage"] = storage
+        return Dataset("read_icechunk", arguments)
 
 
 def read_geotiff(

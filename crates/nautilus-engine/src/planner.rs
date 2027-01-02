@@ -34,7 +34,7 @@ use nautilus_core::{
 use nautilus_geotiff::{GeoTiffWriter, Stack};
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files, Summary};
-use nautilus_zarr::{Coordinate, Group, GroupWriter};
+use nautilus_zarr::{Coordinate, Group, GroupWriter, IcechunkOptions, IcechunkRef, VirtualContainer};
 
 use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names, OutputSpec, SourceNode};
@@ -255,6 +255,63 @@ fn open(
                 group.names().iter().filter(|name| !used.contains(name)).cloned().collect()
             };
             Opened { source: Box::new(group), verb, unused, files: None }
+        }
+        SourceNode::VirtualZarr { label, metadata, manifest, missing } => {
+            let verb = "read_zarr";
+            let Some(Constant::Table(manifest_table)) = constants.get(*manifest) else {
+                return Err(Error::invalid(format!("read_zarr: the constant {manifest} is no manifest table")));
+            };
+            let effective_used: &[String] = if needs_all { &[] } else { used };
+            let group = Group::open_virtual_manifest(
+                fetch,
+                label,
+                metadata,
+                manifest_table,
+                effective_used,
+                *missing,
+                has_zarr_sink,
+            )
+            .map_err(|e| e.at(verb))?;
+            let unused = if needs_all {
+                vec![]
+            } else {
+                group.names().iter().filter(|name| !used.contains(name)).cloned().collect()
+            };
+            Opened { source: Box::new(group), verb, unused, files: None }
+        }
+        SourceNode::Icechunk { path, group, branch, tag, snapshot, virtual_containers, missing } => {
+            let verb = "read_icechunk";
+            let specified =
+                usize::from(branch.is_some()) + usize::from(tag.is_some()) + usize::from(snapshot.is_some());
+            if specified > 1 {
+                return Err(Error::invalid("read_icechunk: specify at most one of branch, tag, or snapshot"));
+            }
+            let reference = if let Some(b) = branch {
+                IcechunkRef::Branch(b.to_string())
+            } else if let Some(t) = tag {
+                IcechunkRef::Tag(t.to_string())
+            } else if let Some(s) = snapshot {
+                IcechunkRef::Snapshot(s.to_string())
+            } else {
+                IcechunkRef::default()
+            };
+            let options = IcechunkOptions {
+                group_path: (*group).to_string(),
+                reference,
+                virtual_containers: virtual_containers
+                    .iter()
+                    .map(|c| VirtualContainer { url_prefix: c.url_prefix.clone(), name: c.name.clone() })
+                    .collect(),
+            };
+            let effective_used: &[String] = if needs_all { &[] } else { used };
+            let opened = Group::open_icechunk(fetch, path, &options, effective_used, *missing, has_zarr_sink)
+                .map_err(|e| e.at(verb))?;
+            let unused = if needs_all {
+                vec![]
+            } else {
+                opened.names().iter().filter(|name| !used.contains(name)).cloned().collect()
+            };
+            Opened { source: Box::new(opened), verb, unused, files: None }
         }
         SourceNode::Geotiff { items, bands, window } => {
             let verb = "read_geotiff";

@@ -261,11 +261,12 @@ fn plan_part(
 ) -> std::result::Result<(Prepared, Vec<usize>), Halt> {
     let caller = connections.get(0)?;
     let limits = shared.limits;
+    let plan = Plan::from_json(&job.document)?;
     let store = Store::with_recorder(REQUESTS, registry.store());
+    crate::configure_store(&store, &plan);
     // Multiplexes cache traffic onto the existing connection to the caller (process 0).
     let (cache, cache_links) =
         CacheLinks::start(store, shared.kept.clone(), job.process, job.names.len(), connections)?;
-    let plan = Plan::from_json(&job.document)?;
     let decoded = decode_constants(&constants)?;
     // They can be as large as a raster, and the plan keeps what it needs of the decoded ones.
     drop(constants);

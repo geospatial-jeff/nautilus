@@ -8,7 +8,8 @@ local disks, HTTP(S), and Amazon S3 (`s3://`) without mounting a FUSE filesystem
 | Format | Reader | Writer | Local | HTTP(S) | `s3://` | Notes |
 |---|---|---|---|---|---|---|
 | **[Parquet](parquet.md)** | `read_parquet` | `write_parquet` | Read / Write | — | Read / Write | Directories, Hive partitions, globs, lists, schema union, Snappy/Zstd |
-| **[Zarr v3](zarr.md)** | `read_zarr` | `write_zarr` | Read / Write | Read | Read / Write | Zarr v3 only, 1-D coordinates, `sharding_indexed`, GeoZarr attrs, direct worker-to-S3 writes |
+| **[Zarr v3 & VirtualiZarr](zarr.md)** | `read_zarr` | `write_zarr` | Read / Write | Read | Read / Write | Full Zarr v3 codecs (`zarrs`), `sharding_indexed`, VirtualiZarr `ManifestStore`, Kerchunk Parquet, GeoZarr attrs, direct worker-to-S3 writes |
+| **[Icechunk](zarr.md#icechunk-read_icechunk)** | `read_icechunk` | — | Read | Read | Read | Spec V1/V2, branches/tags/snapshots, native + inline + authorized virtual chunks |
 | **[GeoTIFF & COG](geotiff.md)** | `read_geotiff` | `write_geotiff` | Read / Write | Read | Read / Write | Aligned stacks, `Window`, non-block-aligned reads, `nt.raster` zonal labels, COG output |
 
 ## Atomic commit and no-overwrite guarantee
@@ -45,6 +46,26 @@ Credential resolution order:
 5. EC2 IMDS (10 s timeout, capped retries)
 
 Temporary role credentials refresh automatically 5 minutes before expiration.
+
+### Per-bucket S3 configuration (`storage_options`)
+
+When a virtual dataset (VirtualiZarr, Kerchunk Parquet, or Icechunk) references chunks across multiple S3 buckets — for
+example, a private manifest bucket in `us-west-2` pointing at public archive chunks in `s3://noaa-goes16/` in
+`us-east-1` — pass explicit per-bucket settings via `storage_options` or `virtual_chunk_containers`:
+
+```python
+import nautilus as nt
+
+ds = nt.read_icechunk(
+    "s3://my-bucket/repo.icechunk",
+    virtual_chunk_containers={"s3://noaa-goes16/": {"region": "us-east-1", "anonymous": True}},
+    storage_options={"region": "us-west-2"},
+)
+```
+
+Nautilus never silently falls back from `403` to unsigned requests; public buckets must be declared explicitly with
+`anonymous=True`. Cross-region S3 redirects (`301 PermanentRedirect` / `400 AuthorizationHeaderMalformed`) are resolved
+automatically and cached per bucket.
 
 ### Required IAM permissions
 

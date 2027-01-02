@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
 use nautilus_core::plan::Literal;
 use nautilus_core::{
@@ -16,12 +16,22 @@ use nautilus_core::{
 use serde_json::Value;
 
 use crate::codecs::crc32c;
+use crate::icechunk::{IcechunkOptions, open_icechunk};
 use crate::metadata::{self, ArrayInfo, ShardSpec};
+use crate::virtual_refs::{ArrayRefs, ChunkRef, is_kerchunk_parquet, open_kerchunk_parquet, open_virtual_manifest};
 
 /// Decoded shard index: one `(offset, nbytes)` entry per inner chunk (`(u64::MAX, u64::MAX)` if absent).
 type ShardIndex = Vec<(u64, u64)>;
 /// Loaded shard indices keyed by `(array_name, shard_coords)`.
 type ShardMap = HashMap<(String, Vec<u64>), (Arc<str>, ShardIndex)>;
+
+/// Where a [`Group`]'s chunks live: standard Zarr v3 directory/sharded layout or explicit chunk
+/// references (VirtualiZarr `ManifestStore`, Kerchunk Parquet, or Icechunk).
+#[derive(Clone)]
+pub(crate) enum ChunkSource {
+    Native { base: String, shards: Arc<ShardMap> },
+    Refs { arrays: Arc<HashMap<String, ArrayRefs>> },
+}
 
 struct ShardReadMeta {
     name: String,
@@ -31,7 +41,8 @@ struct ShardReadMeta {
     read_whole: bool,
 }
 
-/// An opened Zarr v3 group. The items are the chunks along the first dimension.
+/// An opened Zarr v3 group (native, VirtualiZarr/Kerchunk virtual, or Icechunk). The items are the chunks along the
+/// first dimension.
 ///
 /// A column has the values that are stored: a time that an attribute gives as `days since 2020-01-01` is a number of
 /// days.
@@ -41,8 +52,8 @@ pub struct Group {
     grid: BlockGrid,
     /// Those whose cells are columns.
     arrays: Vec<(String, ArrayInfo)>,
-    /// Loaded shard indices for sharded arrays: `(array_name, shard_coords) -> (shard_object, index)`.
-    shards: Arc<ShardMap>,
+    /// Chunk locator (native Zarr v3 / sharded, or virtual/Icechunk chunk refs).
+    source: ChunkSource,
     names: Vec<String>,
     spatial: Option<SpatialRef>,
 }
@@ -57,7 +68,7 @@ impl std::fmt::Debug for Group {
 }
 
 /// An array of a group before it is known whether it is used: its name and its `zarr.json`.
-type Member = (String, Value);
+pub(crate) type Member = (String, Value);
 
 /// An array whose shape is known: the name, the shape, the names of the dimensions, and its `zarr.json`.
 struct Known<'a> {
@@ -90,10 +101,15 @@ impl Known<'_> {
 }
 
 impl Group {
-    /// Opens a group for a plan that takes the names `used` from it: arrays, coordinates and dimensions in any order.
+    /// Opens a Zarr v3 group (or Kerchunk Parquet reference directory) for a plan that takes the names `used` from it:
+    /// arrays, coordinates and dimensions in any order.
     pub fn open_for(fetch: &dyn Fetch, path: &str, used: &[String], missing: Option<Literal>) -> Result<Group> {
-        let (members, spatial) = members(fetch, path)?;
-        Group::from_members(fetch, path, &members, spatial, used, missing, false)
+        match members_or_kerchunk(fetch, path)? {
+            OpenedKind::Native(members, spatial) => {
+                Group::from_members(fetch, path, &members, spatial, used, missing, false)
+            }
+            OpenedKind::KerchunkParquet => open_kerchunk_parquet(fetch, path, used, missing, false),
+        }
     }
 
     /// As [`open_for`](Group::open_for), and also loads any 1-D coordinate arrays matching the cell array's
@@ -104,16 +120,61 @@ impl Group {
         used: &[String],
         missing: Option<Literal>,
     ) -> Result<Group> {
-        let (members, spatial) = members(fetch, path)?;
-        Group::from_members(fetch, path, &members, spatial, used, missing, true)
+        match members_or_kerchunk(fetch, path)? {
+            OpenedKind::Native(members, spatial) => {
+                Group::from_members(fetch, path, &members, spatial, used, missing, true)
+            }
+            OpenedKind::KerchunkParquet => open_kerchunk_parquet(fetch, path, used, missing, true),
+        }
     }
 
     /// Opens all compatible arrays and coordinates of a group (used when a plan reads the whole group without
     /// narrowing columns via `select` or `group_by`).
     pub fn open_all(fetch: &dyn Fetch, path: &str, missing: Option<Literal>) -> Result<Group> {
-        let (members, spatial) = members(fetch, path)?;
-        let used: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
-        Group::from_members(fetch, path, &members, spatial, &used, missing, false)
+        match members_or_kerchunk(fetch, path)? {
+            OpenedKind::Native(members, spatial) => {
+                let used: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+                Group::from_members(fetch, path, &members, spatial, &used, missing, false)
+            }
+            OpenedKind::KerchunkParquet => open_kerchunk_parquet(fetch, path, &[], missing, false),
+        }
+    }
+
+    /// Opens an in-memory VirtualiZarr `ManifestStore` represented as JSON array metadata plus an Arrow
+    /// manifest table (`array`, `chunk_index`, `path`, `offset`, `length`, optional `inline`).
+    pub fn open_virtual_manifest(
+        fetch: &dyn Fetch,
+        label: &str,
+        metadata_json: &str,
+        manifest: &RecordBatch,
+        used: &[String],
+        missing: Option<Literal>,
+        include_coords: bool,
+    ) -> Result<Group> {
+        open_virtual_manifest(fetch, label, metadata_json, manifest, used, missing, include_coords)
+    }
+
+    /// Opens a Kerchunk Parquet reference directory (`vds.vz.to_kerchunk(path, format="parquet")`).
+    pub fn open_kerchunk_parquet(
+        fetch: &dyn Fetch,
+        path: &str,
+        used: &[String],
+        missing: Option<Literal>,
+        include_coords: bool,
+    ) -> Result<Group> {
+        open_kerchunk_parquet(fetch, path, used, missing, include_coords)
+    }
+
+    /// Opens an Icechunk repository (Spec V1 or V2), supporting both native and authorized virtual chunks.
+    pub fn open_icechunk(
+        fetch: &dyn Fetch,
+        path: &str,
+        options: &IcechunkOptions,
+        used: &[String],
+        missing: Option<Literal>,
+        include_coords: bool,
+    ) -> Result<Group> {
+        open_icechunk(fetch, path, options, used, missing, include_coords)
     }
 
     /// Opens these arrays of a group and the coordinate array of each of their dimensions that has one, without
@@ -146,6 +207,22 @@ impl Group {
         path: &str,
         members: &[Member],
         spatial: Option<SpatialRef>,
+        used: &[String],
+        missing: Option<Literal>,
+        include_coords: bool,
+    ) -> Result<Group> {
+        let base = path.trim_end_matches('/').to_string();
+        let placeholder = ChunkSource::Native { base, shards: Arc::new(HashMap::new()) };
+        Group::from_members_with_source(fetch, path, members, spatial, placeholder, used, missing, include_coords)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_members_with_source(
+        fetch: &dyn Fetch,
+        path: &str,
+        members: &[Member],
+        spatial: Option<SpatialRef>,
+        mut source: ChunkSource,
         used: &[String],
         missing: Option<Literal>,
         include_coords: bool,
@@ -216,7 +293,7 @@ impl Group {
         }
 
         // Fetch ALL 1-D coordinate arrays in parallel in a single `fetch.read` batch.
-        let coord_values = fetch_coordinates_parallel(fetch, path, &coord_specs)?;
+        let coord_values = fetch_coordinates_parallel(fetch, path, &source, &coord_specs)?;
         let mut coord_iter = coord_values.into_iter();
         let mut columns = Vec::with_capacity(pending.len());
         for entry in pending {
@@ -241,8 +318,10 @@ impl Group {
             }
         }
 
-        // Load shard indices in parallel for any sharded data arrays.
-        let shards = Arc::new(load_shard_indices(fetch, path, &arrays)?);
+        // Load shard indices in parallel for any sharded native data arrays.
+        if let ChunkSource::Native { base, shards } = &mut source {
+            *shards = Arc::new(load_shard_indices(fetch, base, &arrays)?);
+        }
 
         let fits = |array: &&Known<'_>| array.dimensions == rows.dimensions || array.axis(rows).is_some();
         let mut names: Vec<_> = known.iter().filter(fits).map(|array| array.name.to_string()).collect();
@@ -269,7 +348,7 @@ impl Group {
         let grid = BlockGrid { axes: rows.shape.iter().zip(&chunk).map(axis).collect(), item_axis: Some(0) };
         let items = grid.axes[0].starts.len() - 1;
         let schema = DatasetSchema { dimensions: rows.dimensions.clone(), items, columns };
-        Ok(Group { path: path.to_string(), schema, grid, arrays, shards, names, spatial })
+        Ok(Group { path: path.to_string(), schema, grid, arrays, source, names, spatial })
     }
 
     /// All names that a plan can use, also those of which nobody has looked whether the engine can decode them.
@@ -284,7 +363,7 @@ impl Group {
     }
 }
 
-fn whole(object: String, size: u64) -> ReadRange {
+pub(crate) fn whole(object: String, size: u64) -> ReadRange {
     ReadRange { object: object.into(), range: None, size }
 }
 
@@ -308,14 +387,23 @@ fn documents(fetch: &dyn Fetch, path: &str, names: &[String]) -> Result<Vec<Memb
     found.map(|(name, text)| Ok((name.clone(), json(&object(name), &text)?))).collect()
 }
 
-/// All nodes of a Zarr v3 group, plus any spatial reference parsed from root attributes.
-fn members(fetch: &dyn Fetch, path: &str) -> Result<(Vec<Member>, Option<SpatialRef>)> {
+enum OpenedKind {
+    Native(Vec<Member>, Option<SpatialRef>),
+    KerchunkParquet,
+}
+
+/// Detects whether `path` is a native Zarr v3 group or a Kerchunk Parquet reference directory.
+fn members_or_kerchunk(fetch: &dyn Fetch, path: &str) -> Result<OpenedKind> {
     let base = path.trim_end_matches('/');
     let object = format!("{base}/zarr.json");
     let text = fetch.read(&[whole(object.clone(), 1 << 16)])?.remove(0);
     if text.is_empty() {
-        let old = [".zgroup", ".zarray", ".zmetadata"].map(|name| whole(format!("{base}/{name}"), 1 << 16));
-        if fetch.read(&old)?.iter().any(|text| !text.is_empty()) {
+        let old = [".zgroup", ".zarray", ".zmetadata"].map(|name| whole(format!("{base}/{name}"), 1 << 20));
+        let found = fetch.read(&old)?;
+        if !found[2].is_empty() && is_kerchunk_parquet(fetch, base, &found[2]) {
+            return Ok(OpenedKind::KerchunkParquet);
+        }
+        if found.iter().any(|text| !text.is_empty()) {
             return Err(Error::unsupported(format!("{path}: Zarr format 2; only format 3 can be read")));
         }
         return Err(Error::invalid(format!("{path} is no Zarr group: it has no zarr.json")));
@@ -337,44 +425,79 @@ fn members(fetch: &dyn Fetch, path: &str) -> Result<(Vec<Member>, Option<Spatial
             direct.map(|(name, document)| (name.clone(), document.clone())).collect()
         }
     };
-    Ok((found, spatial))
+    Ok(OpenedKind::Native(found, spatial))
 }
 
 /// Fetches ALL 1-D coordinate arrays in parallel (one batched `fetch.read` call across all coordinates).
-fn fetch_coordinates_parallel(fetch: &dyn Fetch, path: &str, coords: &[(String, ArrayInfo)]) -> Result<Vec<ArrayRef>> {
+fn fetch_coordinates_parallel(
+    fetch: &dyn Fetch,
+    path: &str,
+    source: &ChunkSource,
+    coords: &[(String, ArrayInfo)],
+) -> Result<Vec<ArrayRef>> {
     if coords.is_empty() {
         return Ok(vec![]);
     }
     let base = path.trim_end_matches('/');
-    let coord_shards = load_shard_indices(fetch, base, coords)?;
+    let coord_shards = match source {
+        ChunkSource::Native { .. } => load_shard_indices(fetch, base, coords)?,
+        ChunkSource::Refs { .. } => HashMap::new(),
+    };
 
-    let mut reads: Vec<Option<ReadRange>> = vec![];
+    enum CoordChunk {
+        Fetch(ReadRange),
+        Inline(Bytes),
+        Missing,
+    }
+    let mut plan: Vec<CoordChunk> = vec![];
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(coords.len());
     for (name, info) in coords {
-        let start = reads.len();
+        let start = plan.len();
         let n_chunks = info.shape[0].div_ceil(info.chunk[0]) as usize;
         for c in 0..n_chunks {
-            if let Some(shard) = &info.shard {
-                let sc = c as u64 / shard.chunks_per_shard[0];
-                let ic = (c as u64 % shard.chunks_per_shard[0]) as usize;
-                reads.push(shard_chunk_read(name, &[sc], ic, &coord_shards));
-            } else {
-                reads.push(Some(whole(format!("{base}/{name}/c/{c}"), 1 << 16)));
-            }
+            let item = match source {
+                ChunkSource::Native { .. } => {
+                    if let Some(shard) = &info.shard {
+                        let sc = c as u64 / shard.chunks_per_shard[0];
+                        let ic = (c as u64 % shard.chunks_per_shard[0]) as usize;
+                        shard_chunk_read(name, &[sc], ic, &coord_shards).map_or(CoordChunk::Missing, CoordChunk::Fetch)
+                    } else {
+                        let key = info.chunk_key_path(&[c as u64]);
+                        CoordChunk::Fetch(whole(format!("{base}/{name}/{key}"), 1 << 16))
+                    }
+                }
+                ChunkSource::Refs { arrays } => match arrays.get(name).and_then(|a| a.chunks.get(&(c as u64))) {
+                    Some(ChunkRef::Range { object, offset, length }) => {
+                        CoordChunk::Fetch(ReadRange::part(object.clone(), *offset..offset.saturating_add(*length)))
+                    }
+                    Some(ChunkRef::Whole { object, size }) => {
+                        CoordChunk::Fetch(ReadRange { object: object.clone(), range: None, size: *size })
+                    }
+                    Some(ChunkRef::Inline(bytes)) => CoordChunk::Inline(bytes.clone()),
+                    None => CoordChunk::Missing,
+                },
+            };
+            plan.push(item);
         }
         ranges.push((start, n_chunks));
     }
 
-    let mut active_indices = Vec::with_capacity(reads.len());
-    let mut active_reads = Vec::with_capacity(reads.len());
-    for (idx, r) in reads.iter().enumerate() {
-        if let Some(r) = r {
+    let mut active_indices = Vec::with_capacity(plan.len());
+    let mut active_reads = Vec::with_capacity(plan.len());
+    for (idx, item) in plan.iter().enumerate() {
+        if let CoordChunk::Fetch(r) = item {
             active_indices.push(idx);
             active_reads.push(r.clone());
         }
     }
     let fetched = if active_reads.is_empty() { vec![] } else { fetch.read(&active_reads)? };
-    let mut all_bytes = vec![Bytes::new(); reads.len()];
+    let mut all_bytes: Vec<Bytes> = plan
+        .iter()
+        .map(|item| match item {
+            CoordChunk::Inline(b) => b.clone(),
+            _ => Bytes::new(),
+        })
+        .collect();
     for (idx, bytes) in active_indices.into_iter().zip(fetched) {
         all_bytes[idx] = bytes;
     }
@@ -389,7 +512,10 @@ fn fetch_coordinates_parallel(fetch: &dyn Fetch, path: &str, coords: &[(String, 
         for at in 0..n_chunks {
             let read_idx = start + at;
             let shape = Shape::new(&[(cells - at as u64 * chunk).min(chunk) as u32]);
-            let where_at = reads[read_idx].as_ref().map_or(name.as_str(), |r| &r.object);
+            let where_at = match &plan[read_idx] {
+                CoordChunk::Fetch(r) => r.object.as_ref(),
+                _ => name.as_str(),
+            };
             let column = buffer.load(&mut zstd, &all_bytes[read_idx], shape).map_err(|e| e.at(where_at))?;
             values.extend(&column.values);
             match &column.valid {
@@ -422,8 +548,8 @@ fn load_shard_indices(fetch: &dyn Fetch, path: &str, arrays: &[(String, ArrayInf
 
         for flat in 0..total_shards {
             let coords = unflatten(flat, &shard_counts);
-            let joined = coords.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
-            let obj_str = format!("{base}/{name}/c/{joined}");
+            let key = info.chunk_key_path(&coords);
+            let obj_str = format!("{base}/{name}/{key}");
             let obj: Arc<str> = obj_str.as_str().into();
             if let Some(sizes) = &listed_sizes {
                 if let Some(&size) = sizes.get(&obj_str) {
@@ -506,7 +632,7 @@ fn unflatten(mut flat: usize, dims: &[u64]) -> Vec<u64> {
     coords
 }
 
-fn flatten(coords: &[u64], dims: &[u64]) -> usize {
+pub(crate) fn flatten(coords: &[u64], dims: &[u64]) -> usize {
     coords.iter().zip(dims).fold(0usize, |acc, (&c, &d)| acc * d as usize + c as usize)
 }
 
@@ -550,17 +676,7 @@ impl Buffer {
         if from.is_empty() {
             to.chunks_exact_mut(info.fill.len()).for_each(|cell| cell.copy_from_slice(&info.fill));
         } else {
-            let size = if info.is_compressed {
-                zstd.decompress_to_buffer(from, to)
-                    .map_err(|error| Error::data(format!("a chunk cannot be decompressed: {error}")))?
-            } else {
-                let n = from.len().min(info.chunk_bytes());
-                to[..n].copy_from_slice(&from[..n]);
-                from.len()
-            };
-            if size != to.len() {
-                return Err(Error::data(format!("a chunk has {size} bytes in place of {}", to.len())));
-            }
+            info.codec.decode(zstd, from, to)?;
             cut(to, &info.chunk, shape, info.value_type.size());
         }
         if info.value_type == ValueType::Bool {
@@ -606,31 +722,50 @@ impl Source for Group {
 
     fn splits(&self, wanted: &Wanted, parts: &[Split]) -> Result<Vec<Split>> {
         let arrays = self.wanted(wanted)?;
-        let base = self.path.trim_end_matches('/');
+        let chunk_counts: Vec<u64> = self.grid.axes.iter().map(|a| (a.starts.len() - 1) as u64).collect();
         let mut splits = vec![];
         for (item, &block) in parts.iter().flat_map(|part| part.blocks.iter().map(|block| (part.item, block))) {
             let place = self.grid.place(item, block);
             let coords: Vec<u64> = place.iter().map(|&c| c as u64).collect();
+            let flat_idx = flatten(&coords, &chunk_counts) as u64;
             let cells = self.grid.shape(item, block).cells();
             let mut split = Split { item, blocks: vec![block], reads: vec![], decoded_bytes: 0 };
             for (name, info) in &arrays {
-                if let Some(shard) = &info.shard {
-                    let shard_coords: Vec<u64> =
-                        coords.iter().zip(&shard.chunks_per_shard).map(|(&c, &cps)| c / cps).collect();
-                    let inner_coords: Vec<u64> =
-                        coords.iter().zip(&shard.chunks_per_shard).map(|(&c, &cps)| c % cps).collect();
-                    let inner_flat = flatten(&inner_coords, &shard.chunks_per_shard);
-                    let read = shard_chunk_read(name, &shard_coords, inner_flat, &self.shards).unwrap_or_else(|| {
-                        let joined = shard_coords.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
-                        ReadRange::part(format!("{base}/{name}/c/{joined}").into(), 0..0)
-                    });
-                    split.reads.push(read);
-                } else {
-                    let bytes = info.chunk_bytes();
-                    let size = if info.is_compressed { zstd::zstd_safe::compress_bound(bytes) } else { bytes };
-                    let joined = coords.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
-                    split.reads.push(whole(format!("{base}/{name}/c/{joined}"), size as u64));
-                }
+                let read = match &self.source {
+                    ChunkSource::Native { base, shards } => {
+                        if let Some(shard) = &info.shard {
+                            let shard_coords: Vec<u64> =
+                                coords.iter().zip(&shard.chunks_per_shard).map(|(&c, &cps)| c / cps).collect();
+                            let inner_coords: Vec<u64> =
+                                coords.iter().zip(&shard.chunks_per_shard).map(|(&c, &cps)| c % cps).collect();
+                            let inner_flat = flatten(&inner_coords, &shard.chunks_per_shard);
+                            shard_chunk_read(name, &shard_coords, inner_flat, shards).unwrap_or_else(|| {
+                                let key = info.chunk_key_path(&shard_coords);
+                                ReadRange::part(format!("{base}/{name}/{key}").into(), 0..0)
+                            })
+                        } else {
+                            let size = info.codec.estimated_encoded_bytes(info.chunk_bytes());
+                            let key = info.chunk_key_path(&coords);
+                            whole(format!("{base}/{name}/{key}"), size as u64)
+                        }
+                    }
+                    ChunkSource::Refs { arrays: ref_map } => {
+                        match ref_map.get(name).and_then(|a| a.chunks.get(&flat_idx)) {
+                            Some(ChunkRef::Range { object, offset, length }) => {
+                                ReadRange::part(object.clone(), *offset..offset.saturating_add(*length))
+                            }
+                            Some(ChunkRef::Whole { object, size }) => {
+                                ReadRange { object: object.clone(), range: None, size: *size }
+                            }
+                            Some(ChunkRef::Inline(_)) => {
+                                // Zero-byte read; `Chunks::decode` reads inline bytes directly from `ref_map`.
+                                ReadRange::part(format!("inline:{name}:{flat_idx}").into(), 0..0)
+                            }
+                            None => ReadRange::part(format!("missing:{name}:{flat_idx}").into(), 0..0),
+                        }
+                    }
+                };
+                split.reads.push(read);
                 let mask = !info.missing.is_empty() as usize;
                 split.decoded_bytes += (cells * (info.value_type.size() + mask)) as u64;
             }
@@ -640,8 +775,14 @@ impl Source for Group {
     }
 
     fn decoder(&self, wanted: &Wanted) -> Result<Box<dyn Decoder>> {
-        let buffers = self.wanted(wanted)?.into_iter().map(|(_, info)| Buffer::new(info)).collect();
-        Ok(Box::new(Chunks { zstd: decompressor()?, buffers, grid: Arc::new(self.grid.clone()) }))
+        let wanted_arrays = self.wanted(wanted)?;
+        let buffers = wanted_arrays.iter().map(|(_, info)| Buffer::new(info)).collect();
+        let names = wanted_arrays.iter().map(|(name, _)| name.clone()).collect();
+        let inline_refs = match &self.source {
+            ChunkSource::Refs { arrays } => Some(arrays.clone()),
+            ChunkSource::Native { .. } => None,
+        };
+        Ok(Box::new(Chunks { zstd: decompressor()?, buffers, names, inline_refs, grid: Arc::new(self.grid.clone()) }))
     }
 
     fn decoder_bytes(&self, wanted: &Wanted) -> u64 {
@@ -653,6 +794,8 @@ impl Source for Group {
 struct Chunks {
     zstd: Decompressor,
     buffers: Vec<Buffer>,
+    names: Vec<String>,
+    inline_refs: Option<Arc<HashMap<String, ArrayRefs>>>,
     grid: Arc<BlockGrid>,
 }
 
@@ -666,9 +809,26 @@ impl Decoder for Chunks {
     ) -> Result<()> {
         let block = split.blocks[index];
         let shape = self.grid.shape(split.item, block);
+        let chunk_counts: Option<Vec<u64>> =
+            self.inline_refs.as_ref().map(|_| self.grid.axes.iter().map(|a| (a.starts.len() - 1) as u64).collect());
+        let flat_idx = chunk_counts.as_ref().map(|counts| {
+            let place = self.grid.place(split.item, block);
+            let coords: Vec<u64> = place.iter().map(|&c| c as u64).collect();
+            flatten(&coords, counts) as u64
+        });
         let mut columns = Vec::with_capacity(self.buffers.len());
-        for ((buffer, read), bytes) in self.buffers.iter_mut().zip(split.reads_of(index)).zip(bytes) {
-            let column = buffer.load(&mut self.zstd, bytes, shape);
+        for (((buffer, name), read), bytes) in
+            self.buffers.iter_mut().zip(&self.names).zip(split.reads_of(index)).zip(bytes)
+        {
+            let slice: &[u8] = if bytes.is_empty()
+                && let (Some(refs), Some(flat)) = (&self.inline_refs, flat_idx)
+                && let Some(ChunkRef::Inline(inline_bytes)) = refs.get(name).and_then(|a| a.chunks.get(&flat))
+            {
+                inline_bytes
+            } else {
+                bytes
+            };
+            let column = buffer.load(&mut self.zstd, slice, shape);
             columns.push(column.map_err(|e| e.at(&split.reads[read].object))?);
         }
         each(&Chunk {

@@ -14,6 +14,11 @@ Public Python API generated from source docstrings. Examples assume `import naut
       heading_level: 3
       show_root_heading: true
 
+::: nautilus.read_icechunk
+    options:
+      heading_level: 3
+      show_root_heading: true
+
 ::: nautilus.read_geotiff
     options:
       heading_level: 3

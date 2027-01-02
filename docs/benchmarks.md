@@ -70,6 +70,54 @@ splitting, and direct RLE-skip payload gathering with automatic early bailout on
 Nautilus's coalesced async S3 range reads and pipelined Rust decoders outperform sequential Python/GDAL/Zarr loops by
 **3.2×–11.6× on a single CPU** before adding a second pod.
 
+## Icechunk virtual datasets (`source.coop`)
+
+Tested on two live public **Source Cooperative** (`s3://us-west-2.opendata.source.coop`) Icechunk V2 virtual
+repositories pointing at archival NetCDF/HDF5 chunks (zero HDF5/NetCDF C libraries in Nautilus; all engines validated
+with zero diffs against independently computed `icechunk + zarr + numpy` references):
+
+- **`icechunk-roms-s3`**: PacIOOS ROMS Hawaii 4-D reanalysis (`64 × 36 × 195 × 295`, 4 variables `temp`, `salt`, `u`,
+  `v` = **2.12 GB / 530M float32 cells** across 256 virtual chunks via `https://data.source.coop`), masking land fill
+  values, computing current speed $\sqrt{u^2 + v^2}$, and aggregating across 36 depth levels.
+- **`icechunk-noaa-ohc`**: NOAA CoastWatch North Pacific daily Ocean Heat Content (`1,356 × 241 × 721` = **943 MB /
+  236M float32 cells** across 1,356 compressed NetCDF4 chunks via `https://coastwatch.noaa.gov/`), masking `_FillValue`
+  and aggregating SST across 241 latitude bands.
+
+Both open-source baselines follow Earthmover's Icechunk read tuning (`icechunk 2.6.1`, `xarray >= 2025.1`,
+`consolidated=False`, `zarr.config.set({"async.concurrency": 128})` on driver and every Dask worker, explicit virtual
+chunk credentials, concurrent multi-chunk batching in `icechunk-zarr`, and `chunks={"time": 16}` in Dask on
+`noaa-ohc`). Median of 2 runs per pod count on the same 1-CPU / 2-GiB EKS pods:
+
+### `icechunk-roms-s3` (2.12 GB, 530M cells, 4 variables)
+
+| Pods | Nautilus (`read_icechunk`) | `icechunk + zarr + numpy` | `icechunk + xarray + dask` | Nautilus vs Dask |
+|---:|---:|---:|---:|---:|
+| **1** | **6.36s** | 21.24s (3.3×) | 151.87s | **23.9×** |
+| **2** | **3.47s** | — | 64.28s | **18.5×** |
+| **4** | **13.13s** | — | 29.57s | **2.3×** |
+| **8** | **8.50s** | — | 15.18s | **1.8×** |
+| **16** | **8.17s** | — | 10.10s | **1.2×** |
+
+### `icechunk-noaa-ohc` (943 MB, 236M cells, 1,356 compressed NetCDF4 chunks)
+
+| Pods | Nautilus (`read_icechunk`) | `icechunk + zarr + numpy` | `icechunk + xarray + dask` | Nautilus vs Dask |
+|---:|---:|---:|---:|---:|
+| **1** | **8.92s** *(3.68s warm)* | 11.05s | 18.05s | **2.0×** *(4.9× warm)* |
+| **2** | **5.02s** *(3.37s warm)* | — | 11.54s | **2.3×** *(3.4× warm)* |
+| **4** | **6.41s** *(3.16s warm)* | — | 6.57s | **1.0×** *(2.1× warm)* |
+| **8** | 6.88s *(3.25s warm)* | — | **5.86s** | 0.85× *(1.8× warm)* |
+| **16** | 5.27s *(3.42s warm)* | — | **4.38s** | 0.83× *(1.3× warm)* |
+
+Notes from telemetry:
+
+- On 1 CPU (`icechunk-roms-s3`), Nautilus finishes in **6.36s** (~280 MB peak) vs **21.24s** (780 MB RSS) for
+  hand-batched `icechunk + zarr + numpy` (**3.3× faster**) and **151.87s** for `icechunk + xarray + dask` (**23.9×
+  faster** — Dask is CPU-bound across unfused masked NumPy passes and scales 15.0× across 16 pods).
+- At 4–16 pods on `roms-s3`, Nautilus's compute drops to **0.07s/pod**, while `idle_store_micros` rises to 6.3s–12s on
+  straggler pods (`0` failed/retried requests) because Nautilus opens 96 concurrent requests per pod against
+  `https://data.source.coop`'s shared HTTP proxy; on `noaa-ohc`, warm runs plateau at ~3.2–3.7s across 1–16 pods at
+  CoastWatch's outbound HTTP bandwidth ceiling.
+
 ## Nautilus 1–16 pod scaling summary
 
 Median of 3 runs in seconds, with speedup over 1 pod ($T_1 / T_n$) in parentheses:
@@ -126,6 +174,11 @@ Use `ARGS` to run any subset cleanly — for example:
 make -C infra/eks test ARGS="--tests airport-pickups high-fare-trips --pods 1 16 --runs 3"
 make -C infra/eks test-single ARGS="--engines polars duckdb --tests zone-revenue airport-pickups"
 make -C infra/eks test-dask ARGS="--tests satellite-s3 monthly-means --pods 4 16 --runs 3"
+
+# Source Cooperative virtual Icechunk benchmarks (Nautilus vs icechunk+zarr+numpy vs icechunk+xarray+dask)
+make -C infra/eks test ARGS="--tests icechunk-roms-s3 icechunk-noaa-ohc --pods 1 2 4 8 16 --runs 2"
+make -C infra/eks test-single ARGS="--engines icechunk-zarr --tests icechunk-roms-s3 icechunk-noaa-ohc --runs 2"
+make -C infra/eks test-dask ARGS="--tests icechunk-roms-s3 icechunk-noaa-ohc --pods 1 2 4 8 16 --runs 2"
 ```
 
 ### On any other Kubernetes cluster

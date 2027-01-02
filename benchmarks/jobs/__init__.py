@@ -20,4 +20,6 @@ TESTS = {
     "clickbench-regions": "scale",
     "temperature-extremes-s3": "scale",
     "satellite-s3": "scale",
+    "icechunk-roms-s3": "icechunk_bench",
+    "icechunk-noaa-ohc": "icechunk_bench",
 }

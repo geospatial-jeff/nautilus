@@ -14,10 +14,16 @@ workspace = true
 nautilus-core.workspace = true
 arrow.workspace = true
 bytes.workspace = true
+icechunk-format.workspace = true
+parquet.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+zarrs.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+chrono = "0.4"
+flate2 = "1"
 libc.workspace = true
 tempfile.workspace = true
 

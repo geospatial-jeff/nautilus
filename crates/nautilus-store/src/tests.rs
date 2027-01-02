@@ -742,3 +742,57 @@ fn unversioned_http_object_replacement_is_detected_via_last_modified() {
     let err = store.load(&[ReadRange::part(url, 0..10)], &[first[0].version.clone()]).unwrap_err();
     assert!(err.message.contains("replaced while it was read"), "{err}");
 }
+
+#[test]
+fn extracts_s3_redirect_region_from_xml_responses() {
+    use crate::remote::extract_redirect_region;
+
+    let auth_err = "<Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed; the region 'us-east-2' is wrong; expecting 'us-west-2'</Message><Region>us-west-2</Region></Error>";
+    assert_eq!(extract_redirect_region(auth_err).as_deref(), Some("us-west-2"));
+
+    let perm_redir =
+        "<Error><Code>PermanentRedirect</Code><Endpoint>noaa-goes16.s3.us-east-1.amazonaws.com</Endpoint></Error>";
+    assert_eq!(extract_redirect_region(perm_redir).as_deref(), Some("us-east-1"));
+
+    let dash_redir =
+        "<Error><Code>PermanentRedirect</Code><Endpoint>my-bucket.s3-eu-central-1.amazonaws.com</Endpoint></Error>";
+    assert_eq!(extract_redirect_region(dash_redir).as_deref(), Some("eu-central-1"));
+
+    let access_denied = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+    assert_eq!(extract_redirect_region(access_denied), None);
+}
+
+#[test]
+fn explicit_anonymous_bucket_config_sends_unsigned_requests() {
+    use std::io::Read;
+
+    let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_bg = saw_auth.clone();
+    std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization:")) {
+                saw_auth_bg.store(true, SeqCst);
+            }
+            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 0-4/5\r\nETag: \"v1\"\r\n\r\nhello";
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+
+    let store = Store::with_waits(2, SHORT, FIRST_WAIT, None);
+    store.configure_bucket(
+        "public-bucket",
+        crate::BucketConfig {
+            region: Some("us-east-1".into()),
+            anonymous: true,
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+        },
+    );
+    let out = store.read(&[ReadRange::part("s3://public-bucket/obj.bin".into(), 0..5)]).unwrap();
+    assert_eq!(&out[0][..], b"hello");
+    assert!(!saw_auth.load(SeqCst), "anonymous bucket must not send Authorization header");
+}

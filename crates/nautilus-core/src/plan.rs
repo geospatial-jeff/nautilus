@@ -56,13 +56,58 @@ pub enum Node {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
     },
-    /// The arrays of a Zarr group that have the dimensions of its largest one, and their coordinate arrays.
+    /// The arrays of a Zarr group (or Kerchunk Parquet reference directory) that have the dimensions of its largest
+    /// one, and their coordinate arrays.
     ReadZarr {
         /// A path or an address.
         path: String,
         /// A stored value that means missing, beside what the attributes declare.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         missing: Option<Literal>,
+        /// Explicit per-bucket S3 storage settings (region, anonymous, endpoint) for data or virtual chunk buckets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        storage: Vec<StorageBucketConfig>,
+    },
+    /// An in-memory VirtualiZarr `ManifestStore` (Zarr v3 metadata JSON + Arrow chunk manifest table).
+    ReadVirtualZarr {
+        /// Human-readable label used in error messages (e.g. `"virtualizarr"`).
+        label: String,
+        /// JSON document with `arrays` (map of array name -> Zarr v3 metadata) and optional `attributes`.
+        metadata: String,
+        /// The [`Constant::Table`] with columns `array`, `chunk_index`, `path`, `offset`, `length` (and optional `inline`).
+        manifest: usize,
+        /// A stored value that means missing, beside what the attributes declare.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing: Option<Literal>,
+        /// Explicit per-bucket S3 storage settings for virtual chunk target buckets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        storage: Vec<StorageBucketConfig>,
+    },
+    /// An Icechunk repository (Spec V1 or V2) with native, inline, and authorized virtual chunks.
+    ReadIcechunk {
+        /// Repository root path or URI (`s3://...`, `https://...`, or local path).
+        path: String,
+        /// Group path inside the repository (defaults to `"/"`).
+        #[serde(default = "default_group_path", skip_serializing_if = "is_root_group")]
+        group: String,
+        /// Optional branch name to open (defaults to `"main"` if neither `tag` nor `snapshot` is set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Optional immutable tag name to open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        /// Optional explicit snapshot ID to open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<String>,
+        /// Authorized virtual chunk containers (required when reading arrays with virtual chunks).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        virtual_containers: Vec<VirtualContainerSpec>,
+        /// A stored value that means missing, beside what the attributes declare.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing: Option<Literal>,
+        /// Explicit per-bucket S3 storage settings for the repository or virtual chunk containers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        storage: Vec<StorageBucketConfig>,
     },
     /// GeoTIFFs that show the same ground, one or more per row of a table. The columns of the table that hold no
     /// addresses are constant within an item.
@@ -118,6 +163,42 @@ fn default_true() -> bool {
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+
+fn default_group_path() -> String {
+    "/".to_string()
+}
+
+fn is_root_group(v: &str) -> bool {
+    v == "/"
+}
+
+/// Explicit per-bucket S3 storage settings carried in the plan so every worker uses identical credentials/region.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageBucketConfig {
+    /// S3 bucket name (e.g. `"noaa-goes16"`).
+    pub bucket: String,
+    /// Explicit AWS region (e.g. `"us-east-1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Whether to send unsigned (anonymous) requests to this bucket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous: bool,
+    /// Optional custom S3-compatible endpoint URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+/// An authorized virtual chunk container for [`Node::ReadIcechunk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualContainerSpec {
+    /// Authorized URL prefix (e.g. `"s3://noaa-goes16/"`, `"file:///data/"`).
+    pub url_prefix: String,
+    /// Optional Icechunk V2 named container key for `vcc://<name>/<rel>` URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A column of a [`Node::Select`].
@@ -406,13 +487,35 @@ impl Plan {
         }
         Ok(plan)
     }
+
+    /// Collects all explicit per-bucket S3 storage configurations declared by source nodes in this plan.
+    pub fn storage_configs(&self) -> Vec<&StorageBucketConfig> {
+        let mut configs = vec![];
+        for node in &self.nodes {
+            match node {
+                Node::ReadZarr { storage, .. }
+                | Node::ReadVirtualZarr { storage, .. }
+                | Node::ReadIcechunk { storage, .. } => configs.extend(storage.iter()),
+                Node::ReadParquet { .. }
+                | Node::ReadGeotiff { .. }
+                | Node::Filter { .. }
+                | Node::Select { .. }
+                | Node::GroupBy { .. } => {}
+            }
+        }
+        configs
+    }
 }
 
 impl Node {
     /// The node that this one works on; `None` for a source.
     pub fn input(&self) -> Option<usize> {
         match self {
-            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => None,
+            Node::ReadParquet { .. }
+            | Node::ReadZarr { .. }
+            | Node::ReadVirtualZarr { .. }
+            | Node::ReadIcechunk { .. }
+            | Node::ReadGeotiff { .. } => None,
             Node::Filter { input, .. } | Node::Select { input, .. } | Node::GroupBy { input, .. } => Some(*input),
         }
     }

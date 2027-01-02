@@ -10,16 +10,43 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use nautilus_core::physical::{Labels, OutputColumns};
-use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, ImageBand, Literal, Node, Plan, Window};
+use nautilus_core::plan::{
+    AggregateCall, BinaryOp, Constant, Expr, ImageBand, Literal, Node, Plan, VirtualContainerSpec, Window,
+};
 use nautilus_core::{Error, Result, SchemaColumn, Source, ValueType, Varies};
 use nautilus_expr::ResultColumn;
 
 /// A source node extracted from a [`Plan`], guaranteed to be one of the read verbs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceNode<'a> {
-    Parquet { path: &'a str, paths: &'a [String] },
-    Zarr { path: &'a str, missing: Option<Literal> },
-    Geotiff { items: usize, bands: &'a [ImageBand], window: Option<Window> },
+    Parquet {
+        path: &'a str,
+        paths: &'a [String],
+    },
+    Zarr {
+        path: &'a str,
+        missing: Option<Literal>,
+    },
+    VirtualZarr {
+        label: &'a str,
+        metadata: &'a str,
+        manifest: usize,
+        missing: Option<Literal>,
+    },
+    Icechunk {
+        path: &'a str,
+        group: &'a str,
+        branch: Option<&'a str>,
+        tag: Option<&'a str>,
+        snapshot: Option<&'a str>,
+        virtual_containers: &'a [VirtualContainerSpec],
+        missing: Option<Literal>,
+    },
+    Geotiff {
+        items: usize,
+        bands: &'a [ImageBand],
+        window: Option<Window>,
+    },
 }
 
 /// What a name stands for.
@@ -76,7 +103,21 @@ pub fn source_of(plan: &Plan, mut at: usize) -> SourceNode<'_> {
     loop {
         match &plan.nodes[at] {
             Node::ReadParquet { path, paths } => return SourceNode::Parquet { path, paths },
-            Node::ReadZarr { path, missing } => return SourceNode::Zarr { path, missing: *missing },
+            Node::ReadZarr { path, missing, .. } => return SourceNode::Zarr { path, missing: *missing },
+            Node::ReadVirtualZarr { label, metadata, manifest, missing, .. } => {
+                return SourceNode::VirtualZarr { label, metadata, manifest: *manifest, missing: *missing };
+            }
+            Node::ReadIcechunk { path, group, branch, tag, snapshot, virtual_containers, missing, .. } => {
+                return SourceNode::Icechunk {
+                    path,
+                    group,
+                    branch: branch.as_deref(),
+                    tag: tag.as_deref(),
+                    snapshot: snapshot.as_deref(),
+                    virtual_containers,
+                    missing: *missing,
+                };
+            }
             Node::ReadGeotiff { items, bands, window } => {
                 return SourceNode::Geotiff { items: *items, bands, window: *window };
             }
@@ -108,7 +149,11 @@ pub fn used(plan: &Plan) -> (Vec<String>, bool) {
                     }
                     selected.iter().for_each(|column| columns(&column.value, &mut names));
                 }
-                Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => {}
+                Node::ReadParquet { .. }
+                | Node::ReadZarr { .. }
+                | Node::ReadVirtualZarr { .. }
+                | Node::ReadIcechunk { .. }
+                | Node::ReadGeotiff { .. } => {}
             }
             at = node.input();
         }
@@ -179,7 +224,11 @@ impl<'a> Names<'a> {
                     trailing.push(node);
                     cursor = *input;
                 }
-                Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => {
+                Node::ReadParquet { .. }
+                | Node::ReadZarr { .. }
+                | Node::ReadVirtualZarr { .. }
+                | Node::ReadIcechunk { .. }
+                | Node::ReadGeotiff { .. } => {
                     let scope = self.scope(at)?;
                     let columns = scope
                         .names
@@ -226,7 +275,11 @@ impl<'a> Names<'a> {
 
     fn scope(&self, at: usize) -> Result<Scope> {
         match &self.plan.nodes[at] {
-            Node::ReadParquet { .. } | Node::ReadZarr { .. } | Node::ReadGeotiff { .. } => Ok(self.of_source()),
+            Node::ReadParquet { .. }
+            | Node::ReadZarr { .. }
+            | Node::ReadVirtualZarr { .. }
+            | Node::ReadIcechunk { .. }
+            | Node::ReadGeotiff { .. } => Ok(self.of_source()),
             Node::Filter { input, condition } => {
                 let mut scope = self.scope(*input)?;
                 let condition = self.replace(&scope, condition, "filter")?;

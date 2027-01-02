@@ -36,7 +36,7 @@ use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, Result};
 use nautilus_runtime::{Graph, GraphOutput};
-use nautilus_store::Store;
+use nautilus_store::{BucketConfig, Store};
 
 pub use caller::{Cluster, explain_on, run_on};
 pub use daemon::{Daemon, healthcheck, serve};
@@ -83,6 +83,20 @@ impl Options {
     }
 }
 
+/// Applies any explicit per-bucket S3 settings from `plan` to `store` before header or chunk I/O starts.
+pub(crate) fn configure_store(store: &Store, plan: &Plan) {
+    let configs = plan.storage_configs();
+    if configs.is_empty() {
+        return;
+    }
+    store.configure_buckets(configs.into_iter().map(|cfg| {
+        (
+            cfg.bucket.clone(),
+            BucketConfig { region: cfg.region.clone(), anonymous: cfg.anonymous, endpoint: cfg.endpoint.clone() },
+        )
+    }));
+}
+
 /// Runs a plan document in this process and returns the table of each output that is collected. `cancel` is called
 /// on this thread a few times a second, while headers are read and during the run. Once it has returned true it is
 /// not called again, and `run` returns an error of kind `Cancelled` with no output created.
@@ -98,9 +112,14 @@ pub fn run(
 ) -> Result<Vec<Option<RecordBatch>>> {
     let limits = options.limits()?;
     registry.begin(limits)?;
-    let cache = Cache::alone(Store::with_recorder(REQUESTS, registry.store()));
-    let planned = plan(document, constants, &cache, limits.threads, cancel);
-    let result = planned.and_then(|planned| execute(planned, cache, limits, registry, cancel));
+    let parsed = Plan::from_json(document);
+    let result = parsed.and_then(|parsed| {
+        let store = Store::with_recorder(REQUESTS, registry.store());
+        configure_store(&store, &parsed);
+        let cache = Cache::alone(store);
+        let planned = attended(&cache, cancel, || planner::plan(&parsed, constants, &cache, limits.threads))?;
+        execute(planned, cache, limits, registry, cancel)
+    });
     // The runtime has said so already if it was reached.
     registry.finish(result.as_ref().err());
     result
@@ -117,26 +136,18 @@ pub fn explain_with_cancel(
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<String> {
     let limits = options.limits()?;
+    let parsed = Plan::from_json(document)?;
     let recorder = RecorderRegistry::new(Tier::Counters, 0).store();
-    let cache = Cache::alone(Store::with_recorder(REQUESTS, recorder.clone()));
-    let planned = plan(document, constants, &cache, limits.threads, cancel)?;
+    let store = Store::with_recorder(REQUESTS, recorder.clone());
+    configure_store(&store, &parsed);
+    let cache = Cache::alone(store);
+    let planned = attended(&cache, cancel, || planner::plan(&parsed, constants, &cache, limits.threads))?;
     explain::explain(&planned.physical, planned.leader, limits, headers(recorder.as_deref()))
 }
 
 /// Requests that this process has sent for headers, if the run has not begun.
 fn headers(recorder: Option<&telemetry::StoreRecorder>) -> u64 {
     recorder.map_or(0, |recorder| recorder.requests.value())
-}
-
-fn plan(
-    document: &str,
-    constants: &[Constant],
-    cache: &Cache,
-    instances: usize,
-    cancel: &mut dyn FnMut() -> bool,
-) -> Result<Planned> {
-    let plan = Plan::from_json(document)?;
-    attended(cache, cancel, || planner::plan(&plan, constants, cache, instances))
 }
 
 /// Does `work`, which reads headers through `cache`, on a second thread, so that this one can call it back from a

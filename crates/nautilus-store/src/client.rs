@@ -38,6 +38,18 @@ const IDLE: Duration = Duration::from_secs(20);
 /// The most clients of servers or of buckets that a process keeps while no store uses them.
 pub(crate) const CLIENTS: usize = 64;
 
+/// Explicit per-bucket S3 client settings (e.g. from VirtualiZarr `ManifestStore` registries,
+/// Icechunk `virtual_chunk_containers`, or explicit user `storage_options`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BucketConfig {
+    /// Explicit AWS region for this bucket (overrides `AWS_REGION` / `AWS_DEFAULT_REGION`).
+    pub region: Option<String>,
+    /// When `true`, sends unsigned requests (`skip_signature`) for public S3 buckets.
+    pub anonymous: bool,
+    /// Optional custom S3 endpoint URL (e.g. MinIO, R2, or custom S3-compatible service).
+    pub endpoint: Option<String>,
+}
+
 /// What a process keeps for all its stores, as long as it lives. `DESIGN.md`, "Reading from a distant store", has
 /// why.
 ///
@@ -51,8 +63,10 @@ pub(crate) struct Shared {
     names: Names,
     /// One per HTTP server and [`environment`].
     servers: Mutex<HashMap<(String, u64), Arc<dyn ObjectStore>>>,
-    /// One per S3 bucket and [`environment`].
-    buckets: Mutex<HashMap<(String, u64), Arc<AmazonS3>>>,
+    /// One per `(bucket, config, environment)`.
+    buckets: Mutex<HashMap<(String, BucketConfig, u64), Arc<AmazonS3>>>,
+    /// Discovered S3 regions for buckets that returned a cross-region redirect, keyed by `(bucket, environment)`.
+    regions: Mutex<HashMap<(String, u64), String>>,
 }
 
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
@@ -83,8 +97,8 @@ impl Shared {
             .thread_name("nautilus-io")
             .enable_all()
             .build()?;
-        let (servers, buckets) = (Mutex::default(), Mutex::default());
-        Ok(Shared { process: std::process::id(), io: Some(io), names, servers, buckets })
+        let (servers, buckets, regions) = (Mutex::default(), Mutex::default(), Mutex::default());
+        Ok(Shared { process: std::process::id(), io: Some(io), names, servers, buckets, regions })
     }
 
     pub(crate) fn io(&self) -> Result<&Runtime> {
@@ -105,23 +119,45 @@ impl Shared {
         Ok(client)
     }
 
-    /// The client of a bucket, made from the `AWS_` variables as they are now.
-    pub(crate) fn bucket(&self, name: &str) -> Result<Arc<AmazonS3>> {
+    /// The client of a bucket, made from the `AWS_` variables as they are now plus any explicit [`BucketConfig`].
+    pub(crate) fn bucket_with(&self, name: &str, config: &BucketConfig) -> Result<Arc<AmazonS3>> {
+        let env = environment();
+        let mut effective = config.clone();
+        if effective.region.is_none()
+            && let Some(discovered) = lock(&self.regions).get(&(name.to_string(), env)).cloned()
+        {
+            effective.region = Some(discovered);
+        }
         let mut buckets = lock(&self.buckets);
-        let key = (name.to_string(), environment());
+        let key = (name.to_string(), effective.clone(), env);
         if let Some(client) = buckets.get(&key) {
             return Ok(client.clone());
         }
         // After `from_env`, so that these hold whatever the variables say of the client: a bucket is asked as a server
         // is, and whether it is reached over HTTP is what the endpoint says.
-        let client = AmazonS3Builder::from_env()
+        let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(name)
             .with_client_options(options(&self.names))
             .with_retry(once());
-        let client = Arc::new(client.build().map_err(|e| Error::invalid(format!("s3://{name}: {e}")))?);
+        if let Some(region) = &effective.region {
+            builder = builder.with_region(region);
+        }
+        if effective.anonymous {
+            builder = builder.with_skip_signature(true);
+        }
+        if let Some(endpoint) = &effective.endpoint {
+            builder = builder.with_endpoint(endpoint);
+        }
+        let client = Arc::new(builder.build().map_err(|e| Error::invalid(format!("s3://{name}: {e}")))?);
         make_room(&mut buckets);
         buckets.insert(key, client.clone());
         Ok(client)
+    }
+
+    /// Remembers a region discovered from an S3 cross-region redirect (`301 PermanentRedirect` /
+    /// `400 AuthorizationHeaderMalformed`) so subsequent requests hit the bucket's real region directly.
+    pub(crate) fn remember_region(&self, bucket: &str, region: String) {
+        lock(&self.regions).insert((bucket.to_string(), environment()), region);
     }
 }
 

@@ -1,8 +1,9 @@
 # Benchmarks
 
-Seventeen real-world workloads measuring single-node throughput and distributed scaling across 1 to 16 Kubernetes pods
-(1 CPU per pod) reading directly from S3. Every run is validated against reference outputs computed independently with
-PyArrow, NumPy, or rasterio.
+Nineteen real-world workloads measuring single-node throughput and distributed scaling across 1 to 16 Kubernetes pods
+(1 CPU per pod) reading directly from S3 (plus two live public Source Cooperative Icechunk V2 virtual repositories).
+Every run is validated against reference outputs computed independently with PyArrow, NumPy, rasterio, or
+`icechunk + zarr + numpy`.
 
 | Test | Description | Input |
 |---|---|---|
@@ -23,6 +24,8 @@ PyArrow, NumPy, or rasterio.
 | `clickbench-regions` | 100-file `(RegionID, OS, IsMobile)` composite hash `group_by` with `std`, `max`, `any`, and `HAVING` | 100 ClickBench Parquet files (100M rows, 14.7 GB) |
 | `temperature-extremes-s3` | ERA5 1.5B-value grid written directly from all workers to `s3://` Zarr v3 | ERA5 Zarr v3 (1.5B values) |
 | `satellite-s3` | Full 10,980×10,980 Sentinel-2 tile (`window=None`, 1.57B pixels) monthly max NDVI written directly to `s3://` Zarr v3 | 26 Sentinel-2 GeoTIFFs (4.4 GB) |
+| `icechunk-roms-s3` | 4-D PacIOOS ROMS depth profile (`mean_temp`, `mean_salt`, `sqrt(u²+v²)` speed) via `read_icechunk` | `source.coop` Icechunk V2 virtual repo (2.12 GB, 530M cells, 4 vars) |
+| `icechunk-noaa-ohc` | North Pacific zonal SST climatology across 241 latitude bands via `read_icechunk` | `source.coop` Icechunk V2 virtual repo (943 MB, 1,356 compressed NetCDF4 chunks) |
 
 ## Running the suite
 
@@ -110,5 +113,7 @@ make -C infra/eks down
   `trips-od-matrix` 1.61s vs 185.81s).
 - **Single-node (1 CPU / 2 GiB pod):** Nautilus outperforms DuckDB on all 6 Parquet jobs (**1.5×–7.8× faster**),
   outperforms Polars streaming on 5 of 6 Parquet jobs (**1.1×–4.2× faster**, including `airport-pickups` 5.32s vs 5.85s,
-  and ties `high-fare-trips` 1.25s vs 1.23s), outperforms Zarr v3 + NumPy **8.0×–10.2×** on ERA5, and outperforms
-  Rasterio + NumPy **3.2×–11.6×** on Sentinel-2 GeoTIFFs. See `docs/benchmarks.md` for full tables.
+  and ties `high-fare-trips` 1.25s vs 1.23s), outperforms Zarr v3 + NumPy **8.0×–10.2×** on ERA5, outperforms
+  Rasterio + NumPy **3.2×–11.6×** on Sentinel-2 GeoTIFFs, and on live `source.coop` virtual Icechunk repos (`icechunk-roms-s3`
+  2.12 GB / 530M cells) runs **3.3× faster** than batched `icechunk + zarr + numpy` (6.36s vs 21.24s) and **23.9× faster**
+  than `icechunk + xarray + dask` on 1 pod (6.36s vs 151.87s; 3.47s vs 64.28s at 2 pods). See `docs/benchmarks.md` for full tables.

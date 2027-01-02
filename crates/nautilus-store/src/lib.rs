@@ -50,6 +50,7 @@ use client::is_s3;
 use remote::{AdaptiveSlots, CLOSING, FIRST_WAIT, Open, PATIENCE, Remote};
 use write::StoreWriter;
 
+pub use client::BucketConfig;
 pub use coalesce::{JOIN_GAP, requests};
 
 /// What one open request takes in buffers of the connection. Measured with 96 requests of 6 to 12 MB.
@@ -105,6 +106,7 @@ impl Store {
             shared: OnceLock::new(),
             servers: Mutex::default(),
             buckets: Mutex::default(),
+            bucket_configs: Mutex::default(),
             patience,
             first_wait,
             is_stopped: AtomicBool::new(false),
@@ -116,6 +118,24 @@ impl Store {
             recorder,
         };
         Store { remote: Arc::new(remote) }
+    }
+
+    /// Configures explicit S3 client settings (`region`, `anonymous`, `endpoint`) for `bucket`.
+    /// Must be called before requests to `bucket` are issued (or replaces any cached client for `bucket`).
+    pub fn configure_bucket(&self, bucket: impl Into<String>, config: BucketConfig) {
+        let bucket = bucket.into();
+        lock(&self.remote.bucket_configs).insert(bucket.clone(), config);
+        lock(&self.remote.buckets).remove(&bucket);
+    }
+
+    /// Configures explicit S3 settings for multiple buckets at once.
+    pub fn configure_buckets(&self, configs: impl IntoIterator<Item = (String, BucketConfig)>) {
+        let mut cfgs = lock(&self.remote.bucket_configs);
+        let mut cached = lock(&self.remote.buckets);
+        for (bucket, config) in configs {
+            cached.remove(&bucket);
+            cfgs.insert(bucket, config);
+        }
     }
 
     /// Whether an address names a local file.

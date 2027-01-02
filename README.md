@@ -80,7 +80,7 @@ for cluster, Docker, and Kubernetes setup.
 
 | Area | Supported |
 |---|---|
-| **Readers** | `read_parquet` (files, directories, Hive partitions, globs, path lists, schema union), `read_zarr` (Zarr v3 + `sharding_indexed`), `read_geotiff` (optional `window`, non-block-aligned windows) — local, HTTP, `s3://` |
+| **Readers** | `read_parquet` (files, directories, Hive partitions, globs, path lists, schema union), `read_zarr` (Zarr v3 full codec chains via `zarrs`, `sharding_indexed`, VirtualiZarr `ManifestStore`, Kerchunk Parquet), `read_icechunk` (Spec V1/V2, native + inline + authorized virtual chunks), `read_geotiff` (optional `window`, non-block-aligned windows) — local, HTTP, `s3://` |
 | **Expressions** | `filter`, `select`, `with_columns`, `with_column`, `drop`, `rename` with `+ - * / % **`, `-a`, `abs`, `sqrt`, `log`, comparisons, `between`, `& \| ~`, `is_in`, `is_null`, `is_not_null`, `fill_null`, `when`/`then`/`otherwise`, `lit`, `cast` |
 | **Aggregations** | `group_by(*keys, drop_nulls=True).agg(...)` (incl. 0-key global) with `sum`, `count`, `min`, `max`, `mean`, `var`, `std`, `any`, `all`; post-agg `filter` (`HAVING`) and `select` |
 | **Key layouts** | Flat array for narrow ints (≤ 65,536 span, sparse wire compaction); flat open-addressed `u64`/`u128`/arena hash tables (with range bit-packing + string interning) for wide ints, strings, dates/timestamps, and composites; per-block owners for 2-D/3-D arrays; `nt.raster` zonal labels |
@@ -100,6 +100,7 @@ reading directly from S3 in `us-east-2`, validated with zero diffs against refer
 | `airport-pickups` (239M rows Parquet, filtered) | **5.32s** vs Polars 5.85s / DuckDB 9.97s | **0.47s** vs 14.87s (**31.9×**) |
 | `trips-od-matrix` (239M rows Parquet, 3-key hash) | **18.23s** vs Polars 20.94s / DuckDB 28.20s | **1.61s** vs 185.8s (**115.6×**) |
 | `zonal-temperature` (1.5B-value ERA5 Zarr v3) | **16.65s** vs Zarr+NumPy 170.2s (**10.2×**) | **1.51s** vs 10.20s (**6.7×**) |
+| `icechunk-roms-s3` (`source.coop` Icechunk V2, 2.12 GB) | **6.36s** vs `icechunk+zarr` 21.24s (**3.3×**) / Dask 151.9s | **3.47s** (2p) vs 64.28s; **8.17s** (16p) vs 10.10s |
 | `monthly-means` (1,214 Sentinel-2 GeoTIFFs, 6.4 GB) | **18.04s** vs Rasterio 209.9s (**11.6×**) | **1.52s** vs 8.94s (**5.9×**) |
 | `satellite-s3` (1.57B-px GeoTIFFs → S3 Zarr v3) | **38.50s** vs Rasterio 179.3s (**4.7×**) | **3.97s** vs 17.79s (**4.5×**) |
 

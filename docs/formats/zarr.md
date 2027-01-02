@@ -1,12 +1,14 @@
-# Zarr v3
+# Zarr v3, VirtualiZarr & Icechunk
 
-Nautilus supports **Zarr v3** groups natively for both reading and writing over local disk, HTTP(S) (read-only), and
-Amazon S3 (`s3://`). Zarr v2 is not supported.
+Nautilus reads and writes **Zarr v3** natively over local disk, HTTP(S) (read-only), and Amazon S3 (`s3://`). It also
+reads **VirtualiZarr `ManifestStore`** objects, **Kerchunk Parquet** reference stores, and **Icechunk** repositories
+(Spec V1 and V2) directly through the same streaming Rust I/O engine — with no HDF5, NetCDF, or GRIB C libraries.
 
 ## Reading Zarr v3 (`read_zarr`)
 
-`nt.read_zarr(path, *, missing=None)` opens a Zarr v3 group and exposes its data arrays, dimensions, and 1-D coordinate
-arrays as dataset columns.
+`nt.read_zarr(source, *, missing=None, storage_options=None)` opens a Zarr v3 group (or a Kerchunk Parquet store, or an
+in-memory VirtualiZarr `ManifestStore` / virtual `xarray.Dataset`) and exposes its data arrays, dimensions, and 1-D
+coordinate arrays as dataset columns.
 
 ```python
 import numpy as np
@@ -31,12 +33,67 @@ nt.read_zarr("temperature.zarr").group_by("latitude").agg(
 
 ### Reader details
 
-- **Codecs:** Uncompressed, Zstd, and `sharding_indexed` (Zarr v3 sharded stores with binary chunk indices).
+- **Codecs:** Full Zarr v3 codec chains via `zarrs`: uncompressed, `zstd`, `gzip`, `blosc`, `sharding_indexed`,
+  `transpose`, `crc32c`, `numcodecs.zlib`, `numcodecs.shuffle`, `numcodecs.fletcher32`, `numcodecs.bitround`, and
+  little- or big-endian `bytes`.
 - **Coordinates & dimensions:** 1-D coordinate arrays sharing a dimension name act as regular columns for filtering and
   `group_by`. Outer coordinates are constant per chunk split, allowing groups to close and free memory early.
 - **Missing values:** Cells matching the array's `_FillValue` or `missing_value` attribute — or an explicit
   `missing=...` argument to `read_zarr` — are treated as null. Zarr's structural `fill_value` is treated as an ordinary
   value unless it matches one of those attributes.
+
+## VirtualiZarr & Kerchunk Parquet
+
+Virtual datasets index compressed byte ranges inside archival NetCDF4/HDF5, GRIB, or GeoTIFF files so Nautilus can
+fetch and decode chunks directly via S3/HTTP range reads without installing legacy C libraries.
+
+- **In-memory `ManifestStore` or virtual `xarray.Dataset`:** Pass the object directly to `nt.read_zarr(manifest_store)`.
+  Nautilus serializes the chunk manifest table into the plan so both single-machine runs and distributed worker daemons
+  read the referenced byte ranges in parallel. If the `ManifestStore` carries an `ObjectStoreRegistry` with S3 bucket
+  settings (region, anonymous/unsigned access, custom endpoint), Nautilus extracts them automatically.
+- **Kerchunk Parquet (`vds.vz.to_kerchunk(path, format="parquet")`):** Pass the reference directory path or `s3://` URI
+  to `nt.read_zarr(path)`. Nautilus auto-detects `.zmetadata` + `refs.*.parq` partitions (converting Zarr v2 metadata
+  to v3 codec chains internally) and reads both external byte ranges and inline `raw` chunks.
+
+```python
+# Kerchunk Parquet reference directory on S3 referencing public virtual chunks
+# (pass a VirtualiZarr ManifestStore or virtual xarray.Dataset to read_zarr the same way)
+ds = nt.read_zarr(
+    "s3://my-bucket/goes16_refs.parquet",
+    storage_options={
+        "my-bucket": {"region": "us-west-2"},
+        "noaa-goes16": {"region": "us-east-1", "anonymous": True},
+    },
+)
+```
+
+## Icechunk (`read_icechunk`)
+
+`nt.read_icechunk(path, *, branch=None, tag=None, snapshot=None, group="/", virtual_chunk_containers=None, missing=None, storage_options=None)`
+reads Icechunk repositories (Spec V1 and V2) natively in Rust, supporting native chunks, inline chunks, and authorized
+virtual chunks.
+
+- **Version pinning:** Pass at most one of `branch` (default `"main"`), `tag`, or `snapshot`.
+- **Safe-by-default virtual chunks:** Virtual chunk references are refused unless their URL prefix is explicitly
+  authorized in `virtual_chunk_containers`. Pass either a sequence of prefixes (`["s3://noaa-goes16/"]`) or a mapping
+  carrying per-container S3 settings (and optional V2 container `"name"` for `vcc://<name>/...` refs).
+- **Explicit per-bucket S3 auth:** Nautilus never silently falls back from `403` to unsigned requests; declare public
+  buckets explicitly with `anonymous=True` (cross-region S3 redirects are handled automatically).
+
+```python
+monthly = (
+    nt.read_icechunk(
+        "s3://my-team-bucket/weather.icechunk",
+        branch="main",
+        virtual_chunk_containers={
+            "s3://noaa-goes16/": {"region": "us-east-1", "anonymous": True},
+        },
+        storage_options={"region": "us-west-2"},
+    )
+    .group_by("latitude", "longitude")
+    .agg(max_temp=col("temperature").max())
+)
+```
 
 ## Writing Zarr v3 (`write_zarr`)
 

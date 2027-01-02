@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::time::{sleep, sleep_until, timeout};
 
-use crate::client::{Shared, in_bucket, is_s3, meta_version};
+use crate::client::{BucketConfig, Shared, in_bucket, is_s3, meta_version};
 use crate::coalesce::{Arriving, Joined, is_empty, join_with_versions};
 use crate::dns::ASKING;
 use crate::{Listed, Loaded};
@@ -184,6 +184,7 @@ pub(crate) struct Remote {
     /// becomes of the variables meanwhile.
     pub(crate) servers: Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
     pub(crate) buckets: Mutex<HashMap<String, Arc<AmazonS3>>>,
+    pub(crate) bucket_configs: Mutex<HashMap<String, BucketConfig>>,
     pub(crate) patience: Duration,
     pub(crate) first_wait: Duration,
     pub(crate) is_stopped: AtomicBool,
@@ -295,14 +296,32 @@ impl Remote {
         Ok((client, key))
     }
 
-    /// The client of a bucket: the one that the process keeps for the `AWS_` variables as they are when this store
-    /// first names the bucket.
+    /// The client of a bucket: uses any explicit [`BucketConfig`] registered on this store, plus any
+    /// region discovered from a cross-region S3 redirect.
     pub(crate) fn bucket(&self, name: &str) -> Result<Arc<AmazonS3>> {
         if let Some(client) = lock(&self.buckets).get(name).cloned() {
             return Ok(client);
         }
-        let client = self.shared()?.bucket(name)?;
+        let cfg = lock(&self.bucket_configs).get(name).cloned().unwrap_or_default();
+        let client = self.shared()?.bucket_with(name, &cfg)?;
         Ok(lock(&self.buckets).entry(name.into()).or_insert(client).clone())
+    }
+
+    /// Rebuilds the cached S3 client for `name` targeting a newly discovered `region` (from a `301`/`400`
+    /// redirect response) and remembers it on `Shared`. Returns `Ok(None)` if the bucket already had an
+    /// explicit or matching region set.
+    fn redirect_bucket_region(&self, name: &str, new_region: &str) -> Result<Option<Arc<AmazonS3>>> {
+        let mut cfg = lock(&self.bucket_configs).get(name).cloned().unwrap_or_default();
+        if cfg.region.as_deref() == Some(new_region) {
+            return Ok(None);
+        }
+        tracing::info!(bucket = name, region = new_region, "detected S3 bucket region from redirect");
+        self.shared()?.remember_region(name, new_region.to_string());
+        cfg.region = Some(new_region.to_string());
+        let client = self.shared()?.bucket_with(name, &cfg)?;
+        lock(&self.bucket_configs).insert(name.to_string(), cfg);
+        lock(&self.buckets).insert(name.to_string(), client.clone());
+        Ok(Some(client))
     }
 
     /// The objects directly under an `s3://` address, or the one object that it names.
@@ -327,18 +346,32 @@ impl Remote {
 
     async fn listed(&self, address: &str, recursive: bool) -> Result<Vec<Listed>> {
         let (bucket, key) = in_bucket(address)?;
-        let client = self.bucket(bucket)?;
+        let mut client = self.bucket(bucket)?;
         // Without the delimiter at its end, `data` would also find the objects of `database`.
         let prefix = (!key.as_ref().is_empty()).then(|| format!("{key}/"));
         let (mut found, mut has_folders, mut token) = (vec![], false, None);
+        let mut redirected = false;
         loop {
             // A page is one request, so each has its own attempts and its own patience.
-            let page = || {
+            let mut attempts = self.attempts(address).await?;
+            let PaginatedListResult { result, page_token } = loop {
                 let delimiter = (!recursive).then(|| "/".into());
                 let options = PaginatedListOptions { delimiter, page_token: token.clone(), ..Default::default() };
-                self.page(&client, prefix.as_deref(), options)
+                match self.sent(self.page(&client, prefix.as_deref(), options)).await {
+                    Ok(res) => break res,
+                    Err(failure) => {
+                        if !redirected
+                            && let Some(region) = failure.redirect_region.as_deref()
+                            && let Some(next) = self.redirect_bucket_region(bucket, region)?
+                        {
+                            client = next;
+                            redirected = true;
+                            continue;
+                        }
+                        attempts.again(failure).await?;
+                    }
+                }
             };
-            let PaginatedListResult { result, page_token } = self.answered(address, page).await?;
             has_folders |= !result.common_prefixes.is_empty();
             // A store may hold an empty object under the name of the folder itself.
             let objects = result.objects.into_iter().filter(|object| object.location != key);
@@ -429,11 +462,13 @@ impl Remote {
         expected: &Option<Arc<str>>,
         take: &Mutex<impl FnMut(usize, Loaded) + Send>,
     ) -> Result<()> {
-        let (client, key) = self.client(&request.object)?;
+        let (mut client, key) = self.client(&request.object)?;
         let hides = is_s3(&request.object);
+        let s3_bucket = hides.then(|| in_bucket(&request.object).ok().map(|(b, _)| b.to_string())).flatten();
         let mut attempts = self.attempts(&request.object).await?;
         let mut arriving = Arriving::new(request, reads);
         let mut version = expected.clone();
+        let mut redirected = false;
         loop {
             let range = request.range.as_ref().map(|range| arriving.at..range.end);
             if range.is_none() {
@@ -451,6 +486,14 @@ impl Remote {
             // The connection may fail after the last byte.
             if request.range.is_some() && arriving.open.is_empty() {
                 return Ok(());
+            }
+            if !redirected
+                && let (Some(bucket), Some(region)) = (s3_bucket.as_deref(), failure.redirect_region.as_deref())
+                && let Some(next) = self.redirect_bucket_region(bucket, region)?
+            {
+                client = next;
+                redirected = true;
+                continue;
             }
             attempts.again(failure).await?;
         }
@@ -634,15 +677,17 @@ pub(crate) struct Failure {
     pub(crate) is_throttle: bool,
     /// Maximum attempts for this class of failure (shorter for credential/IMDS stalls).
     pub(crate) max_attempts: u32,
+    /// Target S3 region extracted from a `301 PermanentRedirect` or `400 AuthorizationHeaderMalformed` XML body.
+    pub(crate) redirect_region: Option<String>,
 }
 
 impl Failure {
     pub(crate) fn fatal(message: String) -> Failure {
-        Failure { message, can_pass: false, is_throttle: false, max_attempts: 1 }
+        Failure { message, can_pass: false, is_throttle: false, max_attempts: 1, redirect_region: None }
     }
 
     pub(crate) fn passing(message: String) -> Failure {
-        Failure { message, can_pass: true, is_throttle: false, max_attempts: ATTEMPTS }
+        Failure { message, can_pass: true, is_throttle: false, max_attempts: ATTEMPTS, redirect_region: None }
     }
 
     /// `hides` is for an answer whose body must not be repeated, as that of a bucket.
@@ -656,13 +701,48 @@ impl Failure {
             None => cause::<HttpError>(error).is_some_and(|error| error.kind() != HttpErrorKind::InvalidRequest),
         };
         let refused = cause::<RetryError>(error).and_then(|refused| Some((refused.status()?, refused.body())));
+        let redirect_region = if hides && matches!(code, Some(301 | 400)) {
+            refused.and_then(|(_, body)| body).and_then(extract_redirect_region)
+        } else {
+            None
+        };
         let message = match refused {
             Some((status, body)) if hides => said(&status.to_string(), body.unwrap_or("")),
             _ => error.to_string(),
         };
         let max_attempts = if hides && is_credential_error(&message) { CREDENTIAL_ATTEMPTS } else { ATTEMPTS };
-        Failure { message, can_pass, is_throttle, max_attempts }
+        Failure { message, can_pass, is_throttle, max_attempts, redirect_region }
     }
+}
+
+/// Extracts the target AWS region from an S3 `301 PermanentRedirect` or `400 AuthorizationHeaderMalformed` XML body.
+pub(crate) fn extract_redirect_region(body: &str) -> Option<String> {
+    let xml_tag = |name: &str| {
+        let after = body.split_once(&format!("<{name}>"))?.1;
+        let value = after.split_once(&format!("</{name}>"))?.0.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    if let Some(region) = xml_tag("Region") {
+        return Some(region);
+    }
+    if let Some(endpoint) = xml_tag("Endpoint") {
+        // Matches `<bucket>.s3.<region>.amazonaws.com` or `<bucket>.s3-<region>.amazonaws.com`.
+        if let Some(rest) = endpoint.split_once(".s3.").or_else(|| endpoint.split_once(".s3-")).map(|(_, r)| r)
+            && let Some(region) = rest.split('.').next()
+            && !region.is_empty()
+            && region != "amazonaws"
+            && region != "dualstack"
+        {
+            return Some(region.to_string());
+        }
+    }
+    if let Some((_, rest)) = body.split_once("expecting '")
+        && let Some((region, _)) = rest.split_once('\'')
+        && !region.is_empty()
+    {
+        return Some(region.to_string());
+    }
+    None
 }
 
 /// Whether an S3 client error originated while fetching IAM/IMDS/Pod-Identity/STS credentials.

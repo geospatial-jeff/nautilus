@@ -62,6 +62,8 @@ crossbeam-channel = "0.5"
 libdeflater = "1.27"
 # The version that parquet uses, so that zstd is built and linked once.
 zstd = "0.14"
+zarrs = { version = "0.23", default-features = false, features = ["blosc", "crc32c", "fletcher32", "gzip", "sharding", "transpose", "zlib", "zstd", "bitround", "adler32"] }
+icechunk-format = "2.6"
 # Version 3 keeps its heap in a fixed slot of each thread on macOS. pyarrow 24 has a copy of its own that uses the same
 # slot, and the process crashes. Version 2 has an ordinary thread-local variable.
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }

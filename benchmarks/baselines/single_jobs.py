@@ -14,6 +14,7 @@ from typing import Any
 
 import boto3
 import duckdb
+import icechunk
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -552,6 +553,132 @@ def _verify_satellite_s3(workdir: pathlib.Path, out_url: str) -> str | None:
         delete_s3_prefix(out_url)
 
 
+# ---------------------------------------------------------------------------
+# Icechunk + Zarr + NumPy (standard single-node Python icechunk on source.coop)
+# ---------------------------------------------------------------------------
+
+
+def _open_roms_icechunk_store():
+    zarr.config.set({"async.concurrency": 128})
+    storage = icechunk.s3_storage(
+        bucket="us-west-2.opendata.source.coop",
+        prefix="ocean-icechunks/test-repo/s3-vs-https/roms_reanalysis_8day/S",
+        region="us-west-2",
+        anonymous=True,
+    )
+    repo = icechunk.Repository.open(storage)
+    auth = icechunk.credentials.containers_credentials(
+        {
+            p: icechunk.s3_anonymous_credentials()
+            for p in (repo.config.virtual_chunk_containers or [])
+        }
+    )
+    repo = repo.reopen(authorize_virtual_chunk_access=auth)
+    return repo.readonly_session("main").store
+
+
+def _open_noaa_ohc_icechunk_store():
+    zarr.config.set({"async.concurrency": 128})
+    storage = icechunk.s3_storage(
+        bucket="us-west-2.opendata.source.coop",
+        prefix="ocean-icechunks/noaa-ohc/np",
+        region="us-west-2",
+        anonymous=True,
+    )
+    repo = icechunk.Repository.open(storage)
+    auth = {
+        p: icechunk.credentials.HttpAccess for p in (repo.config.virtual_chunk_containers or [])
+    }
+    repo = repo.reopen(authorize_virtual_chunk_access=auth)
+    return repo.readonly_session("main").store
+
+
+def _icechunk_roms_s3(workdir: pathlib.Path) -> pa.Table:
+    store = _open_roms_icechunk_store()
+    group = zarr.open_group(store=store, mode="r")
+    depths = np.asarray(group["depth"][:])
+    n_depth = len(depths)
+    t_arr, s_arr, u_arr, v_arr = group["temp"], group["salt"], group["u"], group["v"]
+    nt_steps = t_arr.shape[0]
+
+    sum_t = np.zeros(n_depth, dtype="float64")
+    sum_s = np.zeros(n_depth, dtype="float64")
+    sum_sp = np.zeros(n_depth, dtype="float64")
+    max_sp = np.full(n_depth, -np.inf, dtype="float32")
+    cnt = np.zeros(n_depth, dtype="int64")
+
+    # Batch 8 timesteps at a time (~264 MB) so icechunk's async Rust runtime runs concurrently within 1500 MB.
+    batch = 8
+    for t0 in range(0, nt_steps, batch):
+        sl = slice(t0, min(t0 + batch, nt_steps))
+        t = np.asarray(t_arr[sl])
+        s = np.asarray(s_arr[sl])
+        u = np.asarray(u_arr[sl])
+        v = np.asarray(v_arr[sl])
+        valid = (t < 1e10) & (s < 1e10) & (u < 1e10) & (v < 1e10)
+        sp = np.sqrt(u * u + v * v, dtype="float32")
+        for d in range(n_depth):
+            m = valid[:, d, :, :]
+            c = int(m.sum())
+            if c:
+                sum_t[d] += float(t[:, d, :, :][m].sum(dtype="float64"))
+                sum_s[d] += float(s[:, d, :, :][m].sum(dtype="float64"))
+                spd = sp[:, d, :, :][m]
+                sum_sp[d] += float(spd.sum(dtype="float64"))
+                mx = float(spd.max())
+                if mx > max_sp[d]:
+                    max_sp[d] = mx
+                cnt[d] += c
+
+    return pa.table(
+        {
+            "depth": depths,
+            "mean_temp": sum_t / cnt,
+            "mean_salt": sum_s / cnt,
+            "mean_speed": sum_sp / cnt,
+            "max_speed": max_sp,
+            "n": cnt,
+        }
+    )
+
+
+def _icechunk_noaa_ohc(workdir: pathlib.Path) -> pa.Table:
+    store = _open_noaa_ohc_icechunk_store()
+    group = zarr.open_group(store=store, path="daily", mode="r")
+    lats = np.asarray(group["latitude"][:])
+    n_lat = len(lats)
+    sst = group["sst"]
+    nt_steps = sst.shape[0]
+
+    sum_sst = np.zeros(n_lat, dtype="float64")
+    max_sst = np.full(n_lat, -np.inf, dtype="float32")
+    cnt = np.zeros(n_lat, dtype="int64")
+
+    # Batch 64 timesteps (~45 MB) to keep icechunk's async HTTP concurrency saturated within 1500 MB.
+    fill_val = sst.attrs.get("_FillValue", sst.fill_value)
+    batch = 64
+    for t0 in range(0, nt_steps, batch):
+        arr = np.asarray(sst[t0 : min(t0 + batch, nt_steps)])
+        valid = ~np.isnan(arr)
+        if fill_val is not None and not np.isnan(fill_val):
+            valid &= arr != fill_val
+        c = valid.sum(axis=(0, 2), dtype="int64")
+        s = np.where(valid, arr, 0.0).sum(axis=(0, 2), dtype="float64")
+        mx = np.where(valid, arr, -np.inf).max(axis=(0, 2))
+        sum_sst += s
+        np.maximum(max_sst, mx, out=max_sst)
+        cnt += c
+
+    return pa.table(
+        {
+            "latitude": lats,
+            "mean_sst": sum_sst / cnt,
+            "max_sst": max_sst,
+            "n": cnt,
+        }
+    )
+
+
 SINGLE_TESTS: dict[str, dict[str, SingleJob]] = {
     "duckdb": {
         "zone-revenue": SingleJob(
@@ -651,5 +778,15 @@ SINGLE_TESTS: dict[str, dict[str, SingleJob]] = {
         ),
         "ndvi-cog": SingleJob(_rasterio_ndvi_cog, lambda _, p: check_ndvi_cog(p)),
         "satellite-s3": SingleJob(_rasterio_satellite_s3, _verify_satellite_s3),
+    },
+    "icechunk-zarr": {
+        "icechunk-roms-s3": SingleJob(
+            _icechunk_roms_s3,
+            lambda _, t: check_table("icechunk-roms-s3", t, ["depth"], rtol=1e-5),
+        ),
+        "icechunk-noaa-ohc": SingleJob(
+            _icechunk_noaa_ohc,
+            lambda _, t: check_table("icechunk-noaa-ohc", t, ["latitude"], rtol=1e-5),
+        ),
     },
 }

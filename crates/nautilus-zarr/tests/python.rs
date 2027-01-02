@@ -90,12 +90,11 @@ fn refuses(folder: &Path) {
     let good = open("refused", &["good", "y"], false).unwrap();
     assert_eq!(good.schema().columns.len(), 1);
     use ErrorKind::{Invalid, Unsupported};
-    refused("refused", &["good", "gzip"], Unsupported, &["gzip"]);
-    refused("refused", &["blosc"], Unsupported, &["blosc"]);
-    // Sharded Zarr v3 arrays are supported!
-    let sharded = open("refused", &["sharded"], false).unwrap();
-    assert_eq!(sharded.schema().columns.len(), 1);
-    refused("refused", &["big"], Unsupported, &["big-endian"]);
+    // gzip, blosc, big-endian, and sharded Zarr v3 arrays are all supported via zarrs!
+    for supported in [&["good", "gzip"][..], &["blosc"], &["sharded"], &["big"]] {
+        let g = open("refused", supported, false).unwrap();
+        assert_eq!(g.schema().columns.len(), supported.len());
+    }
     refused("refused", &["time"], Unsupported, &["numpy.datetime64"]);
     refused("refused", &["packed"], Unsupported, &["scale_factor"]);
     refused("refused", &["good", "other_chunks"], Unsupported, &["good", "other_chunks", "[2, 3]", "[4, 3]"]);

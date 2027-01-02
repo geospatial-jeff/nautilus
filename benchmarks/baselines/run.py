@@ -29,6 +29,8 @@ ALL_DASK_TESTS = [
     "temperature-extremes-s3",
     "monthly-means",
     "satellite-s3",
+    "icechunk-roms-s3",
+    "icechunk-noaa-ohc",
 ]
 
 ALL_SINGLE_SPECS: list[tuple[str, str]] = [
@@ -49,6 +51,8 @@ ALL_SINGLE_SPECS: list[tuple[str, str]] = [
     ("rasterio", "monthly-means"),
     ("rasterio", "ndvi-cog"),
     ("rasterio", "satellite-s3"),
+    ("icechunk-zarr", "icechunk-roms-s3"),
+    ("icechunk-zarr", "icechunk-noaa-ohc"),
 ]
 
 
@@ -160,7 +164,9 @@ def main() -> None:
     parser.add_argument("--pods", nargs="+", type=int, default=[1, 4, 8, 16])
     parser.add_argument("--tests", nargs="+", help="Subset of test names")
     parser.add_argument(
-        "--engines", nargs="+", choices=["duckdb", "polars", "zarr-numpy", "rasterio"]
+        "--engines",
+        nargs="+",
+        choices=["duckdb", "polars", "zarr-numpy", "rasterio", "icechunk-zarr"],
     )
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=600)

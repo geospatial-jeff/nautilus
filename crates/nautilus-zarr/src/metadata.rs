@@ -4,6 +4,38 @@ use nautilus_core::plan::Literal;
 use nautilus_core::{Error, Result, Scalar, SpatialRef, ValueType, Values};
 use serde_json::{Map, Value, json};
 
+use crate::codecs::ChunkCodec;
+
+/// Zarr v3 chunk key encoding (`default`: `c/0/1` or `c.0.1`; `v2`: `0.1` or `0/1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkKeyEncoding {
+    Default { separator: char },
+    V2 { separator: char },
+}
+
+impl ChunkKeyEncoding {
+    pub(crate) fn format_coords(self, coords: &[u64]) -> String {
+        let sep = match self {
+            ChunkKeyEncoding::Default { separator } | ChunkKeyEncoding::V2 { separator } => separator,
+        };
+        let joined = if coords.is_empty() {
+            "0".to_string()
+        } else {
+            coords.iter().map(u64::to_string).collect::<Vec<_>>().join(&sep.to_string())
+        };
+        match self {
+            ChunkKeyEncoding::Default { .. } => {
+                if coords.is_empty() {
+                    "c".to_string()
+                } else {
+                    format!("c{sep}{joined}")
+                }
+            }
+            ChunkKeyEncoding::V2 { .. } => joined,
+        }
+    }
+}
+
 /// NaN as xarray writes the `_FillValue` of floats of any width: the eight bytes of a float64 in base64.
 const NAN: &str = "AAAAAAAA+H8=";
 
@@ -43,8 +75,10 @@ pub(crate) struct ArrayInfo {
     pub dimensions: Vec<String>,
     /// One cell of a chunk that was never written.
     pub fill: Vec<u8>,
-    /// Whether the chunks are compressed with zstd, or stored as raw little-endian bytes.
-    pub is_compressed: bool,
+    /// Chunk codec pipeline (fast raw/zstd path or general `zarrs` `CodecChain`).
+    pub codec: ChunkCodec,
+    /// Chunk key encoding (`default` or `v2`, separator `/` or `.`).
+    pub chunk_key: ChunkKeyEncoding,
     /// Sharding specification if this array uses Zarr v3 `sharding_indexed`.
     pub shard: Option<ShardSpec>,
     /// The stored values that mean a missing cell.
@@ -125,23 +159,47 @@ fn name_of(extension: &Value) -> String {
     name.map_or_else(|| extension.to_string(), String::from)
 }
 
-/// Parses a Zarr v3 codec pipeline for an array or inner shard chunk (`bytes`, optional `zstd`).
-fn parse_inner_codecs(codecs: &[Value]) -> Result<bool> {
-    let names: Vec<_> = codecs.iter().map(name_of).collect();
-    let is_compressed = match names.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["bytes"] => false,
-        ["bytes", "zstd"] => true,
-        _ => {
-            return Err(Error::unsupported(format!(
-                "the codecs {}; only bytes, zstd, and sharding_indexed can be read",
-                names.join(", ")
-            )));
+fn parse_chunk_key_encoding(keys: &Value) -> Result<ChunkKeyEncoding> {
+    let sep = |default: char| -> Result<char> {
+        match keys["configuration"]["separator"].as_str() {
+            None => Ok(default),
+            Some("/") => Ok('/'),
+            Some(".") => Ok('.'),
+            Some(other) => Err(Error::unsupported(format!("the chunk key separator {other}"))),
         }
     };
-    if codecs[0]["configuration"]["endian"].as_str().is_some_and(|endian| endian != "little") {
-        return Err(Error::unsupported("cells in big-endian order"));
+    match name_of(keys).as_str() {
+        "default" => Ok(ChunkKeyEncoding::Default { separator: sep('/')? }),
+        "v2" => Ok(ChunkKeyEncoding::V2 { separator: sep('.')? }),
+        _ => Err(Error::unsupported(format!("the chunk key encoding {keys}"))),
     }
-    Ok(is_compressed)
+}
+
+/// Converts a Zarr v2 `.zarray` JSON document (plus optional `.zattrs` and dimension names, as stored
+/// in Kerchunk Parquet references) into a Zarr v3 `zarr.json` document using `zarrs`.
+pub(crate) fn v2_to_v3_document(
+    zarray: &Value,
+    zattrs: Option<&Value>,
+    dimension_names: Option<Vec<String>>,
+) -> Result<Value> {
+    let mut v2_obj = zarray.clone();
+    if let (Some(obj), Some(attrs)) = (v2_obj.as_object_mut(), zattrs.and_then(Value::as_object)) {
+        obj.insert("attributes".into(), Value::Object(attrs.clone()));
+    }
+    let v2: zarrs::metadata::v2::ArrayMetadataV2 =
+        serde_json::from_value(v2_obj).map_err(|e| Error::data(format!("invalid Zarr v2 array metadata: {e}")))?;
+    let mut v3 = zarrs::convert::array_metadata_v2_to_v3(&v2)
+        .map_err(|e| Error::unsupported(format!("cannot convert Zarr v2 array metadata to v3: {e}")))?;
+    if let Some(dims) = dimension_names {
+        v3.dimension_names = Some(dims.into_iter().map(Some).collect());
+    } else if let Some(arr_dims) = zattrs
+        .and_then(|a| a.get("_ARRAY_DIMENSIONS"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>())
+    {
+        v3.dimension_names = Some(arr_dims.into_iter().map(Some).collect());
+    }
+    serde_json::to_value(v3).map_err(|e| Error::internal(format!("serialize Zarr v3 metadata: {e}")))
 }
 
 impl ArrayInfo {
@@ -156,16 +214,18 @@ impl ArrayInfo {
         let Ok(value_type) = serde_json::from_value::<ValueType>(document["data_type"].clone()) else {
             return refuse(format!("the Zarr data type {}", name_of(&document["data_type"])));
         };
-        let keys = &document["chunk_key_encoding"];
-        if name_of(keys) != "default" || !matches!(keys["configuration"]["separator"].as_str(), None | Some("/")) {
-            return refuse(format!("the chunk key encoding {keys}"));
-        }
+        let chunk_key = parse_chunk_key_encoding(&document["chunk_key_encoding"])?;
         if document["storage_transformers"].as_array().is_some_and(|all| !all.is_empty()) {
             return refuse(format!("the storage transformers {}", document["storage_transformers"]));
         }
+        let fill = scalar(value_type, &document["fill_value"])
+            .and_then(|fill| value_type.cell(fill))
+            .map(|fill| fill.as_bytes().to_vec())
+            .ok_or_else(|| Error::unsupported(format!("the fill value {}", document["fill_value"])))?;
+
         let outer_chunk = outer_chunks(document)?;
         let codecs = document["codecs"].as_array().map_or(&[][..], |codecs| codecs);
-        let (chunk, is_compressed, shard) = if codecs.len() == 1 && name_of(&codecs[0]) == "sharding_indexed" {
+        let (chunk, codec, shard) = if codecs.len() == 1 && name_of(&codecs[0]) == "sharding_indexed" {
             let cfg = &codecs[0]["configuration"];
             let inner_chunk = numbers(&cfg["chunk_shape"]).unwrap_or_default();
             if inner_chunk.len() != outer_chunk.len() || inner_chunk.contains(&0) {
@@ -181,7 +241,7 @@ impl ArrayInfo {
                 chunks_per_shard.push(s / c);
             }
             let inner_codecs = cfg["codecs"].as_array().map_or(&[][..], |c| c);
-            let inner_compressed = parse_inner_codecs(inner_codecs)?;
+            let inner_codec = ChunkCodec::from_metadata(inner_codecs, &inner_chunk, value_type, &fill)?;
             let idx_codecs = cfg["index_codecs"].as_array().map_or(&[][..], |c| c);
             let idx_names: Vec<_> = idx_codecs.iter().map(name_of).collect();
             let index_crc32c = match idx_names.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -198,9 +258,10 @@ impl ArrayInfo {
                 Some(other) => return refuse(format!("shard index_location {other}")),
             };
             let spec = ShardSpec { shard_shape: outer_chunk, chunks_per_shard, index_crc32c, index_at_start };
-            (inner_chunk, inner_compressed, Some(spec))
+            (inner_chunk, inner_codec, Some(spec))
         } else {
-            (outer_chunk, parse_inner_codecs(codecs)?, None)
+            let codec = ChunkCodec::from_metadata(codecs, &outer_chunk, value_type, &fill)?;
+            (outer_chunk, codec, None)
         };
 
         let attributes = &document["attributes"];
@@ -224,15 +285,18 @@ impl ArrayInfo {
             chunk,
             value_type,
             dimensions,
-            fill: scalar(value_type, &document["fill_value"])
-                .and_then(|fill| value_type.cell(fill))
-                .map(|fill| fill.as_bytes().to_vec())
-                .ok_or_else(|| Error::unsupported(format!("the fill value {}", document["fill_value"])))?,
-            is_compressed,
+            fill,
+            codec,
+            chunk_key,
             shard,
             missing: missing_values(value_type, attributes, missing)?,
             attributes: attributes.as_object().cloned().unwrap_or_default(),
         })
+    }
+
+    /// Formats the relative chunk key (e.g. `c/0/1` or `0.1`) for `coords`.
+    pub(crate) fn chunk_key_path(&self, coords: &[u64]) -> String {
+        self.chunk_key.format_coords(coords)
     }
 
     /// The document for a Zarr v3 array that the engine writes. Cells of floats that are missing are NaN, which the
@@ -422,17 +486,28 @@ mod tests {
             ArrayInfo::parse(&document, None).unwrap_err().message
         };
         assert!(change("zarr_format", json!(2)).contains("Zarr format 2"));
-        assert!(change("codecs", json!([{"name": "bytes"}, {"name": "blosc"}])).contains("blosc"));
-        assert!(change("codecs", json!([{"name": "bytes"}, {"name": "gzip"}])).contains("gzip"));
-        assert!(
-            change("codecs", json!([{"name": "bytes", "configuration": {"endian": "big"}}])).contains("big-endian")
-        );
+        assert!(change("codecs", json!([{"name": "bytes"}, {"name": "bogus_codec"}])).contains("bogus_codec"));
         assert!(change("data_type", json!({"name": "numpy.datetime64"})).contains("numpy.datetime64"));
         assert!(change("data_type", json!("complex64")).contains("complex64"));
         assert!(change("chunk_grid", json!({"name": "rectilinear"})).contains("rectilinear"));
-        assert!(change("chunk_key_encoding", json!({"name": "v2"})).contains("v2"));
+        assert!(change("chunk_key_encoding", json!({"name": "custom_key"})).contains("custom_key"));
         assert!(change("attributes", json!({"scale_factor": 0.01})).contains("scale_factor"));
         assert!(change("attributes", json!({"_Unsigned": "true"})).contains("_Unsigned"));
+
+        // Codecs and encodings now supported via zarrs
+        for (field, value) in [
+            (
+                "codecs",
+                json!([{"name": "bytes"}, {"name": "blosc", "configuration": {"cname": "lz4", "clevel": 1, "shuffle": "noshuffle", "typesize": 2, "blocksize": 0}}]),
+            ),
+            ("codecs", json!([{"name": "bytes"}, {"name": "gzip", "configuration": {"level": 1}}])),
+            ("codecs", json!([{"name": "bytes", "configuration": {"endian": "big"}}])),
+            ("chunk_key_encoding", json!({"name": "v2"})),
+        ] {
+            let mut doc = array("int16", json!({}));
+            doc[field] = value;
+            assert!(ArrayInfo::parse(&doc, None).is_ok(), "should accept {field}");
+        }
     }
 
     #[test]
@@ -455,7 +530,7 @@ mod tests {
         });
         let info = ArrayInfo::parse(&sharded, None).unwrap();
         assert_eq!(info.chunk, vec![2, 2]);
-        assert!(info.is_compressed);
+        assert!(matches!(info.codec, ChunkCodec::ZstdLe));
         let spec = info.shard.as_ref().unwrap();
         assert_eq!(spec.shard_shape, vec![4, 4]);
         assert_eq!(spec.chunks_per_shard, vec![2, 2]);

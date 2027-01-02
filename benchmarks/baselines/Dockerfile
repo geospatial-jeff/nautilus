@@ -27,6 +27,8 @@ RUN pip install --no-cache-dir \
     "polars>=1.21.0" \
     "psutil>=6.0.0"
 
+RUN pip install --no-cache-dir "icechunk>=2.3.0"
+
 RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /benchmarks

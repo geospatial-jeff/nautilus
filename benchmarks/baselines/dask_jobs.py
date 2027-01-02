@@ -16,6 +16,7 @@ import boto3
 import dask
 import dask.array as da
 import dask.dataframe as dd
+import icechunk
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -23,6 +24,7 @@ import rasterio
 import rasterio.session
 import rasterio.windows
 import xarray as xr
+import zarr
 from dask.distributed import Client
 
 from baselines.common import (
@@ -416,6 +418,99 @@ def _verify_satellite_s3(workdir: pathlib.Path, out_url: str) -> str | None:
         delete_s3_prefix(out_url)
 
 
+# ---------------------------------------------------------------------------
+# Icechunk + Xarray + Dask (source.coop virtual Icechunk repositories)
+# ---------------------------------------------------------------------------
+
+
+def _set_worker_zarr_concurrency() -> None:
+    import zarr
+
+    zarr.config.set({"async.concurrency": 128})
+
+
+def _icechunk_roms_s3(client: Client, workdir: pathlib.Path) -> pa.Table:
+    zarr.config.set({"async.concurrency": 128})
+    client.run(_set_worker_zarr_concurrency)
+    storage = icechunk.s3_storage(
+        bucket="us-west-2.opendata.source.coop",
+        prefix="ocean-icechunks/test-repo/s3-vs-https/roms_reanalysis_8day/S",
+        region="us-west-2",
+        anonymous=True,
+    )
+    repo = icechunk.Repository.open(storage)
+    auth = icechunk.credentials.containers_credentials(
+        {
+            p: icechunk.s3_anonymous_credentials()
+            for p in (repo.config.virtual_chunk_containers or [])
+        }
+    )
+    session = repo.reopen(authorize_virtual_chunk_access=auth).readonly_session("main")
+    ds = xr.open_zarr(session.store, consolidated=False, chunks={})
+    t, s, u, v = ds["temp"], ds["salt"], ds["u"], ds["v"]
+    valid = (t < 1e10) & (s < 1e10) & (u < 1e10) & (v < 1e10)
+    speed = np.sqrt(u * u + v * v)
+    t_v = t.where(valid)
+    s_v = s.where(valid)
+    sp_v = speed.where(valid)
+    dims = ("time", "lat", "lon")
+    out = xr.Dataset(
+        {
+            "mean_temp": t_v.mean(dim=dims, dtype="float64"),
+            "mean_salt": s_v.mean(dim=dims, dtype="float64"),
+            "mean_speed": sp_v.mean(dim=dims, dtype="float64"),
+            "max_speed": sp_v.max(dim=dims),
+            "n": valid.sum(dim=dims, dtype="int64"),
+        }
+    ).compute()
+    return pa.table(
+        {
+            "depth": out["depth"].to_numpy(),
+            "mean_temp": out["mean_temp"].to_numpy(),
+            "mean_salt": out["mean_salt"].to_numpy(),
+            "mean_speed": out["mean_speed"].to_numpy(),
+            "max_speed": out["max_speed"].to_numpy().astype("float32"),
+            "n": out["n"].to_numpy().astype("int64"),
+        }
+    )
+
+
+def _icechunk_noaa_ohc(client: Client, workdir: pathlib.Path) -> pa.Table:
+    zarr.config.set({"async.concurrency": 128})
+    client.run(_set_worker_zarr_concurrency)
+    storage = icechunk.s3_storage(
+        bucket="us-west-2.opendata.source.coop",
+        prefix="ocean-icechunks/noaa-ohc/np",
+        region="us-west-2",
+        anonymous=True,
+    )
+    repo = icechunk.Repository.open(storage)
+    auth = {
+        p: icechunk.credentials.HttpAccess for p in (repo.config.virtual_chunk_containers or [])
+    }
+    session = repo.reopen(authorize_virtual_chunk_access=auth).readonly_session("main")
+    # Rechunk time into groups of 16 to reduce Dask task-graph overhead across 1,356 chunks.
+    ds = xr.open_zarr(session.store, group="daily", consolidated=False, chunks={"time": 16})
+    sst = ds["sst"]
+    valid = sst.notnull()
+    dims = ("time", "longitude")
+    out = xr.Dataset(
+        {
+            "mean_sst": sst.mean(dim=dims, dtype="float64"),
+            "max_sst": sst.max(dim=dims),
+            "n": valid.sum(dim=dims, dtype="int64"),
+        }
+    ).compute()
+    return pa.table(
+        {
+            "latitude": out["latitude"].to_numpy(),
+            "mean_sst": out["mean_sst"].to_numpy(),
+            "max_sst": out["max_sst"].to_numpy().astype("float32"),
+            "n": out["n"].to_numpy().astype("int64"),
+        }
+    )
+
+
 DASK_TESTS: dict[str, DaskJob] = {
     "zone-revenue": DaskJob(_zone_revenue, lambda _, t: check_table("zone-revenue", t, ["zone"])),
     "airport-pickups": DaskJob(
@@ -461,4 +556,12 @@ DASK_TESTS: dict[str, DaskJob] = {
         _monthly_means, lambda _, t: check_table("monthly-means", t, ["month"], rtol=1e-5)
     ),
     "satellite-s3": DaskJob(_satellite_s3, _verify_satellite_s3),
+    "icechunk-roms-s3": DaskJob(
+        _icechunk_roms_s3,
+        lambda _, t: check_table("icechunk-roms-s3", t, ["depth"], rtol=1e-5),
+    ),
+    "icechunk-noaa-ohc": DaskJob(
+        _icechunk_noaa_ohc,
+        lambda _, t: check_table("icechunk-noaa-ohc", t, ["latitude"], rtol=1e-5),
+    ),
 }

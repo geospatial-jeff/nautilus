@@ -34,8 +34,8 @@ use nautilus_core::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::codecs::crc32c;
-use crate::metadata::{ArrayInfo, ShardSpec};
+use crate::codecs::{ChunkCodec, crc32c};
+use crate::metadata::{ArrayInfo, ChunkKeyEncoding, ShardSpec};
 
 /// Level 3 costs three times the thread time of level 1 on NDVI, for 2% fewer bytes.
 const LEVEL: i32 = 1;
@@ -148,7 +148,8 @@ impl GroupWriter {
             value_type,
             dimensions: names.clone(),
             fill: vec![],
-            is_compressed: true,
+            codec: ChunkCodec::ZstdLe,
+            chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             shard: None,
             missing: Values::zeros(value_type, 0),
             attributes: Map::new(),
@@ -472,7 +473,8 @@ impl GroupWriter {
                 value_type: vt,
                 dimensions: vec![coord.name.clone()],
                 fill: vec![],
-                is_compressed: true,
+                codec: ChunkCodec::ZstdLe,
+                chunk_key: ChunkKeyEncoding::Default { separator: '/' },
                 shard: None,
                 missing: Values::zeros(vt, 0),
                 attributes: coord.attributes,
