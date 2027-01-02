@@ -60,9 +60,8 @@ nav:
   - Deploy:
       - Distributed clusters: deploy/cluster.md
       - Docker & Kubernetes: deploy/kubernetes.md
-  - Architecture:
-      - Engine internals: architecture.md
-      - Benchmarks: benchmarks.md
+  - Architecture: architecture.md
+  - Benchmarks: benchmarks.md
   - Reference:
       - Python API: reference/api.md
       - CLI: reference/cli.md

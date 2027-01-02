@@ -1,77 +1,74 @@
-# The EKS environment
+# EKS Benchmark Infrastructure
 
-Terraform for a Kubernetes cluster on AWS that `benchmarks/` runs on, and a Makefile for the cycle of a change to
-the engine: build the image, push it, run the tests on it. Each pod of the tests has a machine of its own, and
-their input is in S3.
+OpenTofu IaC and a `Makefile` for provisioning a dedicated AWS EKS cluster (`nautilus-eks`) and running both the
+Nautilus benchmark suite (`benchmarks/jobs/`) and the open-source baseline comparisons (`benchmarks/baselines/`: Dask +
+Xarray + Rasterio, Polars, DuckDB, Zarr v3 + NumPy, and Rasterio + NumPy) on identical hardware.
 
-## What it makes
+## What it provisions
 
-- A network of its own with two public subnets. There is no NAT gateway, which would cost more than a node: a
-  node has a public address, and the security group that EKS gives the nodes admits nothing from outside.
-- The cluster `nautilus-eks`, whose API server is reached from the internet with AWS credentials.
-- Four nodes with 2 vCPUs and 4 GiB each, in one zone, so that every pod of the tests has a node to itself.
-- An image repository for the nautilus image, which keeps the 20 newest images.
-- A bucket for the inputs and the expected results of the tests, and a role that may read and write that bucket
-  and nothing else. Every pod of the namespace `nautilus-tests` gets the role from EKS, so no key is in a
-  manifest or a secret.
+- A VPC with two public subnets (no NAT gateway; worker nodes use public IPs with locked-down EKS security groups).
+- The EKS cluster `nautilus-eks` (`us-east-2`) with a scalable `c7i-flex.large` node group (default `4` nodes; pass
+  `NODES=16` for 16-pod sweeps, or `make down` to scale to `0`). Pod anti-affinity places one worker pod per node
+  (`1 CPU`, `2 GiB` limit, `1500 MB` engine memory cap).
+- Two ECR repositories (`nautilus-eks` and `nautilus-eks-baselines`), each retaining the 20 most recent images.
+- An S3 bucket holding staged benchmark inputs and reference outputs, accessible via EKS Pod Identity from both the
+  `nautilus-tests` and `dask-tests` namespaces (no static AWS keys in manifests or secrets).
 
-Every resource has the tag `Project = nautilus-eks`.
+Every resource carries the tag `Project = nautilus-eks`.
 
-## Bring it up
+## Prerequisites & first-time setup
 
-You need OpenTofu, the AWS CLI, kubectl and Docker. `make expected` needs the development
-environment of the repository in `.venv`.
+Requires [OpenTofu](https://opentofu.org/), the AWS CLI, `kubectl`, Docker, and the repo `.venv` (for `make expected`).
 
-```sh
+```bash
 cd infra/eks
-cp terraform.tfvars.example terraform.tfvars   # and name the profile of your account in it
-make up
-make expected
+cp terraform.tfvars.example terraform.tfvars   # set your aws_profile
+make up NODES=16                               # provision cluster + 16 worker nodes
+make expected                                  # generate GeoTIFF reference outputs once
 ```
 
-`make up` adds the cluster to your kubeconfig under the name `nautilus-eks`. The first `make ship` compiles the
-whole engine, which took four minutes here, and the first `make test` copies the input of the tests to the bucket.
+`make up` writes the kubeconfig context `nautilus-eks`. Benchmark inputs (NYC FHVHV 2024, ClickBench, ERA5 Zarr v3,
+Sentinel-2 GeoTIFFs) are staged into the S3 bucket automatically on the first `make test` run and persist when nodes are
+scaled down.
 
-## The cycle of a change
+## Running Nautilus benchmarks
 
-```sh
-make                                              # ship, then test
-make ship                                         # build the image and push it
-make test                                         # the tests of benchmarks/
-make test ARGS="--tests zone-revenue --runs 1"    # any argument of run.py
-make compare                                      # the times of the last test beside those of the one before
+```bash
+make ship                                                                   # build & push Nautilus image
+make test ARGS="--pods 1 4 8 16 --runs 3" RESULTS=results/nautilus.jsonl    # run full suite
+make test ARGS="--tests airport-pickups high-fare-trips --pods 1 16"        # run a subset
+make compare                                                                # diff two newest runs
 ```
 
-`make ship` builds the nautilus image and on it the image of the tests, `benchmarks/Dockerfile`, and pushes the
-latter under a tag that is the start of its digest. `make test` calls `benchmarks/run.py` with that image and
-with the bucket as `--store`: the pods take the image, the tests run, their times are printed, and a new file in
-`results/`, named by the time, has what `run.py` printed (`benchmarks/README.md` says how to read it). Every
-line of such a file names its image, so the files are the record of which image took how long. `make compare`
-puts the two newest side by side and marks the differences that are larger than those between two calls on one
-image.
+`make test` automatically scales down `dask-tests` workloads if present so all nodes are free for Nautilus pods. Every
+JSONL record includes median runtime, range, correctness diff (`null` on exact match), image digest, and full telemetry.
 
-After a change of one line of the engine, `make ship` took 1 minute 20 seconds here, and `make test` of one test
-on four pods took 16 seconds, in which the pods also took the new image. What makes such a cycle shorter than
-the first:
+## Running open-source baselines (Dask, Polars, DuckDB, Zarr+NumPy, Rasterio)
 
-- The image build keeps what cargo compiled, so a change compiles the crates it touches.
-- The input and the expected results stay in the bucket, also when the nodes go.
+```bash
+make ship-baselines                                                         # build & push baselines image
 
-A change to `benchmarks/jobs/`, which runs in the pods, needs `make ship` too, which then builds only the last
-layer of the image. One to `run.py` or `pods.yaml` does not.
+# Single-node standard tools in a 1-CPU / 2-GiB pod (Polars, DuckDB, Zarr+NumPy, Rasterio)
+make test-single RESULTS=results/single-node.jsonl
+make test-single ARGS="--engines polars duckdb --tests airport-pickups"     # run a subset
 
-## What it costs, and stopping
-
-About $0.47 an hour while the nodes run, in us-east-2 at the prices of December 2026: $0.10 for the control
-plane, $0.085 for each of the four nodes, and cents for their disks and addresses. The bucket holds 39 GB and the
-repository at most 20 images of 0.14 GB, which together cost about a dollar a month.
-
-```sh
-make down      # the nodes go: $0.10 an hour remains. `make up` brings them back in a few minutes.
-make destroy   # everything goes, the bucket and the images with it
+# Distributed Dask + Xarray + Rasterio sweep across 1, 4, 8, and 16 worker pods
+make test-dask ARGS="--pods 1 4 8 16 --runs 3" RESULTS=results/dask.jsonl
+make test-dask ARGS="--tests zone-revenue satellite-s3 --pods 4 16"         # run a subset
 ```
 
-## State
+`make test-dask` and `make test-single` automatically scale down `nautilus-tests` workloads first to avoid node
+contention. Every baseline validates its output against the same S3 reference outputs as Nautilus.
 
-Terraform's state is the file `terraform.tfstate` in this folder, which git ignores, because one person runs
-this from one machine. If it is lost, the resources are found in the account by their tag.
+## Scaling down & teardown
+
+Scale the node group back to `0` as soon as a benchmark session finishes — the control plane (~$0.10/hr), S3 inputs,
+and ECR images remain ready for instant spin-up later:
+
+```bash
+make down      # scale worker nodes to 0
+make destroy   # delete everything (cluster, S3 bucket, ECR repos, VPC)
+```
+
+Local OpenTofu state (`terraform.tfstate`), pushed image tags (`.image`, `.image-baselines`), and raw run logs
+(`results/`) are gitignored.

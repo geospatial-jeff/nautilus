@@ -1,11 +1,16 @@
-# The steps of a change to the engine on the EKS environment. README.md says what each makes and what it costs.
+# EKS benchmark workflow for Nautilus and open-source baselines (Dask, Polars, DuckDB, Zarr+NumPy, Rasterio).
+# See infra/eks/README.md for prerequisites, resources, and costs.
 #
-#   make up        once: the cluster, its nodes, the image repository and the bucket
-#   make expected  once: the expected results of the tests on images
-#   make           for each change: ship, then test
-#   make compare   the times of the last `make test` beside those of the one before
-#   make down      the nodes go; the cluster, the images and the bucket stay
-#   make destroy   everything goes
+#   make up [NODES=16]   provision cluster, node group, S3 bucket, ECR repos, and Pod Identity
+#   make expected        compute GeoTIFF reference outputs locally via rasterio (once)
+#   make ship            build & push Nautilus benchmark image
+#   make test            run Nautilus benchmarks (ARGS="--tests ... --pods ... --runs ...")
+#   make ship-baselines  build & push Dask / Xarray / DuckDB / Polars / Rasterio image
+#   make test-single     run 1-CPU single-node baselines (Polars, DuckDB, Zarr+NumPy, Rasterio)
+#   make test-dask       run 1-16 pod Dask + Xarray + Rasterio distributed sweep
+#   make compare         compare the two newest results/*.jsonl files
+#   make down            scale nodes back to 0 (keeps cluster, bucket, and ECR images)
+#   make destroy         destroy all AWS resources
 
 # The name that `up` gives the cluster in the kubeconfig.
 CONTEXT  := nautilus-eks
@@ -56,9 +61,11 @@ expected:
 	AWS_PROFILE=$(call output,aws_profile) AWS_REGION=$(call output,region) TESTS_STORE=s3://$(call output,bucket) \
 	  PYTHONPATH=$(ROOT)/benchmarks $(ROOT)/.venv/bin/python -m jobs expected satellite-images crop-moisture monthly-means
 
-# `run.py` has the pods take the image that `ship` named, and then runs the tests on them.
+# `run.py` deploys the image that `ship` pushed and runs the Nautilus suite.
+# Scales down `dask-tests` first if present so all nodes are free for Nautilus pods.
 test:
 	@mkdir -p $(dir $(RESULTS))
+	@kubectl --context $(CONTEXT) -n dask-tests scale statefulset/dask-worker deployment/dask-scheduler deployment/runner --replicas=0 2>/dev/null || true
 	python3 $(ROOT)/benchmarks/run.py --context $(CONTEXT) --image $$(cat .image) \
 	  --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
 	@echo "results: $(RESULTS)"
@@ -82,8 +89,10 @@ ship-baselines:
 	echo "shipped $$image"
 
 # Run the distributed Dask + Xarray + Rasterio sweep across pods on EKS.
+# Scales down `nautilus-tests` first if present so all nodes are free for Dask workers.
 test-dask:
 	@mkdir -p $(dir $(RESULTS))
+	@kubectl --context $(CONTEXT) -n nautilus-tests scale statefulset/daemon deployment/caller --replicas=0 2>/dev/null || true
 	python3 $(ROOT)/benchmarks/baselines/run.py --mode dask --context $(CONTEXT) \
 	  --image $$(cat .image-baselines) --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
 	@echo "results: $(RESULTS)"
@@ -91,6 +100,7 @@ test-dask:
 # Run single-node standard-tool baselines (DuckDB, Polars, Rasterio, Zarr+NumPy) in a 1-CPU / 2-GiB pod.
 test-single:
 	@mkdir -p $(dir $(RESULTS))
+	@kubectl --context $(CONTEXT) -n nautilus-tests scale statefulset/daemon deployment/caller --replicas=0 2>/dev/null || true
 	python3 $(ROOT)/benchmarks/baselines/run.py --mode single --context $(CONTEXT) \
 	  --image $$(cat .image-baselines) --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
 	@echo "results: $(RESULTS)"

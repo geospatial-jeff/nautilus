@@ -92,14 +92,50 @@ Median of 3 runs in seconds, with speedup over 1 pod ($T_1 / T_n$) in parenthese
 
 ## Reproducing
 
-All Nautilus and baseline benchmark definitions, Dockerfiles, Kubernetes manifests, and OpenTofu IaC live in
-[`benchmarks/`](https://github.com/geospatial-jeff/nautilus/tree/main/benchmarks) and
-[`infra/eks/`](https://github.com/geospatial-jeff/nautilus/tree/main/infra/eks):
+All Nautilus jobs, open-source baseline implementations, Dockerfiles, Kubernetes manifests, and OpenTofu IaC are
+committed to the repository:
+
+- [`benchmarks/jobs/`](https://github.com/geospatial-jeff/nautilus/tree/moonshot-native/benchmarks/jobs) & [`benchmarks/run.py`](https://github.com/geospatial-jeff/nautilus/blob/moonshot-native/benchmarks/run.py) — Nautilus workloads and Kubernetes runner
+- [`benchmarks/baselines/`](https://github.com/geospatial-jeff/nautilus/tree/moonshot-native/benchmarks/baselines) — Dask + Xarray + Rasterio (`dask_jobs.py`), Polars / DuckDB / Zarr+NumPy / Rasterio (`single_jobs.py`), `Dockerfile`, `pods.yaml`, and runner (`run.py`)
+- [`infra/eks/`](https://github.com/geospatial-jeff/nautilus/tree/moonshot-native/infra/eks) — OpenTofu IaC and `Makefile` for provisioning EKS, S3, ECR, and Pod Identity
+
+### On AWS EKS (one-command Make targets)
 
 ```bash
-make -C infra/eks up NODES=16        # provision 16 EKS nodes + ECR + S3 + Pod Identity
-make -C infra/eks ship-baselines     # build & push Dask/Xarray/DuckDB/Polars/Rasterio image
-make -C infra/eks test-single        # 1-pod single-node baselines
-make -C infra/eks test-dask          # 1–16 pod Dask distributed sweep
-make -C infra/eks down               # scale nodes back to 0
+# 1. Configure AWS profile and provision 16 worker nodes (once)
+cp infra/eks/terraform.tfvars.example infra/eks/terraform.tfvars
+make -C infra/eks up NODES=16
+make -C infra/eks expected
+
+# 2. Build and run Nautilus across 1–16 pods (auto-stages S3 inputs on first run)
+make -C infra/eks ship
+make -C infra/eks test ARGS="--pods 1 4 8 16 --runs 3" RESULTS=results/nautilus.jsonl
+
+# 3. Build and run open-source baselines on the exact same cluster & bucket
+make -C infra/eks ship-baselines
+make -C infra/eks test-single RESULTS=results/single-node.jsonl
+make -C infra/eks test-dask ARGS="--pods 1 4 8 16 --runs 3" RESULTS=results/dask.jsonl
+
+# 4. Scale worker nodes back to 0 when done (or `make -C infra/eks destroy` to remove all AWS resources)
+make -C infra/eks down
+```
+
+Use `ARGS` to run any subset cleanly — for example:
+
+```bash
+make -C infra/eks test ARGS="--tests airport-pickups high-fare-trips --pods 1 16 --runs 3"
+make -C infra/eks test-single ARGS="--engines polars duckdb --tests zone-revenue airport-pickups"
+make -C infra/eks test-dask ARGS="--tests satellite-s3 monthly-means --pods 4 16 --runs 3"
+```
+
+### On any other Kubernetes cluster
+
+Both runners depend only on `kubectl` and the Python standard library. Build and push `benchmarks/Dockerfile` (on top of
+the root `Dockerfile`) and `benchmarks/baselines/Dockerfile` to your registry, ensure the `nautilus-tests` and
+`dask-tests` namespaces can read/write `s3://BUCKET`, and run:
+
+```bash
+python3 benchmarks/run.py --image NAUTILUS_IMAGE --store s3://BUCKET --pods 1 4 8 16 --runs 3 > nautilus.jsonl
+python3 benchmarks/baselines/run.py --mode single --image BASELINES_IMAGE --store s3://BUCKET > single.jsonl
+python3 benchmarks/baselines/run.py --mode dask --image BASELINES_IMAGE --store s3://BUCKET --pods 1 4 8 16 > dask.jsonl
 ```

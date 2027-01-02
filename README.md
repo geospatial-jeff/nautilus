@@ -87,8 +87,25 @@ for cluster, Docker, and Kubernetes setup.
 | **Writers** | `write_parquet`, `write_zarr` (Zarr v3 with coordinates, CRS/transform attrs, consolidated metadata, optional `shard_shape`), `write_geotiff` (COG), `collect` — grouped or ungrouped, local or `s3://` |
 
 Out of scope by design: joins, distributed sorts, and Python UDFs. See [`docs/formats/index.md`](docs/formats/index.md),
-[`benchmarks/README.md`](benchmarks/README.md) (1–16 pod AWS EKS results), [`DESIGN.md`](DESIGN.md), and
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
+[`DESIGN.md`](DESIGN.md), and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
+
+## Benchmarks
+
+Measured on AWS EKS across 1–16 dedicated `c7i-flex.large` nodes (`1 CPU`, `2 GiB`, `1500 MB` engine memory cap)
+reading directly from S3 in `us-east-2`, validated with zero diffs against reference outputs:
+
+| Workload | 1 pod: Nautilus vs single-node baseline | 16 pods: Nautilus vs Dask |
+|---|---|---|
+| `zone-revenue` (239M rows Parquet, 5.8 GB) | **7.97s** vs Polars 9.90s / DuckDB 21.16s | **0.66s** vs 18.13s (**27.7×**) |
+| `airport-pickups` (239M rows Parquet, filtered) | **5.32s** vs Polars 5.85s / DuckDB 9.97s | **0.47s** vs 14.87s (**31.9×**) |
+| `trips-od-matrix` (239M rows Parquet, 3-key hash) | **18.23s** vs Polars 20.94s / DuckDB 28.20s | **1.61s** vs 185.8s (**115.6×**) |
+| `zonal-temperature` (1.5B-value ERA5 Zarr v3) | **16.65s** vs Zarr+NumPy 170.2s (**10.2×**) | **1.51s** vs 10.20s (**6.7×**) |
+| `monthly-means` (1,214 Sentinel-2 GeoTIFFs, 6.4 GB) | **18.04s** vs Rasterio 209.9s (**11.6×**) | **1.52s** vs 8.94s (**5.9×**) |
+| `satellite-s3` (1.57B-px GeoTIFFs → S3 Zarr v3) | **38.50s** vs Rasterio 179.3s (**4.7×**) | **3.97s** vs 17.79s (**4.5×**) |
+
+Full 1–16 pod tables and reproducing commands for Nautilus, Dask + Xarray + Rasterio, Polars, DuckDB, Zarr+NumPy, and
+Rasterio live in [`docs/benchmarks.md`](docs/benchmarks.md), [`benchmarks/README.md`](benchmarks/README.md), and
+[`infra/eks/README.md`](infra/eks/README.md).
 
 ## Development
 
