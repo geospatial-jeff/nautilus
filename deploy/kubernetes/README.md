@@ -1,63 +1,60 @@
-# nautilus on Kubernetes
+# Nautilus on Kubernetes
 
-Run a pipeline on several pods: a **StatefulSet** of worker daemons, which stay, and a **Job**, whose pod calls them,
-divides the run among itself and them, writes the outputs and exits. Every pod computes on the cores and in the memory
-that you give it. `base/` has both, set to a benchmark that makes its own input, so you can see that the image works on
-your cluster before you bring a pipeline and data.
+Kustomize manifests for running distributed Nautilus jobs on Kubernetes: a headless `Service` + `StatefulSet` of
+long-lived worker daemons, and a coordinator `Job` that partitions work across itself and the workers, commits outputs,
+and exits. `base/` ships with a self-contained synthetic benchmark so you can verify the cluster before plugging in
+your own pipeline and data.
 
 ## Prerequisites
 
-1. **Build and push the image** (repo-root `Dockerfile`; one image runs the daemons and the Job), for the kind of
-   processor that the nodes have (`--platform linux/amd64` on a Mac with an Apple chip):
+1. **Build and push the image** from the repository root `Dockerfile` matching your cluster node architecture
+   (add `--platform linux/amd64` when building on Apple Silicon for x86 nodes):
 
-   ```
+   ```bash
    docker build -t <acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag> .
    docker push  <acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag>
    ```
 
-2. **`kubectl`** pointed at the cluster.
+2. **`kubectl`** configured for your cluster.
 
-3. **The cluster secret**, which the daemons and the Job prove to each other on every connection:
+3. **Create the cluster secret** shared by workers and the coordinator:
 
-   ```
+   ```bash
    kubectl apply -f deploy/kubernetes/base/namespace.yaml
    kubectl -n nautilus-bench create secret generic nautilus-cluster-secret \
      --from-literal=secret=$(openssl rand -hex 32)
    ```
 
-4. **Nodes.** The overlays say where the daemons run. `overlays/cross-node` puts each on a node of its own, and needs
-   as many schedulable nodes as there are daemons (4). `overlays/intra-node` puts all on one node, which must fit them
-   and which you label first:
+4. **Node placement:**
+   - `overlays/cross-node` places each worker on its own node (requires at least 4 schedulable nodes for the default
+     4 replicas).
+   - `overlays/intra-node` schedules all workers onto one labeled node:
 
-   ```
-   kubectl label node <node-name> nautilus.dev/bench-node=intra-node
-   ```
+     ```bash
+     kubectl label node <node-name> nautilus.dev/bench-node=intra-node
+     ```
 
-   `base/` without an overlay leaves the placement to the scheduler.
+   - `base/` applies no placement constraints.
 
 ## Smoke test
 
-```
-# point `images:` in deploy/kubernetes/base/kustomization.yaml at your registry first
+Point `images:` in `deploy/kubernetes/base/kustomization.yaml` at your pushed image, then apply:
+
+```bash
 kubectl apply -k deploy/kubernetes/overlays/cross-node
 kubectl -n nautilus-bench rollout status statefulset/nautilus-worker
 kubectl -n nautilus-bench logs -f job/nautilus
 ```
 
-The pod of the Job waits until every daemon accepts connections, and then starts the run; until then `logs` says that
-the container is waiting. The log ends with the summary of the run: rows in and out, the time, the memory it needed
-and the time per stage.
+The Job waits until every worker's control port accepts connections, runs the synthetic benchmark, and prints the
+telemetry summary.
 
-Every process of a run opens the input itself, so all pods must find it under the same address. The smoke test needs no
-shared volume for that: its input is the same wherever it is made, and each pod writes a copy of its own before it
-starts.
+## Running your own pipeline
 
-## Run your own pipeline
-
-A pipeline is a function in a Python file, which the
-[CLI reference](https://geospatial-jeff.github.io/nautilus/cli-reference/#the-target-argument) describes. Put it beside
-a kustomization that takes an overlay, mounts the file into the working directory of the Job's image, and mounts a
-volume for the data in the Job and in the daemons, at the same path:
+Write a `module:function` pipeline target (see the
+[CLI reference](https://geospatial-jeff.github.io/nautilus/reference/cli/#target-syntax)) and reference one of
+the overlays from your own `kustomization.yaml`, mounting the Python module into `/app` on the Job and any shared
+storage into both the Job and workers at the same path:
 
 ```yaml
 # my-job/kustomization.yaml
@@ -106,50 +103,36 @@ patches:
                 persistentVolumeClaim: { claimName: my-data }
 ```
 
-`my-data` is a PersistentVolumeClaim of yours in the same namespace, of a kind that pods on several nodes can mount
-together (`ReadWriteMany`). The daemons only read from it, and need it only for inputs that are files: images and Zarr
-arrays that every pod reaches over HTTP need no volume there, and neither do Parquet files in an S3 bucket. For a
-bucket at AWS, give the service account of the Job and of the daemons a role that may read it, and no key is stored
-anywhere. For another store, give both its `AWS_` variables from a Secret, as both get `NAUTILUS_CLUSTER_SECRET`. The [deployment guide](https://geospatial-jeff.github.io/nautilus/deployment/#inputs-and-outputs) has the variables and
-the order in which a process looks for credentials.
-Outputs can go directly to S3 (`s3://`, with workers writing Zarr chunks directly in parallel while the Job commits
-metadata last), or to a volume mounted on the Job pod for local paths; what a pipeline writes outside a volume or
-bucket is gone with the pod.
+Storage notes:
 
-Only the Job runs your Python. The daemons are sent the plan and need neither your file nor the packages it imports,
-but they must have the same version of nautilus as the Job. A pipeline that needs more Python packages needs an image
-of its own for the Job, which starts `FROM` this one. The daemons still write the input of the smoke test when they
-start, which takes a few seconds and nothing reads.
-
-To run it again, delete the Job (`kubectl -n nautilus-bench delete job nautilus`) and the outputs, and apply again.
-Kubernetes does not change a Job that exists, and nautilus does not replace an output. The daemons stay, and serve one
-run at a time.
-
-A run fails as a whole when a daemon is lost, and the Job is not tried again: a new run starts from the beginning.
-A daemon that cannot end its part of a failed run ends its own process, and Kubernetes starts its container again.
+- **S3 / HTTP inputs and outputs:** No PVC is needed. Attach an IAM role (IRSA or EKS Pod Identity) to the Job and
+  worker service accounts, or inject `AWS_*` env vars from a Kubernetes `Secret` (see
+  [Storage & credentials](https://geospatial-jeff.github.io/nautilus/formats/#storage-and-credentials)). For `s3://`
+  Zarr v3 outputs, workers upload finished chunks directly to S3 in parallel while the Job commits metadata last.
+- **Filesystem inputs:** Mount a `ReadWriteMany` PVC at the identical path on both the Job and workers. Local outputs
+  are written on the Job pod.
+- **Custom Python packages:** Only the Job executes user Python; workers receive compiled JSON plans and need only the
+  same Nautilus version. If your pipeline imports extra Python packages, build a thin Job image `FROM` the base
+  Nautilus image.
+- **Re-running:** Delete the completed Job (`kubectl -n nautilus-bench delete job nautilus`) and remove prior outputs
+  before re-applying (Nautilus never overwrites existing outputs). Workers stay running across jobs.
 
 ## Tuning
 
-| knob | where | note |
+| Setting | Where | Notes |
 |---|---|---|
-| daemons | `replicas` of the StatefulSet, and `NAUTILUS_DAEMONS` in `base/kustomization.yaml`, which names them | the Job deals each pod a share of the input in proportion to its threads |
-| placement | the overlay | `cross-node` uses the cores of several nodes; `intra-node` shows what a run costs without the network between them |
-| threads | `limits.cpu` of each pod | one per whole CPU of the limit; without a limit one per core of the node |
-| memory | `--memory` and `limits.memory` of each pod | without `--memory`, Linux containers default to half of their cgroup limit; setting `--memory` about a quarter below `limits.memory` gives predictable headroom |
-| peer port | `--data-port` of the daemons | `0` (default) picks an ephemeral port; set a fixed port when restricting pod-to-pod traffic with a `NetworkPolicy` |
-| cache | `--cache` of the daemons | the part of `--memory` in which a daemon keeps what it has read from a bucket or over HTTP, mostly for later runs. The pods find each other by the names in `NAUTILUS_DAEMONS`; nothing else has to be set |
-| workload size of the smoke test | `NAUTILUS_BENCH_ROWS` / `_KEYS` in `base/kustomization.yaml` | bigger `_ROWS` = longer, steadier run |
-
-Kubernetes kills a pod that exceeds `limits.memory`, and that limit also counts things outside the engine, such as files
-that were just written. A pod that ends as `OOMKilled` needs a larger distance between the two. If the engine instead
-refuses the pipeline with a list of what it needs, both have to grow; if a daemon refused, the message names it.
+| Worker count | `replicas` on the `StatefulSet` + `NAUTILUS_DAEMONS` in `base/kustomization.yaml` | Splits are partitioned across all pods proportionally to thread count |
+| Placement | Overlay (`cross-node` vs `intra-node`) | Separate nodes for real network scaling; single node to isolate network cost |
+| Threads | `limits.cpu` per pod | Defaults to 1 thread per whole allocated CPU |
+| Memory | `--memory` and `limits.memory` | Defaults to 50% of cgroup limit when unset; set `--memory` ~25% below `limits.memory` for headroom against `OOMKilled` |
+| Peer data port | `--data-port` on workers | `0` = ephemeral port; set a fixed port (e.g. `9001`) for `NetworkPolicy` rules |
+| Remote cache | `--cache` on workers | Portion of `--memory` retained across runs for S3/HTTP reads (default 12.5%) |
+| Smoke test size | `NAUTILUS_BENCH_ROWS` / `NAUTILUS_BENCH_KEYS` in `base/kustomization.yaml` | Increase for longer steady-state runs |
 
 ## Security
 
-A daemon reads whatever files the plan of a caller names, so it answers only a caller that knows the cluster secret,
-and since it listens on all interfaces of its pod, it refuses to start without one. The secret does not hide what is
-sent. On a network that others can read, give the daemons and the Job a certificate as well: mount the files and name
-them in `NAUTILUS_CLUSTER_TLS_CERT`, `_KEY` and `_CA`, which the
-[CLI reference](https://geospatial-jeff.github.io/nautilus/cli-reference/#worker-daemons) describes. Give the daemons no
-Service that is reachable from outside the cluster, and set `--data-port` on the workers if you restrict pod-to-pod
-traffic with a Kubernetes `NetworkPolicy`.
+Workers require `NAUTILUS_CLUSTER_SECRET` whenever listening on non-loopback interfaces. On shared or untrusted
+networks, also mount mutual-TLS certificates and set `NAUTILUS_CLUSTER_TLS_CERT`, `NAUTILUS_CLUSTER_TLS_KEY`, and
+`NAUTILUS_CLUSTER_TLS_CA` on both the Job and workers (see
+[Distributed clusters — Security](https://geospatial-jeff.github.io/nautilus/deploy/cluster/#security)). Keep the worker Service
+cluster-internal and restrict pod-to-pod traffic with a `NetworkPolicy` targeting `--listen` and `--data-port`.

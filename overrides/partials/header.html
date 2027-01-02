@@ -1,8 +1,5 @@
 {#-
-  Custom single-row header: the top-level nav is rendered inline (as flex
-  children of the header row) instead of in a separate tab row, so page links,
-  search, and the repo link share one row and can't overlap. The standalone tab
-  row (partials/tabs.html) is blanked out. Based on Material's stock header.html.
+  Custom single-row header with Nautilus brand link + inline nav.
 -#}
 {% import "partials/tabs-item.html" as item with context %}
 <header class="md-header md-header--shadow" data-md-component="header">
@@ -11,6 +8,10 @@
       {% set icon = config.theme.icon.menu or "material/menu" %}
       {% include ".icons/" ~ icon ~ ".svg" %}
     </label>
+    <a href="{{ config.extra.homepage | d(nav.homepage.url, true) | url }}" title="{{ config.site_name | e }}" class="md-header__brand" aria-label="{{ config.site_name }}">
+      <img src="{{ 'favicon.svg' | url }}" alt="" class="md-header__brand-icon" />
+      <span>nautilus</span>
+    </a>
     <div class="md-header__nav" aria-label="{{ lang.t('tabs') }}">
       <ul class="md-tabs__list">
         {% for nav_item in nav.items %}

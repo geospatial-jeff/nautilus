@@ -29,7 +29,7 @@ import rasterio
 import zarr
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PAGES = sorted((ROOT / "docs").glob("*.md"))
+PAGES = sorted((ROOT / "docs").rglob("*.md"))
 BLOCK = re.compile(
     r"^(?P<indent> *)```(?P<language>\w+)[^\n]*\n(?P<body>.*?)^(?P=indent)```", re.M | re.S
 )
@@ -113,7 +113,7 @@ def write_image(path: str | pathlib.Path, pixels: np.ndarray, **options: Any) ->
 
 
 @pytest.mark.usefixtures("inputs")
-@pytest.mark.parametrize("page", PAGES, ids=lambda page: page.name)
+@pytest.mark.parametrize("page", PAGES, ids=lambda page: str(page.relative_to(ROOT / "docs")))
 def test_what_a_page_shows_is_true(page: pathlib.Path) -> None:
     text = page.read_text()
     names: dict[str, Any] = {"__name__": "__main__"}

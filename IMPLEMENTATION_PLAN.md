@@ -18,10 +18,12 @@ machine or across worker daemons, inside a hard memory limit with no Python on t
   `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `write_geotiff`,
   `collect`, `run`, `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI
   (`worker`, `run`, `explain`, `version`) with `pyarrow` as the only runtime dependency.
-- **Verification (2027-01-01):** 308 Rust workspace tests, 401 Python tests (including runnable docs and structured
+- **Verification (2027-01-02):** 314 Rust workspace tests, 402 Python tests (including runnable docs and structured
   CLI logging), all 4 GitHub Actions workflows green (`CI`, `wheels` on macOS/Linux x86-64/ARM64, `Docs`, `compose`),
-  and a 195-run 1→2→4→8→16 pod EKS scaling sweep across 16 dedicated `c7i-flex.large` nodes (13 workloads × 5 pod
-  counts × 3 rounds, zero diffs, zero S3 retries, verified cgroup `memory.max` detection and sparse peer mesh).
+  and 1→2→4→8→16 pod EKS scaling sweeps across 16 dedicated `c7i-flex.large` nodes (zero diffs, zero S3 retries,
+  verified cgroup `memory.max` detection, sparse peer mesh, sparse `State::slots` wire compaction, and typed flat
+  `u64`/`u128`/arena `HashFold` achieving 18.31s → 1.52s on 239M-row `trips-od-matrix` and 2.06s → 0.41s on
+  `network-traffic`).
 
 **Ready to merge `moonshot-native` to `main`.**
 
