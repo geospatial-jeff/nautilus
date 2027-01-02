@@ -1,15 +1,8 @@
-"""The shared cluster secret, and the fail-closed rule that a non-loopback bind requires one.
+"""The secret of a cluster, and which addresses only the local machine can reach.
 
-The secret is provided out of band by the operator — the same value on every coordinator and daemon of a
-deployment — as ``NAUTILUS_CLUSTER_SECRET`` (its value, or ``@/path/to/file`` to read a file so the secret
-never sits in the process environment or ``ps`` output). It is never sent on the wire; it only keys the
-:mod:`.handshake` HMAC.
-
-The fail-closed rule is the backstop for the container ``0.0.0.0`` bind: a worker in a container must bind
-all interfaces (it cannot know its routable address to bind), so the *bind address* cannot be the security
-boundary — the secret is. :func:`require_secret_for_bind` therefore refuses to bind anything but loopback
-without a secret configured, so the exposed-and-unauthenticated configuration is unreachable by default
-rather than merely discouraged by docs.
+Checked before a port is opened by :func:`nautilus.cluster.run_daemon` for the two ports of a worker daemon.
+When in doubt an address counts as one that others can reach, and a secret that was configured and cannot be read is
+an error and not "none".
 """
 
 from __future__ import annotations
@@ -17,28 +10,34 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
+from pathlib import Path
 
-_ENV = "NAUTILUS_CLUSTER_SECRET"
-_MIN_LEN = 16  # a too-short secret is almost certainly a mistake; refuse it loudly
+_SECRET = "NAUTILUS_CLUSTER_SECRET"
+#: A shorter secret is almost certainly a mistake, such as a variable that was set to nothing.
+_MIN_LEN = 16
 
 
 class SecretError(RuntimeError):
-    """The cluster secret is missing where it is required, or malformed."""
+    """A secret is missing where it is required, or cannot be read, or is too short."""
 
 
 def cluster_secret() -> bytes | None:
-    """The shared secret from ``NAUTILUS_CLUSTER_SECRET`` — its literal value, or the contents of the file
-    named by an ``@path`` value — or ``None`` if unset. Raises :class:`SecretError` on an empty or
-    implausibly short secret (a silent weak secret is worse than a loud failure)."""
-    raw = os.environ.get(_ENV)
+    """The secret that the processes of a run prove to each other, or ``None`` if none is configured:
+    ``NAUTILUS_CLUSTER_SECRET``, which holds the secret itself, or ``@/path/to/file`` to read it from a file, so that it
+    never sits in the process environment. Every process of a run needs the same one.
+
+    Raises :class:`SecretError` if that file cannot be read, or if the secret has fewer than 16 bytes. A variable that
+    is set to nothing is such a secret, and not "none".
+    """
+    raw = os.environ.get(_SECRET)
     if raw is None:
         return None
     if raw.startswith("@"):
         path = raw[1:]
         try:
-            value = open(path, "rb").read().strip()  # noqa: SIM115 — one-shot read at startup
+            value = Path(path).read_bytes().strip()
         except OSError as exc:
-            raise SecretError(f"{_ENV}=@{path} could not be read: {exc}") from exc
+            raise SecretError(f"{_SECRET}=@{path} could not be read: {exc}") from exc
     else:
         value = raw.encode()
     if len(value) < _MIN_LEN:
@@ -48,14 +47,27 @@ def cluster_secret() -> bytes | None:
     return value
 
 
+def require_secret_for_bind(host: str, secret: bytes | None) -> None:
+    """Raises :class:`SecretError` if a port on ``host`` could be reached from another machine and there is no
+    ``secret``, which is what :func:`cluster_secret` returned. A daemon reads whatever the plan of a process that
+    connects to it names, so it listens for other machines only if it can tell who they are."""
+    if secret is None and not is_loopback(host):
+        raise SecretError(
+            f"refusing to bind {host!r} (a non-loopback interface) without a cluster secret: set "
+            f"{_SECRET} (the same value on every node) — e.g. `export {_SECRET}=$(openssl rand -hex 32)` — or "
+            f"bind 127.0.0.1 for a local-only run"
+        )
+
+
 def is_loopback(host: str) -> bool:
     """Whether ``host`` names only the local machine — a literal loopback IP, or a name that resolves to
     loopback addresses only. A wildcard bind (``0.0.0.0`` / ``::`` / ``""``) is emphatically *not*
     loopback: it exposes every interface, so it needs a secret."""
-    if host in ("", "0.0.0.0", "::"):
+    if not host or host.strip() != host:
         return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback and not addr.is_unspecified
     except ValueError:
         pass
     try:
@@ -65,33 +77,9 @@ def is_loopback(host: str) -> bool:
     return bool(infos) and all(ipaddress.ip_address(info[4][0]).is_loopback for info in infos)
 
 
-def dashboard_token() -> str | None:
-    """The bearer token the live-dashboard HTTP API requires, or ``None`` for no auth. An explicit
-    ``NAUTILUS_DASHBOARD_TOKEN``, else the cluster secret (hex) if one is configured — so a secured cluster
-    secures its dashboard with the same value, no extra knob to forget."""
-    explicit = os.environ.get("NAUTILUS_DASHBOARD_TOKEN")
-    if explicit:
-        return explicit
-    secret = cluster_secret()
-    return secret.hex() if secret is not None else None
-
-
-def require_secret_for_bind(host: str, secret: bytes | None) -> None:
-    """Fail-closed: refuse to bind ``host`` on a non-loopback interface without a secret. Loopback (local
-    dev) is allowed secretless; anything reachable from another machine is not. Raises
-    :class:`SecretError` with a fix hint."""
-    if secret is None and not is_loopback(host):
-        raise SecretError(
-            f"refusing to bind {host!r} (a non-loopback interface) without a cluster secret: set "
-            f"{_ENV} (the same value on every node) — e.g. `export {_ENV}=$(openssl rand -hex 32)` — or "
-            f"bind 127.0.0.1 for a local-only run"
-        )
-
-
 __all__ = [
     "SecretError",
     "cluster_secret",
-    "dashboard_token",
     "is_loopback",
     "require_secret_for_bind",
 ]

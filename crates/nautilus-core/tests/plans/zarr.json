@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "nodes": [
+    {"read_zarr": {"path": "input.zarr"}},
+    {"group_by": {"input": 0, "keys": ["latitude"], "aggregates": [
+      {"name": "mean", "function": "mean", "value": {"column": "temperature"}}
+    ]}}
+  ],
+  "outputs": [{"input": 1, "sink": "collect"}]
+}

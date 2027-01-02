@@ -6,118 +6,118 @@
 </p>
 
 <p align="center">
-  <em>A decentralized, entirely-streaming parallel compute framework, heavily inspired by <a href="https://flink.apache.org/">Apache Flink</a>.</em>
-</p>
-
-<p align="center">
   <a href="https://geospatial-jeff.github.io/nautilus/"><strong>Documentation</strong></a>
 </p>
 
----
+Nautilus is a streaming Rust compute engine for chunked data, with a lazy Python API and built-in support for
+**Parquet**, **Zarr v3**, and **GeoTIFF**. Pipelines compile to native execution plans with a hard process-wide memory
+cap and scale from a single machine to multi-node clusters over S3, HTTP, or local storage.
 
-- **Decentralized.** The computation is a dataflow graph of operators that run as actors and route
-  data to each other locally.
-- **Streaming architecture.** Write a pipeline once and run it unchanged over a fixed dataset or a live data stream.
-- **Backpressure end to end.** Operators are joined by bounded channels with flow-control to handle backpressure.
-- **Arrow-first.** Records move as Arrow `RecordBatch`es — columnar and micro-batched, passed by
-reference in-process and serialized once to Arrow across processes. Supports both geospatial and tensor types.
-
-For the vocabulary and data model (operators, frames, channels, …) see [`docs/glossary.md`](docs/glossary.md); for the
-architecture and the reasons behind it, [`DESIGN.md`](DESIGN.md); for what's built and what's next,
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
-
-## Status
-
-Early development. Not production ready. A single-process streaming engine runs today, plus the compiler and a multicore
-deployer that runs a graph across multiple worker processes or containers. Will be ported to rust in the future.
-
-
-## Python
-
-The fluent `Stream` DSL builds and runs a pipeline; each combinator returns a new stream.
+## Examples
 
 ```python
-import pyarrow as pa
-from nautilus import source
+import nautilus as nt
+from nautilus import col
 
-lines = pa.record_batch({"line": ["the quick brown fox", "the lazy dog"]})
-result = source(lines).tokenize("line", "word").count_by("word").run()
-print(result.to_pylist())              # [{'word': 'the', 'count': 2}, ...]
+# Parquet: filter, aggregate, and write directly on S3
+(
+    nt.read_parquet("s3://my-bucket/trips/")
+    .filter(col("fare_amount") > 0)
+    .group_by("pickup_zone")
+    .agg(revenue=col("fare_amount").sum(), trips=nt.count())
+    .write_parquet("s3://my-bucket/revenue.parquet")
+    .run(memory="2GB")
+)
+
+# GeoTIFF: compute NDVI from Sentinel-2 bands and write a Cloud-Optimized GeoTIFF
+(
+    nt.read_geotiff(
+        {"red": "s3://sentinel-cogs/.../B04.tif", "nir": "s3://sentinel-cogs/.../B08.tif"},
+        missing=0,
+        dtype="float32",
+    )
+    .select(ndvi=(col("nir") - col("red")) / (col("nir") + col("red")))
+    .write_geotiff("s3://my-bucket/ndvi.tif")
+    .run(memory="2GB")
+)
+
+# Zarr v3: reduce a 3-D cube and write sharded Zarr v3
+(
+    nt.read_zarr("s3://my-bucket/era5.zarr")
+    .group_by("latitude", "longitude")
+    .agg(max_temp=col("temperature").max(), min_temp=col("temperature").min())
+    .write_zarr("s3://my-bucket/extremes.zarr", shard_shape=(256, 256))
+    .run(memory="2GB")
+)
 ```
 
-`.run(workers=…)` deploys the *same* graph across that many worker processes — the only change from the
-single-process run. `.join` combines two streams into an equi-join — inner by default, or
-`how="left"/"right"/"outer"` to keep unmatched rows (both sides shuffled on the key, so rows with the
-same key are routed to one instance):
+Multiple outputs derived from the same reader execute in a single pass with `nt.run([out1, out2], ...)`. See
+[`examples/sentinel2_ndvi.py`](examples/sentinel2_ndvi.py) and
+[`docs/formats/geotiff.md`](docs/formats/geotiff.md) for multi-scene stacks, zonal rasters, and custom `ImageSource`
+adapters.
 
-```python
-joined = source(orders).join(source(customers), on="customer_id").run(workers=2)
-```
-
-For the simplest case the one-liner `run(src, [op, ...])` takes a source and a list of operators
-directly. See [`docs/dsl-reference.md`](docs/dsl-reference.md) for every combinator.
-
-## CLI
+## CLI & distributed execution
 
 ```bash
-nautilus examples                 # list runnable example pipelines
-nautilus run wordcount            # run one; prints its output and a telemetry summary
-nautilus run wordcount --parallelism 3      # run each operator as 3 instances (keyed ops shuffle by key)
-nautilus run wordcount --workers 2          # spread 2-way across 2 worker processes (parallelism follows --workers)
-nautilus run wordcount --show markdown   # the telemetry digest formatted for an AI agent
-nautilus run wordcount --save report.json
-nautilus catalog                  # every metric nautilus records, with its meaning
+# Single machine
+nautilus run jobs:totals --threads 4 --memory 2GB --save report.json
+nautilus explain jobs:totals
 
-# Print a ready-to-paste prompt for an AI coding agent: your task plus the run's
-# telemetry, what each metric means, and the relevant source files.
-nautilus task "make Tokenize faster" --on wordcount
-
-# Performance work: the bench-* pipelines generate millions of rows (the examples above are tiny) and
-# model real-stream stressors — bench-skew (hot keys) and bench-backpressure (a slow stage). Set the
-# scale with environment variables; vary --parallelism / --workers to exercise shuffle and transport.
-NAUTILUS_BENCH_ROWS=2000000 nautilus run bench-skew --parallelism 4 --save report.json
-nautilus bench bench-keyed        # measure throughput over many trials: median ± IQR, vs the baseline
-nautilus bench-check              # re-run the benchmarks, gate throughput vs this CPU's baseline; CI gate
+# Multi-node cluster (requires shared NAUTILUS_CLUSTER_SECRET)
+nautilus worker --listen 0.0.0.0:9000 --advertise worker-0 --data-port 9001
+nautilus run jobs:totals --daemons worker-0:9000,worker-1:9000
 ```
 
-Run your own pipeline with `nautilus run mymodule:builder`, where `builder()` returns
-`(source, transforms)`. Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).
+In Python: `output.run(daemons=["worker-0:9000", "worker-1:9000"])`. For `s3://` Zarr v3 outputs, workers upload
+finished chunks directly to S3 in parallel while the coordinator commits metadata last.
 
-## Running multi-node
+Try a local 3-container cluster (2 workers + 1 coordinator) with `docker compose up --build` (report in
+`.compose-out/`). See [`docs/deploy/cluster.md`](docs/deploy/cluster.md),
+[`docs/deploy/kubernetes.md`](docs/deploy/kubernetes.md), and [`deploy/kubernetes/`](deploy/kubernetes/README.md)
+for cluster, Docker, and Kubernetes setup.
 
-The same graph runs across separate machines. Instead of spawning local processes, each node runs a
-long-lived **worker daemon** and a **coordinator** dials them:
+## Capabilities
 
-```bash
-# on each worker node — a daemon that waits for jobs (advertise the host peers should dial)
-nautilus worker --listen 0.0.0.0:9000 --advertise worker-0
-# on the coordinator — dial the daemons; the same pipeline, now across nodes
-nautilus run wordcount --parallelism 2 --daemons worker-0:9000,worker-1:9000
-```
+| Area | Supported |
+|---|---|
+| **Readers** | `read_parquet` (files, directories, Hive partitions, globs, path lists, schema union), `read_zarr` (Zarr v3 full codec chains via `zarrs`, `sharding_indexed`, VirtualiZarr `ManifestStore`, Kerchunk Parquet), `read_icechunk` (Spec V1/V2, native + inline + authorized virtual chunks), `read_geotiff` (optional `window`, non-block-aligned windows) — local, HTTP, `s3://` |
+| **Expressions** | `filter`, `select`, `with_columns`, `with_column`, `drop`, `rename` with `+ - * / % **`, `-a`, `abs`, `sqrt`, `log`, comparisons, `between`, `& \| ~`, `is_in`, `is_null`, `is_not_null`, `fill_null`, `when`/`then`/`otherwise`, `lit`, `cast` |
+| **Aggregations** | `group_by(*keys, drop_nulls=True).agg(...)` (incl. 0-key global) with `sum`, `count`, `min`, `max`, `mean`, `var`, `std`, `any`, `all`; post-agg `filter` (`HAVING`) and `select` |
+| **Key layouts** | Flat array for narrow ints (≤ 65,536 span, sparse wire compaction); flat open-addressed `u64`/`u128`/arena hash tables (with range bit-packing + string interning) for wide ints, strings, dates/timestamps, and composites; per-block owners for 2-D/3-D arrays; `nt.raster` zonal labels |
+| **Writers** | `write_parquet`, `write_zarr` (Zarr v3 with coordinates, CRS/transform attrs, consolidated metadata, optional `shard_shape`), `write_geotiff` (COG), `collect` — grouped or ungrouped, local or `s3://` |
 
-`docker-compose.yml` runs this locally across containers (two worker daemons + a coordinator on one
-bridge network, addressed by service DNS):
+Out of scope by design: joins, distributed sorts, and Python UDFs. See [`docs/formats/index.md`](docs/formats/index.md),
+[`DESIGN.md`](DESIGN.md), and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 
-```bash
-docker compose up --build      # workers come up, the coordinator runs the job across them
-```
+## Benchmarks
 
-## Performance
+Measured on AWS EKS across 1–16 dedicated `c7i-flex.large` nodes (`1 CPU`, `2 GiB`, `1500 MB` engine memory cap)
+reading directly from S3 in `us-east-2`, validated with zero diffs against reference outputs:
 
-Rough order-of-magnitude throughput on a single modern x86 core — not guarantees; your mileage may vary:
+| Workload | 1 pod: Nautilus vs single-node baseline | 16 pods: Nautilus vs Dask |
+|---|---|---|
+| `zone-revenue` (239M rows Parquet, 5.8 GB) | **7.97s** vs Polars 9.90s / DuckDB 21.16s | **0.66s** vs 18.13s (**27.7×**) |
+| `airport-pickups` (239M rows Parquet, filtered) | **5.32s** vs Polars 5.85s / DuckDB 9.97s | **0.47s** vs 14.87s (**31.9×**) |
+| `trips-od-matrix` (239M rows Parquet, 3-key hash) | **18.23s** vs Polars 20.94s / DuckDB 28.20s | **1.61s** vs 185.8s (**115.6×**) |
+| `zonal-temperature` (1.5B-value ERA5 Zarr v3) | **16.65s** vs Zarr+NumPy 170.2s (**10.2×**) | **1.51s** vs 10.20s (**6.7×**) |
+| `icechunk-roms-s3` (`source.coop` Icechunk V2, 2.12 GB) | **6.36s** vs `icechunk+zarr` 21.24s (**3.3×**) / Dask 151.9s | **3.47s** (2p) vs 64.28s; **8.17s** (16p) vs 10.10s |
+| `monthly-means` (1,214 Sentinel-2 GeoTIFFs, 6.4 GB) | **18.04s** vs Rasterio 209.9s (**11.6×**) | **1.52s** vs 8.94s (**5.9×**) |
+| `satellite-s3` (1.57B-px GeoTIFFs → S3 Zarr v3) | **38.50s** vs Rasterio 179.3s (**4.7×**) | **3.97s** vs 17.79s (**4.5×**) |
 
-- **Stateless streaming** (map / filter / tokenize, in-process): tens of millions of rows/s.
-- **Streaming join** (inner equi-join, in-process): millions of rows/s.
-- **Keyed aggregation / shuffle** (count, in-process): hundreds of thousands to ~1M rows/s.
-- **Across worker processes** (a keyed shuffle or join over TCP): hundreds of thousands of rows/s.
-
-`nautilus bench` reports median-of-trials rows/s on your hardware; [`PERFORMANCE_CHANGELOG.md`](PERFORMANCE_CHANGELOG.md) records what
-has been optimized and by how much.
+Full 1–16 pod tables and reproducing commands for Nautilus, Dask + Xarray + Rasterio, Polars, DuckDB, Zarr+NumPy, and
+Rasterio live in [`docs/benchmarks.md`](docs/benchmarks.md), [`benchmarks/README.md`](benchmarks/README.md), and
+[`infra/eks/README.md`](infra/eks/README.md).
 
 ## Development
 
+Requires Rust 1.101+, [uv](https://docs.astral.sh/uv/), and macOS or Linux (`x86_64` / `arm64`):
+
 ```bash
-uv venv --python 3.14
-uv pip install -e ".[dev,fast]"
-uv run pytest -q
+uv venv --python '>=3.14' && uv sync
+export PYO3_PYTHON=$PWD/.venv/bin/python; unset CONDA_PREFIX
+
+uv run maturin develop --release    # build Rust extension into src/nautilus/
+uv run pytest -q                    # Python + executable docs tests
+cargo test                          # Rust workspace tests
+uv run --group docs mkdocs serve    # preview docs at http://127.0.0.1:8000/nautilus/
 ```

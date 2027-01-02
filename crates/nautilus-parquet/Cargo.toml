@@ -1,0 +1,28 @@
+[package]
+name = "nautilus-parquet"
+description = "Reads and writes Parquet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+nautilus-expr.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "decode"
+harness = false

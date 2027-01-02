@@ -1,13 +1,21 @@
 .venv
 .git
+.claude
+.moonshot
 **/__pycache__
 *.pyc
 .mypy_cache
 .pytest_cache
 .ruff_cache
-.import_linter_cache
+.compose-out
+# The host's build of the engine: large, and the module is for another system but would be packed into the wheel.
+target
+src/nautilus/_native*.so
 benchmarks
 tests
 docs
+site
+# Terraform keeps its providers here, hundreds of MB that no image needs.
+infra
 *.md
 !README.md

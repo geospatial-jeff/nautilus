@@ -1,212 +1,110 @@
-"""The worker daemon: a long-lived process a coordinator dials to run one job at a time.
+"""The worker daemon of ``nautilus worker``: reads the settings, refuses what is unsafe, and hands the process to the
+engine.
 
-The remote replacement for a spawned worker. Across machines the coordinator cannot spawn a process or
-``mp.Queue`` to it, so a daemon is started independently (one per container) and the coordinator *connects*
-to its control port. It is the same data-plane slice a spawned worker runs
-(:func:`~nautilus.cluster.worker_main.run_worker_slice`), with the control messages crossing the
-:mod:`~nautilus.cluster.control_link` socket instead of queues.
-
-**Job-scoped state machine** (the control connection is per job):
-
-1. *Idle* — accept one coordinator connection. A second concurrent connection is refused, so only one job
-   runs at a time; a fresh connection after a job is the next job (the daemon stays up).
-2. *Running* — read a ``Launch``, run the slice on this event loop binding a fresh ephemeral data port,
-   reporting ``Register``/``Done``/``Failed`` back over the socket.
-3. A control drop or ``Abort`` *before* the job's ``Done`` means the coordinator is gone or aborting →
-   cancel the job, tear it down, return to *Idle*. A control close *after* ``Done`` is the normal job
-   boundary → return to *Idle*. Either way the daemon does not exit.
-
-**No-orphan guarantee.** Locally a coordinator SIGKILLs a wedged child; it cannot signal a non-child PID
-across a machine, so the daemon enforces it itself. asyncio cancellation is cooperative — it lands only at
-an ``await``, so an operator wedged in a non-yielding loop or a blocking C call never unwinds. When an
-abort cannot unwind within a grace window, an out-of-band watchdog hard-exits the daemon's own process;
-compose's restart policy brings a fresh one back. A normal job never trips it.
+The engine does all the work of a daemon. What must hold here: **nothing listens before the secret was checked.**
+:func:`run_daemon` asks :func:`~nautilus.security.require_secret_for_bind` for both of its addresses before it calls
+the engine.
 """
 
 from __future__ import annotations
 
-import asyncio
-import os
-import socket
-import ssl
+import ipaddress
+import signal
 import threading
 from collections.abc import Callable
-from contextlib import suppress
 from typing import Any
 
-from nautilus.cluster.control_link import Abort, ControlLinkError, Launch, encode, read_message
-from nautilus.cluster.worker_main import run_worker_slice
-from nautilus.security import (
-    AuthError,
-    authenticate_server,
-    cluster_secret,
-    require_secret_for_bind,
-    tls_from_env,
-)
-
-_ABORT_GRACE = (
-    10.0  # seconds an aborted job may take to unwind before the daemon hard-exits its process
-)
-
-# A coordinator that vanishes mid-protocol — or an unauthenticated peer that fails the handshake — shows
-# up as one of these on the control socket; either way, close it and stay up for the next job.
-_GONE = (asyncio.IncompleteReadError, ConnectionError, ControlLinkError, AuthError, OSError)
+from nautilus import _native
+from nautilus._dataset import _bytes
+from nautilus.security import cluster_secret, require_secret_for_bind, tls_from_env
 
 
-async def _run_job(
-    launch: Launch,
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    bind_host: str,
-    advertise_host: str,
-) -> None:
-    """Run one job's slice while watching the control connection for an abort. The slice writes its
-    terminal ``Done``/``Failed`` to the socket; a control drop or ``Abort`` before that cancels it.
-    """
-    loop = asyncio.get_running_loop()
-    abort = asyncio.Event()
-    address_book: asyncio.Future[Any] = loop.create_future()
-
-    async def control_reader() -> None:
-        # After Launch the coordinator sends exactly the address book, then stays silent until it aborts
-        # or closes. So: deliver the address book, then treat the next message (Abort) or EOF as an abort.
-        try:
-            book = await read_message(reader)
-            if not address_book.done():
-                address_book.set_result(book)
-            while True:
-                if isinstance(await read_message(reader), Abort):
-                    return
-        except _GONE:
-            return
-        finally:
-            abort.set()
-            if not address_book.done():
-                address_book.set_exception(
-                    ConnectionError("coordinator closed before sending the address book")
-                )
-
-    def send_event(message: Any) -> None:
-        writer.write(encode(message))
-
-    reader_task = loop.create_task(control_reader())
-    job_task = loop.create_task(
-        run_worker_slice(
-            launch.worker_id,
-            launch.plan_bytes,
-            launch.placement,
-            bind_host,
-            advertise_host,
-            launch.capacity,
-            launch.config,
-            send_event,
-            lambda: address_book,
-            node_host=advertise_host,  # tag telemetry rows worker-<id>@<host> so the report shows the container
-        )
-    )
-    abort_task = loop.create_task(abort.wait())
+def _is_non_routable(host: str) -> bool:
+    """Whether ``host`` names no specific machine (empty, whitespace, or unspecified IP)."""
+    if not host or host.strip() != host:
+        return True
     try:
-        await asyncio.wait({job_task, abort_task}, return_when=asyncio.FIRST_COMPLETED)
-        if job_task.done():
-            # The slice finished and wrote its terminal Done/Failed to the buffer; flush before closing.
-            with suppress(Exception):
-                await writer.drain()
-            return
-        # Abort fired first. Cancel the job; arm an out-of-band watchdog so a wedged execute() that the
-        # cancel cannot unwind still releases this process (the network replacement for SIGKILL).
-        watchdog = threading.Timer(_ABORT_GRACE, os._exit, args=(1,))
-        watchdog.daemon = True
-        watchdog.start()
-        job_task.cancel()
-        with suppress(BaseException):
-            await job_task
-        watchdog.cancel()
-    finally:
-        reader_task.cancel()
-        abort_task.cancel()
-        for task in (reader_task, abort_task):
-            with suppress(BaseException):
-                await task
+        return ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        return False
 
 
-async def _serve(
+def _on_sigterm(_signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
+def run_daemon(
     listen_host: str,
     listen_port: int,
     bind_host: str,
     advertise_host: str,
-    secret: bytes | None,
-    server_tls: ssl.SSLContext | None,
-    on_bound: Callable[[int], None] | None = None,
+    *,
+    data_port: int = 0,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    cache: int | str | None = None,
+    on_bound: Callable[[int], object] | None = None,
 ) -> None:
-    job_lock = asyncio.Lock()
+    """Start a blocking worker daemon serving one distributed run at a time until ``SIGINT`` or ``SIGTERM``.
 
-    async def _close(writer: asyncio.StreamWriter) -> None:
-        writer.close()
-        with suppress(Exception):
-            await writer.wait_closed()
+    Must be called on the main thread for signal handling. Reads ``NAUTILUS_CLUSTER_SECRET`` and optional
+    ``NAUTILUS_CLUSTER_TLS_*`` env vars once at startup.
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            # Authenticate before reading (and cloudpickle-loading) a Launch, so a stranger's bytes are
-            # never deserialized; and before taking the single job slot, so a peer that connects then
-            # stalls mid-handshake cannot hold the slot for the auth timeout (a pre-auth head-of-line DoS).
-            await authenticate_server(reader, writer, secret)
-        except _GONE:
-            await _close(writer)  # failed/stalled handshake: never touched the job slot
-            return
-        if job_lock.locked():
-            await _close(writer)  # one job at a time: refuse a second (authenticated) coordinator
-            return
-        async with job_lock:
-            try:
-                launch = await read_message(reader)
-                if isinstance(launch, Launch):
-                    await _run_job(launch, reader, writer, bind_host, advertise_host)
-            except _GONE:
-                pass  # coordinator vanished before launch — stay up for the next
-            finally:
-                writer.close()
-                with suppress(Exception):
-                    await writer.wait_closed()
+    Args:
+        listen_host: Control interface dialed by coordinators (non-loopback requires ``NAUTILUS_CLUSTER_SECRET``).
+        listen_port: Control port (``0`` assigns an ephemeral port).
+        bind_host: Interface for peer-to-peer merger data connections.
+        advertise_host: Routable hostname or IP advertised to peer workers.
+        data_port: Fixed peer-to-peer data port (``0`` assigns an ephemeral port).
+        threads: Compute threads for runs served by this worker (defaults to CPU count).
+        memory: Process memory budget in bytes or size string (defaults to 50% of host/cgroup RAM).
+        cache: Remote store cache budget retained across runs (defaults to 12.5% of ``memory``; ``0`` disables).
+        on_bound: Optional callback invoked once with the bound control port before serving.
 
-    # Bound the TLS handshake so a peer that connects and never negotiates cannot hold a slot (asyncio's
-    # default is 60s); only meaningful with ssl, so pass it only when TLS is on.
-    extra: dict[str, Any] = {"ssl_handshake_timeout": 10.0} if server_tls is not None else {}
-    server = await asyncio.start_server(handle, listen_host, listen_port, ssl=server_tls, **extra)
-    if on_bound is not None:  # report the chosen port (for listen_port=0) — used by tests
-        on_bound(server.sockets[0].getsockname()[1])
-    async with server:
-        await server.serve_forever()
-
-
-def run_daemon(listen_host: str, listen_port: int, bind_host: str, advertise_host: str) -> None:
-    """Run the daemon until killed, serving one job per coordinator connection and returning to idle
-    between jobs. ``listen_host``:``listen_port`` is the control port the coordinator dials; ``bind_host``
-    is the interface its data listener binds (``0.0.0.0`` in a container); ``advertise_host`` is the
-    routable host peers dial for its data edges (its service/DNS name).
-
-    Security (Stage 5): the shared secret (``NAUTILUS_CLUSTER_SECRET``) authenticates every coordinator and
-    every data-edge peer, and optional TLS (``NAUTILUS_CLUSTER_TLS_*``) encrypts them. Binding a
-    non-loopback interface — the container default — without a secret is refused, so an exposed daemon is
-    never unauthenticated."""
+    Raises:
+        nautilus.security.secret.SecretError: Missing, unreadable, or too-short cluster secret on non-loopback bind.
+        ValueError: Invalid TLS config, non-routable ``advertise_host``, or invalid port/size arguments.
+        OSError: Failed to bind a listener socket.
+    """
+    if not isinstance(data_port, int) or isinstance(data_port, bool) or not 0 <= data_port <= 65535:
+        raise ValueError(f"data_port: must be between 0 and 65535, got {data_port!r}")
     secret = cluster_secret()
-    require_secret_for_bind(
-        listen_host, secret
-    )  # fail-closed: no exposed control port without a secret
-    require_secret_for_bind(bind_host, secret)  # and no exposed data listener either
+    require_secret_for_bind(listen_host, secret)
+    require_secret_for_bind(bind_host, secret)
     tls = tls_from_env()
-    server_tls = tls[0] if tls else None
-    asyncio.run(_serve(listen_host, listen_port, bind_host, advertise_host, secret, server_tls))
+    if _is_non_routable(advertise_host):
+        raise ValueError(
+            f"worker advertised non-routable host {advertise_host!r}; "
+            "set a routable advertise host (its service/DNS name)"
+        )
+    limit, kept = _bytes(memory), _bytes(cache, "cache")
+    previous_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        installed_sigterm = True
+    try:
+        _native.serve(
+            listen_host,
+            listen_port,
+            bind_host,
+            advertise_host,
+            threads,
+            limit,
+            kept,
+            secret,
+            tls,
+            on_bound=on_bound,
+            data_port=data_port,
+        )
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def healthcheck(host: str, port: int, timeout: float = 2.0) -> bool:
-    """Return True if a daemon's control port accepts a TCP connection — the compose healthcheck probe.
-    Proves the accept loop is listening (and DNS resolves), not merely that the process exists."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    """Return ``True`` if a TCP connection to ``host:port`` succeeds within ``timeout`` seconds (no secret sent)."""
+    return _native.healthcheck(host, port, timeout)
 
 
-__all__ = ["run_daemon", "healthcheck"]
+__all__ = ["healthcheck", "run_daemon"]

@@ -1,10 +1,10 @@
-"""The telemetry BOUNDARY layer: aggregate per-instance snapshots into a versioned run report,
-serialize it for agents, and generate the self-describing reference.
+"""The telemetry report layer: aggregate per-instance snapshots into a versioned :class:`RunReport`
+and serialize it as JSON.
 
-This package reads across instances and is forbidden from the per-record data path by an import-linter
-contract — the data path only ever writes to a recorder; assembling a report is a job-boundary concern.
+Assembling a report is a concern of whoever asks for one. The engine only ever counts.
 """
 
+from nautilus.telemetry.report.meta import make_run_meta
 from nautilus.telemetry.report.report import (
     REPORT_SCHEMA_VERSION,
     CounterPoint,
@@ -16,13 +16,14 @@ from nautilus.telemetry.report.report import (
     OperatorNode,
     OperatorStats,
     OperatorSummary,
+    ProcessTimes,
     RunMeta,
     RunReport,
     RunSummary,
+    StageSummary,
     Topology,
     build_report,
 )
-from nautilus.telemetry.report.sink import BufferSink, NullSink, Sink
 
 __all__ = [
     "REPORT_SCHEMA_VERSION",
@@ -35,12 +36,12 @@ __all__ = [
     "OperatorNode",
     "OperatorStats",
     "OperatorSummary",
+    "ProcessTimes",
     "RunMeta",
     "RunReport",
     "RunSummary",
+    "StageSummary",
     "Topology",
     "build_report",
-    "Sink",
-    "NullSink",
-    "BufferSink",
+    "make_run_meta",
 ]

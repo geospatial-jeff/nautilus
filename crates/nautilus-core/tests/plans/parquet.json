@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "nodes": [
+    {"read_parquet": {"path": "input"}},
+    {"group_by": {"input": 0, "keys": ["key"], "aggregates": [
+      {"name": "total", "function": "sum", "value": {"column": "value"}},
+      {"name": "n", "function": "count", "value": {"column": "value"}}
+    ]}}
+  ],
+  "outputs": [{"input": 1, "sink": "collect"}]
+}

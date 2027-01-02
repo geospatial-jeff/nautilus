@@ -1,5 +1,5 @@
 site_name: Nautilus
-site_description: A decentralized, entirely-streaming parallel compute framework.
+site_description: Streaming Rust compute engine for chunked data with a Python API and built-in Parquet, Zarr v3, and GeoTIFF support.
 site_url: https://geospatial-jeff.github.io/nautilus/
 repo_url: https://github.com/geospatial-jeff/nautilus
 repo_name: geospatial-jeff/nautilus
@@ -8,7 +8,7 @@ docs_dir: docs
 theme:
   name: material
   custom_dir: overrides
-  favicon: nautilus-lockup.svg
+  favicon: favicon.svg
   font:
     text: Inter
     code: JetBrains Mono
@@ -43,22 +43,28 @@ theme:
     - toc.follow
 
 extra_css:
-  - stylesheets/extra.css?v=7
+  - stylesheets/extra.css?v=9
 
 nav:
   - Home: index.md
-  - Getting started: getting-started.md
-  - Examples: examples.md
-  - Dashboard: dashboard.md
-  - Deployment: deployment.md
-  - Concepts: design.md
+  - User guide:
+      - Quickstart: guide/quickstart.md
+      - Transformations & expressions: guide/expressions.md
+      - Aggregations & grouping: guide/aggregations.md
+      - Execution & telemetry: guide/execution.md
+  - Formats & I/O:
+      - formats/index.md
+      - Parquet: formats/parquet.md
+      - Zarr v3: formats/zarr.md
+      - GeoTIFF & COG: formats/geotiff.md
+  - Deploy:
+      - Distributed clusters: deploy/cluster.md
+      - Docker & Kubernetes: deploy/kubernetes.md
+  - Architecture: architecture.md
+  - Benchmarks: benchmarks.md
   - Reference:
-      - DSL: dsl-reference.md
-      - CLI: cli-reference.md
-      - Telemetry: telemetry-reference.md
-      - Glossary: glossary.md
-      - API: api.md
-  - Performance: performance.md
+      - Python API: reference/api.md
+      - CLI: reference/cli.md
 
 plugins:
   - search

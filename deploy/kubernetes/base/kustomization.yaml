@@ -1,7 +1,6 @@
-# Base: the persistent daemon cluster (namespace + headless service + StatefulSet). The coordinator that
-# actually runs a benchmark is a separate Job (../coordinator-job.yaml), applied after the daemons are
-# ready — the bench harness (../bench.py) does that. Deploy an overlay, never the base directly, so the
-# daemons get an intra- or cross-node placement.
+# Base: the namespace, the worker daemons (a headless Service and a StatefulSet) and the Job that calls them. Apply it,
+# or an overlay that says on which nodes the daemons run, to see that nautilus runs on the cluster; for your own
+# pipeline build on it from a kustomization of yours (see ../README.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -11,8 +10,23 @@ resources:
   - namespace.yaml
   - workers-service.yaml
   - workers-statefulset.yaml
+  - job.yaml
 
-# Point every pod at your image. Build + push this repo's Dockerfile, then either edit here or run
+configMapGenerator:
+  # The daemons that the Job calls, by the names that the Service gives their pods: `run` reads it in place of
+  # --daemons. Keep it in sync with `replicas` of the StatefulSet.
+  - name: roster
+    literals:
+      - NAUTILUS_DAEMONS=nautilus-worker-0.nautilus-workers:9000,nautilus-worker-1.nautilus-workers:9000,nautilus-worker-2.nautilus-workers:9000,nautilus-worker-3.nautilus-workers:9000
+  # Where the input of the smoke test is written, and its size. Here and not in the pods, because every pod writes a
+  # copy of its own, and a daemon whose copy differs from the Job's refuses the run.
+  - name: bench-input
+    literals:
+      - NAUTILUS_BENCH_DIR=/bench
+      - NAUTILUS_BENCH_ROWS=20000000
+      - NAUTILUS_BENCH_KEYS=10000
+
+# Point the pods at your image. Build + push this repo's Dockerfile, then either edit here or run
 #   kustomize edit set image nautilus=<acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag>
 images:
   - name: nautilus

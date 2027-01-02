@@ -1,11 +1,13 @@
 """The package version, in a leaf module of its own.
 
-This module imports nothing from ``nautilus``, so a boundary module like :mod:`nautilus.driver.meta` can
-read the version via ``from nautilus._version import __version__`` without the import graph recording an
-edge into ``nautilus``'s top-level ``__init__``. That ``__init__`` imports the DSL, which through its lazy
-``deploy`` terminal reaches ``nautilus.cluster`` — so a ``from nautilus import __version__`` in a data-path
-module would add ``… -> nautilus -> dsl -> cluster`` and break the "data path must not import the control
-plane" import-linter contract. Reading the version from this leaf keeps that contract held.
+This module imports nothing from ``nautilus``, so a module that ``nautilus``'s top-level ``__init__`` itself imports,
+such as the telemetry, can read the version without a circular import.
 """
 
-__version__ = "0.0.1"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("nautilus")
+except PackageNotFoundError:
+    # The sources are on the path without an installation, which is where the number would come from.
+    __version__ = "unknown"

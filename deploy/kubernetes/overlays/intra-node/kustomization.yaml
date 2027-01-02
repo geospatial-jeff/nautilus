@@ -1,4 +1,4 @@
-# Intra-node placement: all daemons on one labeled node, so the shuffle stays on-host (loopback).
+# Intra-node placement: all daemons on one labelled node, so that what they send each other stays on that machine.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

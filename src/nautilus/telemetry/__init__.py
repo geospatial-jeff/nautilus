@@ -1,49 +1,15 @@
-"""Nautilus telemetry — the data-path layer (model, catalog, recorder, registry).
+"""Nautilus telemetry — what a run records and how to read it.
 
-Importable by ``nautilus.runtime``/``nautilus.core``. The boundary layer that aggregates across
-instances and serializes reports lives in :mod:`nautilus.telemetry.report` and is forbidden from the
-data path by an import-linter contract. This package deliberately does NOT import the report layer, so
-pulling in telemetry on the hot path never drags in report assembly.
+Report aggregation lives in :mod:`nautilus.telemetry.report`. This package deliberately does NOT
+import it so ``import nautilus`` stays fast.
 """
 
-from nautilus.telemetry.catalog import (
-    EVENT_SPECS,
-    METRIC_SPECS,
-    EventSpec,
-    MetricKind,
-    MetricSpec,
-    Owner,
-    Reduction,
-    Stability,
-    Tier,
-)
-from nautilus.telemetry.recorder import (
-    DEFAULT_CONFIG,
-    NULL_RECORDER,
-    InstanceRecorder,
-    NullRecorder,
-    Recorder,
-    TelemetryConfig,
-    make_recorder,
-)
-from nautilus.telemetry.registry import RecorderRegistry
+from nautilus.telemetry.model import Tier
+from nautilus.telemetry.registry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
 
 __all__ = [
-    "METRIC_SPECS",
-    "EVENT_SPECS",
-    "MetricSpec",
-    "EventSpec",
-    "MetricKind",
-    "Owner",
-    "Reduction",
-    "Stability",
-    "Tier",
-    "Recorder",
-    "InstanceRecorder",
-    "NullRecorder",
-    "NULL_RECORDER",
-    "TelemetryConfig",
     "DEFAULT_CONFIG",
-    "make_recorder",
     "RecorderRegistry",
+    "TelemetryConfig",
+    "Tier",
 ]

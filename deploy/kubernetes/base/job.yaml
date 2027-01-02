@@ -1,0 +1,83 @@
+# One run of `nautilus`, which this pod divides among itself and the worker daemons: a count by key over 20 million rows
+# that the pipeline makes itself. A Job and not a Deployment, because a run ends; the daemons stay for the next one.
+# This pod commits every output (and writes local/Parquet/GeoTIFF outputs; workers write s3:// Zarr chunks directly).
+# Without the roster, and the init container that waits for its daemons, it does the whole run alone.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nautilus
+  labels:
+    app.kubernetes.io/name: nautilus
+spec:
+  # No second attempt: a run starts from the beginning, and a pipeline that the engine refuses is refused again.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nautilus
+    spec:
+      restartPolicy: Never
+      # As for the daemons: workers-statefulset.yaml has the reason.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+      initContainers:
+        # `run` gives a daemon half a minute to accept, and a daemon whose node still pulls the image needs longer. So
+        # the run starts only when every daemon of the roster accepts connections.
+        - name: wait-for-workers
+          image: nautilus:latest
+          command: ["sh", "-c"]
+          args:
+            - |
+              IFS=,
+              for daemon in $NAUTILUS_DAEMONS; do
+                until nautilus worker --healthcheck "$daemon"; do sleep 1; done
+              done
+          envFrom:
+            - configMapRef:
+                name: roster
+          # The same as the run's, so that the pod keeps guaranteed QoS and asks for no more than the run does.
+          resources:
+            requests:
+              cpu: "3"
+              memory: 4Gi
+            limits:
+              cpu: "3"
+              memory: 4Gi
+      containers:
+        - name: nautilus
+          image: nautilus:latest # override to your registry via the kustomization `images:` transformer
+          # --memory: set below limits.memory for predictable headroom (without --memory, Linux containers default to
+          # half of their cgroup limit). It limits this pod; each daemon has a limit of its own.
+          args: ["run", "compose_job:keyed", "--memory", "3GB", "--show", "summary"]
+          env:
+            # The same secret as the daemons have.
+            - name: NAUTILUS_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nautilus-cluster-secret
+                  key: secret
+          envFrom:
+            - configMapRef:
+                name: roster
+            # The pipeline writes its input when it is loaded, to the path and of the size that the daemons wrote
+            # theirs.
+            - configMapRef:
+                name: bench-input
+          volumeMounts:
+            - name: bench
+              mountPath: /bench
+          resources:
+            # Guaranteed QoS (requests == limits) so CPU throttling or eviction never skews a measurement. The engine
+            # starts one thread per whole CPU of limits.cpu.
+            requests:
+              cpu: "3"
+              memory: 4Gi
+            limits:
+              cpu: "3"
+              memory: 4Gi
+      volumes:
+        - name: bench
+          emptyDir: {}

@@ -1,94 +1,138 @@
-# Distributed shuffle benchmark on Kubernetes
+# Nautilus on Kubernetes
 
-Measure the keyed shuffle's throughput two ways and diff them: **intra-node** (all worker daemons on one
-host, so the shuffle crosses containers but stays on loopback) versus **cross-node** (one daemon per host,
-so the shuffle crosses the real pod-to-pod network). That difference is the **cross-node network penalty** —
-the cost a single-box `nautilus dashboard --workers` run cannot show, and the one a Rust port's transport
-has to answer to.
-
-## Why the same manifests test both
-
-`placement.py` maps each operator instance to a *worker daemon*, round-robin, and knows nothing about
-physical nodes. So whether two daemons share a host is decided entirely by the Kubernetes scheduler — which
-means intra vs cross is a one-line change in the overlay, not a code change:
-
-- **`overlays/cross-node`** — `podAntiAffinity` puts each daemon on its own node.
-- **`overlays/intra-node`** — a `nodeSelector` pins them all to one labeled node.
-
-The daemons themselves are identical to what `docker-compose.yml` runs (the integration-tested multi-node
-path): a headless Service gives each StatefulSet pod a stable DNS name the coordinator dials on the control
-port, while the shuffle's data edges use an **ephemeral pod-to-pod port** (each daemon advertises its pod
-IP), so only the control port needs a Service.
+Kustomize manifests for running distributed Nautilus jobs on Kubernetes: a headless `Service` + `StatefulSet` of
+long-lived worker daemons, and a coordinator `Job` that partitions work across itself and the workers, commits outputs,
+and exits. `base/` ships with a self-contained synthetic benchmark so you can verify the cluster before plugging in
+your own pipeline and data.
 
 ## Prerequisites
 
-1. **Build and push the image** (repo-root `Dockerfile` — one image runs both the daemon and coordinator):
+1. **Build and push the image** from the repository root `Dockerfile` matching your cluster node architecture
+   (add `--platform linux/amd64` when building on Apple Silicon for x86 nodes):
 
-   ```
+   ```bash
    docker build -t <acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag> .
    docker push  <acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag>
    ```
 
-2. **`kubectl`** pointed at the cluster.
+2. **`kubectl`** configured for your cluster.
 
-3. **The cluster secret** (every node authenticates with it):
+3. **Create the cluster secret** shared by workers and the coordinator:
 
-   ```
-   kubectl create namespace nautilus-bench
+   ```bash
+   kubectl apply -f deploy/kubernetes/base/namespace.yaml
    kubectl -n nautilus-bench create secret generic nautilus-cluster-secret \
      --from-literal=secret=$(openssl rand -hex 32)
    ```
 
-4. **Nodes.** Cross-node needs at least `--replicas` schedulable nodes (default 4). Intra-node needs one
-   node big enough for all daemons — label it, and use the same instance type as the cross-node nodes so the
-   only variable between the two runs is the shuffle's network path:
+4. **Node placement:**
+   - `overlays/cross-node` places each worker on its own node (requires at least 4 schedulable nodes for the default
+     4 replicas).
+   - `overlays/intra-node` schedules all workers onto one labeled node:
 
-   ```
-   kubectl label node <node-name> nautilus.dev/bench-node=intra-node
-   ```
+     ```bash
+     kubectl label node <node-name> nautilus.dev/bench-node=intra-node
+     ```
 
-## Run the comparison
+   - `base/` applies no placement constraints.
 
-```
-python deploy/kubernetes/bench.py --image <acct>.dkr.ecr.<region>.amazonaws.com/nautilus:<tag>
-```
+## Smoke test
 
-It deploys each placement, runs each benchmark across the daemons, and prints rows/s, transport MB, and
-credit-wait (flow-control stall) per `(placement, benchmark)`, plus the **cross-node penalty** in
-throughput. `transport MB` should be roughly equal across placements — the same data is shuffled either
-way; the throughput drop and the extra credit-wait cross-node are the network cost.
+Point `images:` in `deploy/kubernetes/base/kustomization.yaml` at your pushed image, then apply:
 
-Watch a run live with the dashboard (the per-instance flow view shows the all-to-all shuffle mesh and
-per-worker load):
-
-```
-kubectl -n nautilus-bench port-forward statefulset/nautilus-worker 8787 &   # or run the dashboard as a Job
-```
-
-## Manual smoke test (before the sweep)
-
-```
+```bash
 kubectl apply -k deploy/kubernetes/overlays/cross-node
 kubectl -n nautilus-bench rollout status statefulset/nautilus-worker
-kubectl apply -f deploy/kubernetes/coordinator-job.yaml   # set its image first
-kubectl -n nautilus-bench logs -f job/nautilus-coordinator
+kubectl -n nautilus-bench logs -f job/nautilus
 ```
+
+The Job waits until every worker's control port accepts connections, runs the synthetic benchmark, and prints the
+telemetry summary.
+
+## Running your own pipeline
+
+Write a `module:function` pipeline target (see the
+[CLI reference](https://geospatial-jeff.github.io/nautilus/reference/cli/#target-syntax)) and reference one of
+the overlays from your own `kustomization.yaml`, mounting the Python module into `/app` on the Job and any shared
+storage into both the Job and workers at the same path:
+
+```yaml
+# my-job/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nautilus-bench
+resources:
+  - ../deploy/kubernetes/overlays/cross-node
+configMapGenerator:
+  - name: pipeline
+    files: [jobs.py]
+patches:
+  - patch: |
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: nautilus
+      spec:
+        template:
+          spec:
+            containers:
+              - name: nautilus
+                args: ["run", "jobs:write", "--memory", "3GB", "--save", "/data/report.json"]
+                volumeMounts:
+                  - { name: pipeline, mountPath: /app }
+                  - { name: data, mountPath: /data }
+            volumes:
+              - name: pipeline
+                configMap: { name: pipeline }
+              - name: data
+                persistentVolumeClaim: { claimName: my-data }
+  - patch: |
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: nautilus-worker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                volumeMounts:
+                  - { name: data, mountPath: /data }
+            volumes:
+              - name: data
+                persistentVolumeClaim: { claimName: my-data }
+```
+
+Storage notes:
+
+- **S3 / HTTP inputs and outputs:** No PVC is needed. Attach an IAM role (IRSA or EKS Pod Identity) to the Job and
+  worker service accounts, or inject `AWS_*` env vars from a Kubernetes `Secret` (see
+  [Storage & credentials](https://geospatial-jeff.github.io/nautilus/formats/#storage-and-credentials)). For `s3://`
+  Zarr v3 outputs, workers upload finished chunks directly to S3 in parallel while the Job commits metadata last.
+- **Filesystem inputs:** Mount a `ReadWriteMany` PVC at the identical path on both the Job and workers. Local outputs
+  are written on the Job pod.
+- **Custom Python packages:** Only the Job executes user Python; workers receive compiled JSON plans and need only the
+  same Nautilus version. If your pipeline imports extra Python packages, build a thin Job image `FROM` the base
+  Nautilus image.
+- **Re-running:** Delete the completed Job (`kubectl -n nautilus-bench delete job nautilus`) and remove prior outputs
+  before re-applying (Nautilus never overwrites existing outputs). Workers stay running across jobs.
 
 ## Tuning
 
-| knob | flag | note |
+| Setting | Where | Notes |
 |---|---|---|
-| daemon / node count | `--replicas` | cross-node needs this many nodes |
-| operator parallelism | `--parallelism` | defaults to `--replicas` (one instance per daemon) |
-| workload size | `--rows` / `--batch` / `--keys` | bigger `--rows` = longer, steadier shuffle |
-| which benchmarks | `--benches` | `bench-keyed` (keyed shuffle) · `bench-chain` (256-byte payload → real wire bytes) |
-
-The daemon pods request **3 cpu / 4Gi as guaranteed QoS** (`requests == limits`) so throttling or eviction
-never skews a number — tune these in `base/workers-statefulset.yaml` to your instance type (the intra-node
-node must fit `replicas ×` that).
+| Worker count | `replicas` on the `StatefulSet` + `NAUTILUS_DAEMONS` in `base/kustomization.yaml` | Splits are partitioned across all pods proportionally to thread count |
+| Placement | Overlay (`cross-node` vs `intra-node`) | Separate nodes for real network scaling; single node to isolate network cost |
+| Threads | `limits.cpu` per pod | Defaults to 1 thread per whole allocated CPU |
+| Memory | `--memory` and `limits.memory` | Defaults to 50% of cgroup limit when unset; set `--memory` ~25% below `limits.memory` for headroom against `OOMKilled` |
+| Peer data port | `--data-port` on workers | `0` = ephemeral port; set a fixed port (e.g. `9001`) for `NetworkPolicy` rules |
+| Remote cache | `--cache` on workers | Portion of `--memory` retained across runs for S3/HTTP reads (default 12.5%) |
+| Smoke test size | `NAUTILUS_BENCH_ROWS` / `NAUTILUS_BENCH_KEYS` in `base/kustomization.yaml` | Increase for longer steady-state runs |
 
 ## Security
 
-Every node authenticates with `NAUTILUS_CLUSTER_SECRET`; for an untrusted network add
-`NAUTILUS_CLUSTER_TLS_CERT` / `_KEY` / `_CA` env to encrypt the wire (mutual TLS) — see the `nautilus
-worker` daemon docstring.
+Workers require `NAUTILUS_CLUSTER_SECRET` whenever listening on non-loopback interfaces. On shared or untrusted
+networks, also mount mutual-TLS certificates and set `NAUTILUS_CLUSTER_TLS_CERT`, `NAUTILUS_CLUSTER_TLS_KEY`, and
+`NAUTILUS_CLUSTER_TLS_CA` on both the Job and workers (see
+[Distributed clusters — Security](https://geospatial-jeff.github.io/nautilus/deploy/cluster/#security)). Keep the worker Service
+cluster-internal and restrict pod-to-pod traffic with a `NetworkPolicy` targeting `--listen` and `--data-port`.

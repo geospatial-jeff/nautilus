@@ -1,0 +1,32 @@
+read red, nir
+0: item 0, blocks [0, 1], 4 reads, 10485760 bytes sent on
+1: item 2, blocks [0, 1], 4 reads, 10485760 bytes sent on
+2: item 0, blocks [2, 3], 4 reads, 10485760 bytes sent on
+3: item 2, blocks [2, 3], 4 reads, 10485760 bytes sent on
+4: item 1, blocks [0, 1], 4 reads, 10485760 bytes sent on
+5: item 3, blocks [0, 1], 4 reads, 10485760 bytes sent on
+6: item 4, blocks [0, 1], 4 reads, 10485760 bytes sent on
+7: item 1, blocks [2, 3], 4 reads, 10485760 bytes sent on
+8: item 3, blocks [2, 3], 4 reads, 10485760 bytes sent on
+9: item 4, blocks [2, 3], 4 reads, 10485760 bytes sent on
+monthly.zarr
+  column {"binary":{"op":"divide","left":{"binary":{"op":"subtract","left":{"cast":{"value":{"column":"nir"},"to":"float32"}},"right":{"cast":{"value":{"column":"red"},"to":"float32"}}}},"right":{"binary":{"op":"add","left":{"cast":{"value":{"column":"nir"},"to":"float32"}},"right":{"cast":{"value":{"column":"red"},"to":"float32"}}}}}}
+  group of each item [0, 1, 0, 1, 1]
+  key month = 2023-05, 2023-06
+  key y = place along dimension 0
+  key x = place along dimension 1
+  ndvi_max = Max of Some(0) as float32
+  observations = Count of Some(0) as uint16
+  held by the owner of block 0, closes at [2, 7]
+  held by the owner of block 1, closes at [2, 7]
+  held by the owner of block 2, closes at [4, 10]
+  held by the owner of block 3, closes at [4, 10]
+field_week.parquet
+  column {"binary":{"op":"divide","left":{"binary":{"op":"subtract","left":{"cast":{"value":{"column":"nir"},"to":"float32"}},"right":{"cast":{"value":{"column":"red"},"to":"float32"}}}},"right":{"binary":{"op":"add","left":{"cast":{"value":{"column":"nir"},"to":"float32"}},"right":{"cast":{"value":{"column":"red"},"to":"float32"}}}}}}
+  group of each item [0, 1, 1, 1, 2]
+  key iso_year = 2023, 2023, 2023
+  key iso_week = 21, 22, 23
+  key field_id = Labels([2048, 2048], 14336 runs, 106 groups)
+  mean_ndvi = Mean of Some(0) as float64
+  pixels = Count of Some(0) as int64
+  held by the scan, closes at [3, 9, 10]

@@ -1,112 +1,243 @@
-"""build_report aggregates snapshots into a versioned report; JSON is well-formed; the structural
-digest is stable and ignores timing."""
+"""build_report aggregates a snapshot into a versioned report; JSON is well-formed and stable; the query
+helpers divide by nothing that can be zero."""
 
 import json
+import pickle
+from typing import Any
 
 import pytest
 
-import nautilus
-from nautilus.core.time import TestClock
-from nautilus.telemetry.recorder import InstanceRecorder, TelemetryConfig
-from nautilus.telemetry.report import REPORT_SCHEMA_VERSION, RunMeta, build_report
+import nautilus as nt
+from nautilus.telemetry.model import (
+    EventRecord,
+    HistogramData,
+    InstanceSnapshot,
+    Snapshot,
+    read_snapshot,
+)
+from nautilus.telemetry.report import (
+    REPORT_SCHEMA_VERSION,
+    RunReport,
+    build_report,
+    make_run_meta,
+)
 
 
-def _meta(run_id="run-0", wall=100):
-    return RunMeta(
-        run_id=run_id,
-        started_at_micros=0,
-        ended_at_micros=wall,
-        wall_micros=wall,
-        clock_kind="TestClock",
-        nautilus_version=nautilus.__version__,
-        python_version="3.12",
-        config_digest="deadbeef",
-        capacity=16,
+def stage(operator_id: str, kind: str, subtask_index: int = 0, **counters: int) -> InstanceSnapshot:
+    named = {(name.replace("__", "."), ()): value for name, value in counters.items()}
+    return InstanceSnapshot(
+        operator_id, operator_id.capitalize(), kind, subtask_index, "local", named
     )
 
 
-def _two_op_snapshots(wall_in_step=999):
-    src = InstanceRecorder(
-        operator_id="op0",
-        op_class="Tokenize",
-        kind="one_input",
-        config=TelemetryConfig(clock=TestClock(0)),
+def depth(src: str, dst: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+    return "edge.queue_depth", (("edge_dst", dst), ("edge_src", src))
+
+
+def snapshot(wall_micros: int = 100, **more: Any) -> Snapshot:
+    """A job whose scan has two instances, half done."""
+    run = InstanceSnapshot(
+        "run",
+        "Run",
+        "run",
+        0,
+        "local",
+        counters={("run.splits_done", ()): 2, ("memory.wait_micros", ()): 7},
+        gauges={
+            ("run.splits_total", ()): (4, 4, 4),
+            depth("scan", "state"): (0, 0, 9),
+            depth("reader", "scan"): (1, 0, 3),
+        },
     )
-    src.incr("operator.rows_in", 10, operator_id="op0", subtask_index=0)
-    src.incr("operator.rows_out", 25, operator_id="op0", subtask_index=0)
-    src.incr("runtime.step_micros", wall_in_step, operator_id="op0", subtask_index=0)
-
-    snk = InstanceRecorder(
-        operator_id="op1",
-        op_class="KeyedCount",
-        kind="one_input",
-        config=TelemetryConfig(clock=TestClock(0)),
+    written = {("output.rows_written", (("output", "0"),)): 30}
+    instances = (
+        stage("scan", "source", 0, operator__rows_in=10, runtime__step_micros=60),
+        stage("scan", "source", 1, operator__rows_in=25, runtime__step_micros=80),
+        stage("state", "one_input", 0, operator__rows_in=6, operator__batches_in=2),
+        InstanceSnapshot("sink", "Write", "sink", 0, "local", counters=written),
+        run,
+        stage("store", "store", io__requests=5),
     )
-    snk.incr("operator.rows_in", 25, operator_id="op1", subtask_index=0)
-    snk.incr("operator.rows_out", 5, operator_id="op1", subtask_index=0)
-    snk.set_gauge("eos.expected", 2**62, operator_id="op1")
-    return [src.snapshot(), snk.snapshot()]
+    given = {"status": "running", "instances": instances, "outputs": ("collect",)} | more
+    return Snapshot(started_at_micros=1_000, wall_micros=wall_micros, threads=2, **given)
 
 
-def test_build_report_and_json():
-    report = build_report(_two_op_snapshots(), meta=_meta())
-    assert report.schema_version == REPORT_SCHEMA_VERSION == 3
-    assert report.summary.total_rows_in == 35
-    assert report.summary.total_rows_out == 30
-    doc = json.loads(report.to_json())
-    assert doc["schema_version"] == 3
-    assert doc["catalog_version"] == 1
-    assert doc["events_dropped"] == 0
-    assert {o["operator_id"] for o in doc["operators"]} == {"op0", "op1"}
-    # the report embeds the catalog slice for metrics that appear
-    metric_names = {m["name"] for m in doc["catalog"]["metrics"]}
-    assert "operator.rows_in" in metric_names
-
-
-def test_structural_digest_ignores_timing():
-    # Same structural facts, different wall-clock step time -> identical digest.
-    a = build_report(_two_op_snapshots(wall_in_step=10), meta=_meta(run_id="a", wall=10))
-    b = build_report(_two_op_snapshots(wall_in_step=99999), meta=_meta(run_id="b", wall=99999))
-    assert a.structural_digest() == b.structural_digest()
-
-
-def test_structural_digest_changes_with_structure():
-    base = build_report(_two_op_snapshots(), meta=_meta())
-    other = InstanceRecorder(
-        operator_id="op0",
-        op_class="Tokenize",
-        kind="one_input",
-        config=TelemetryConfig(clock=TestClock(0)),
+def report(run_id: str | None = "run-0", **more: Any) -> RunReport:
+    taken = snapshot(**more)
+    return build_report(
+        taken, meta=make_run_meta(taken, run_id=run_id, config_digest="0123456789abcdef")
     )
-    other.incr("operator.rows_in", 11, operator_id="op0", subtask_index=0)  # different count
-    changed = build_report([other.snapshot()], meta=_meta())
-    assert base.structural_digest() != changed.structural_digest()
 
 
-def test_events_dropped_is_surfaced_in_report():
-    rec = InstanceRecorder(
-        operator_id="op0",
-        op_class="Tokenize",
-        kind="one_input",
-        config=TelemetryConfig(clock=TestClock(0), event_log_capacity=2),
-    )
-    for _ in range(5):  # 5 events into a 2-slot log -> 3 dropped
-        rec.event(
-            "operator.lifecycle.open",
-            operator_id="op0",
-            op_class="Tokenize",
-            source_location="m:C",
-            num_inputs=1,
-        )
-    snap = rec.snapshot()
-    assert snap.events_dropped == 3
-    report = build_report([snap], meta=_meta())
-    assert report.events_dropped == 3
-    assert json.loads(report.to_json())["events_dropped"] == 3
+def test_build_report_and_json() -> None:
+    found = report()
+    assert found.schema_version == REPORT_SCHEMA_VERSION == 5
+    assert found.summary.total_rows_in == 35, "cells of the input, not the rows of every stage"
+    assert found.summary.total_rows_out == 30
+    assert (found.summary.splits_done, found.summary.splits_total) == (2, 4)
+    doc = json.loads(found.to_json())
+    assert doc == found.to_dict()
+    assert doc["schema_version"] == 5
+    assert doc["status"] == "running" and doc["events_dropped"] == 0
+    assert doc["nautilus_version"] == nt.__version__
+    assert doc["meta"]["ended_at_micros"] == 1_100
+    assert {o["operator_id"] for o in doc["operators"]} == {
+        "scan",
+        "state",
+        "sink",
+        "run",
+        "store",
+    }
 
 
-def test_ranked_by_rejects_unknown_axis():
-    report = build_report(_two_op_snapshots(), meta=_meta())
-    assert report.by_self_time()  # a valid axis works
+def test_stages_are_summed_in_the_order_of_the_data() -> None:
+    found = report()
+    assert [s.operator_id for s in found.summary.per_stage] == ["scan", "state", "sink"]
+    scan = found.summary.per_stage[0]
+    assert (scan.num_subtasks, scan.rows_in_total) == (2, 35)
+    assert (scan.busy_micros_total, scan.busiest_micros) == (140, 80)
+    assert {s.operator_id for s in found.summary.per_operator} == {"scan", "state", "sink"}
+
+
+def test_topology_edges_resolve_to_nodes() -> None:
+    topology = report().topology
+    assert topology is not None
+    assert [(n.operator_id, n.num_subtasks) for n in topology.nodes] == [
+        ("scan", 2),
+        ("state", 1),
+        ("sink", 1),
+    ]
+    node_ids = {n.operator_id for n in topology.nodes}
+    for e in topology.edges:
+        assert e.src_operator_id in node_ids and e.dst_operator_id in node_ids
+
+
+def test_deepest_queue_picks_max_depth_edge() -> None:
+    found = report()
+    assert [(e.src_operator_id, e.dst_operator_id) for e in found.edges] == [
+        ("reader", "scan"),
+        ("scan", "state"),
+    ]
+    edge = found.edge("scan", "state")
+    assert edge is not None and (edge.batches_received_total, edge.rows_received_total) == (2, 6)
+    assert found.summary.deepest_queue == ("scan->state", 9)
+    assert report(instances=()).summary.deepest_queue is None
+
+
+def test_totals_and_peaks_by_the_name_of_the_metric() -> None:
+    found = report()
+    assert found.total("operator.rows_in") == 41 and found.total("io.requests") == 5
+    assert found.total("io.requests_repeated") == 0
+    assert found.peak("edge.queue_depth") == 9 and found.peak("memory.paid_bytes") is None
+
+
+def test_ranked_by_rejects_unknown_axis() -> None:
+    assert [s.subtask_index for s in report().by_self_time()][:2] == [1, 0]
     with pytest.raises(KeyError):
-        report.ranked_by("busy_micros")  # not a real OperatorSummary field
+        report().ranked_by("busy_micros")
+
+
+def test_progress_and_ratios() -> None:
+    assert report().progress() == 0.5
+    assert report(status="completed").progress() == 1.0
+    assert report(instances=(), status="waiting").progress() == 0.0
+    assert report().throughput_rows_per_sec() == pytest.approx(350_000)
+
+
+def test_zero_wall_throughput_is_zero_not_nan() -> None:
+    found = report(wall_micros=0)
+    assert found.throughput_rows_per_sec() == 0.0
+
+
+def _error_event(seq: int, at_micros: int, **fields: object) -> EventRecord:
+    return EventRecord(seq, at_micros, "scan", "operator.error", tuple(sorted(fields.items())))
+
+
+def test_errors_are_sorted_and_missing_optionals_become_none() -> None:
+    late = _error_event(
+        0,
+        500,
+        operator_id="scan",
+        op_class="Scan",
+        subtask_index=3,
+        phase="process",
+        exc_type="ValueError",
+        message="boom late",
+        batch_rows=7,
+        split=11,
+    )
+    early = _error_event(1, 100, operator_id="run", phase="plan", exc_type="OSError", message="m")
+    first, second = report(events=(late, early), status="failed").errors
+    assert (first.at_micros, first.exc_type, first.operator_id) == (100, "OSError", "run")
+    assert first.batch_rows is None and first.split is None and first.subtask_index is None
+    assert (second.subtask_index, second.batch_rows, second.split) == (3, 7, 11)
+    assert (first.node, second.node) == ("local", "local")
+
+
+def test_events_dropped_is_surfaced_in_report() -> None:
+    found = report(events_dropped=3)
+    assert found.events_dropped == 3
+    assert json.loads(found.to_json())["events_dropped"] == 3
+
+
+def test_report_json_is_byte_identical_and_its_keys_are_sorted() -> None:
+    text = report().to_json()
+    assert text == report().to_json()
+    assert json.dumps(json.loads(text), sort_keys=True) == text
+
+
+def test_run_id_defaults_to_the_time_of_the_start() -> None:
+    assert report(run_id=None).run_id == "run-1000"
+
+
+def test_a_snapshot_is_read_from_the_plain_dict_of_the_engine() -> None:
+    histogram = {"boundaries": (1, 2), "buckets": (0, 1, 0), "count": 1, "sum": 2, "min": 2, "max": 2}  # fmt: skip
+    raw = {
+        "status": "completed",
+        "started_at_micros": 5,
+        "wall_micros": 9,
+        "threads": 1,
+        "cores": 8,
+        "memory_limit_bytes": 100,
+        "outputs": ["collect"],
+        "plan": "read x",
+        "instances": [
+            {
+                "operator_id": "scan",
+                "op_class": "Scan",
+                "kind": "source",
+                "subtask_index": 0,
+                "node": "local",
+                "counters": {("operator.rows_in", ()): 2},
+                "gauges": {("state.bytes", ()): (1, 0, 4)},
+                "histograms": {("operator.batch_rows", ()): histogram},
+            }
+        ],
+        "events": [
+            {
+                "seq": 0,
+                "at_micros": 6,
+                "operator_id": "run",
+                "name": "run.planned",
+                "fields": {"splits": 1, "bytes": 2},
+            }
+        ],
+        "events_dropped": 0,
+    }
+    taken = read_snapshot(raw)
+    (scan,) = taken.instances
+    assert scan.histograms[("operator.batch_rows", ())] == HistogramData((1, 2), (0, 1, 0), 1, 2, 2, 2)  # fmt: skip
+    assert taken.events[0].fields == (("bytes", 2), ("splits", 1))
+    assert taken.events[0].node == "local"
+    assert pickle.loads(pickle.dumps(taken)) == taken
+
+
+def test_the_process_of_an_event_is_no_field_of_it() -> None:
+    finished = {"seq": 4, "at_micros": 6, "operator_id": "run", "name": "split.finished"}
+    raw = {
+        "outputs": [],
+        "instances": [],
+        "events": [finished | {"node": "worker-1@b", "fields": {"split": 1}}],
+    }
+    (event,) = read_snapshot(raw).events
+    assert (event.node, event.fields) == ("worker-1@b", (("split", 1),))

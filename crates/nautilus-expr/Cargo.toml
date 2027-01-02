@@ -1,0 +1,22 @@
+[package]
+name = "nautilus-expr"
+description = "Compiles expressions to kernels and runs them over strips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "ndvi"
+harness = false

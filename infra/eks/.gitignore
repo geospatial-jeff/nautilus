@@ -1,0 +1,10 @@
+.terraform/
+# .terraform.lock.hcl is committed: it pins the provider.
+*.tfstate
+*.tfstate.*
+# Names the account's profile.
+terraform.tfvars
+# What `make ship` and `make test` write.
+.image
+.image-baselines
+results/

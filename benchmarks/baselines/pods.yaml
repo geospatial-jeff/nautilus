@@ -1,0 +1,202 @@
+# Kubernetes IaC for open-source baseline benchmarks in namespace `dask-tests`.
+#
+# Worker pods match Nautilus's benchmark pods 1:1 (1 CPU, 2 GiB RAM, 1500 MB engine memory cap,
+# anti-affinity placing one worker per c7i-flex.large node). Scheduler and runner pods stay lightweight
+# so up to 16 workers fit cleanly on a 16-node cluster.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: dask-scheduler
+spec:
+  selector:
+    app.kubernetes.io/name: dask-tests
+    app.kubernetes.io/component: scheduler
+  ports:
+    - name: tcp-comm
+      port: 8786
+      targetPort: 8786
+    - name: dashboard
+      port: 8787
+      targetPort: 8787
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dask-scheduler
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dask-tests
+      app.kubernetes.io/component: scheduler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dask-tests
+        app.kubernetes.io/component: scheduler
+    spec:
+      terminationGracePeriodSeconds: 5
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+      containers:
+        - name: scheduler
+          image: nautilus:baselines
+          imagePullPolicy: IfNotPresent
+          command: ["dask", "scheduler", "--port", "8786", "--dashboard-address", ":8787"]
+          ports:
+            - name: tcp-comm
+              containerPort: 8786
+            - name: dashboard
+              containerPort: 8787
+          readinessProbe:
+            tcpSocket:
+              port: 8786
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 512Mi
+            limits:
+              cpu: "500m"
+              memory: 1Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dask-worker
+spec:
+  serviceName: dask-scheduler
+  replicas: 4
+  podManagementPolicy: Parallel
+  updateStrategy:
+    rollingUpdate:
+      maxUnavailable: 100%
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dask-tests
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dask-tests
+        app.kubernetes.io/component: worker
+    spec:
+      terminationGracePeriodSeconds: 5
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: dask-tests
+                    app.kubernetes.io/component: worker
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: worker
+          image: nautilus:baselines
+          imagePullPolicy: IfNotPresent
+          command:
+            - dask
+            - worker
+            - tcp://dask-scheduler:8786
+            - --nworkers
+            - "1"
+            - --nthreads
+            - "1"
+            - --memory-limit
+            - "1500MB"
+            - --local-directory
+            - /tmp/dask-scratch
+            - --no-dashboard
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: DASK_DISTRIBUTED__WORKER__MEMORY__TARGET
+              value: "0.60"
+            - name: DASK_DISTRIBUTED__WORKER__MEMORY__SPILL
+              value: "0.70"
+            - name: DASK_DISTRIBUTED__WORKER__MEMORY__PAUSE
+              value: "0.80"
+            - name: DASK_DISTRIBUTED__WORKER__MEMORY__TERMINATE
+              value: "0.95"
+          volumeMounts:
+            - name: scratch
+              mountPath: /tmp/dask-scratch
+          resources:
+            # Identical to Nautilus worker pods: 1 CPU, 2 GiB RAM.
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+      volumes:
+        - name: scratch
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dask-tests
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dask-tests
+        app.kubernetes.io/component: runner
+    spec:
+      terminationGracePeriodSeconds: 2
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+      containers:
+        - name: runner
+          image: nautilus:baselines
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: POLARS_MAX_THREADS
+              value: "1"
+          volumeMounts:
+            - name: scratch
+              mountPath: /tmp/bench-scratch
+          resources:
+            # Single-node baselines run here with dask-worker scaled to 0; limits match Nautilus's 1-pod spec (1 CPU, 2 GiB).
+            requests:
+              cpu: "250m"
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+      volumes:
+        - name: scratch
+          emptyDir: {}

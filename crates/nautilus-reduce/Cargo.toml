@@ -1,0 +1,19 @@
+[package]
+name = "nautilus-reduce"
+description = "The state layouts of group_by"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+arrow.workspace = true
+
+[[bench]]
+name = "against_probe"
+harness = false

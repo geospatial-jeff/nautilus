@@ -1,0 +1,25 @@
+[package]
+name = "nautilus-py"
+description = "The Python binding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nautilus-core.workspace = true
+nautilus-engine.workspace = true
+nautilus-runtime.workspace = true
+arrow.workspace = true
+pyo3.workspace = true
+pyo3-arrow.workspace = true
+tracing-subscriber.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+doc = false

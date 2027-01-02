@@ -1,189 +1,158 @@
-# Nautilus — Implementation Plan
+# Nautilus: implementation plan
 
-What's built and what's next; each stage lands with a demo and property/fuzz tests. See `DESIGN.md`
-for the architecture and rationale.
+What is built and what is next. `DESIGN.md` explains why the engine is structured the way it is.
 
-## Engine stages
+## Where this stands
 
-### Stage 0 — Semantics core, single process · **Done**
+The native engine runs bounded array and table pipelines over Parquet, Zarr v3, and GeoTIFF from Python, on one
+machine or across worker daemons, inside a hard memory limit with no Python on the data path.
 
-The frame model and operator contracts run in one process over in-memory channels, with deterministic
-behavior demonstrated by word-count and keyed aggregation that flushes at end of stream.
+**Built and verified:**
 
-### Stage 0.5 — Tensor columns · **Done**
+- **Core engine (`crates/`):** planner and `explain`, byte-budgeted streaming runtime, expression compiler, dense and
+  keyed reductions, local/HTTP/S3 store with range coalescing and hedged DNS, native blob-store-first S3 writers
+  (Parquet streaming multipart upload + single-PUT fast path, Zarr v3 direct parallel worker-to-S3 chunk writes with
+  inline `consolidated_metadata` and `.nautilus-writing` killed-run recovery), peer header cache, mutual-TLS /
+  shared-secret cluster transport, and multi-process execution (`nautilus worker` + `daemons=`).
+- **Python package (`src/nautilus/`):** lazy `Dataset` DSL (`read_parquet`, `read_zarr`, `read_geotiff`, `filter`,
+  `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `write_geotiff`,
+  `collect`, `run`, `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI
+  (`worker`, `run`, `explain`, `version`) with `pyarrow` as the only runtime dependency.
+- **Verification (2027-01-02):** 314 Rust workspace tests, 402 Python tests (including runnable docs and structured
+  CLI logging), all 4 GitHub Actions workflows green (`CI`, `wheels` on macOS/Linux x86-64/ARM64, `Docs`, `compose`),
+  and 1→2→4→8→16 pod EKS scaling sweeps across 16 dedicated `c7i-flex.large` nodes (zero diffs, zero S3 retries,
+  verified cgroup `memory.max` detection, sparse peer mesh, sparse `State::slots` wire compaction, and typed flat
+  `u64`/`u128`/arena `HashFold` achieving 18.31s → 1.52s on 239M-row `trips-od-matrix` and 2.06s → 0.41s on
+  `network-traffic`).
 
-Multidimensional imagery and 1-D embeddings ride as Arrow `fixed_shape_tensor` columns, with numpy conversion
-helpers and no changes to the core.
+**Ready to merge `moonshot-native` to `main`.**
 
-### Stage 1 — Credit backpressure across a process boundary · **Done**
+---
 
-A `SocketChannel` carries framed Arrow-IPC over TCP, gating data frames with a credit window while
-control frames stay credit-exempt; a fast producer stalls with bounded memory, and graceful shutdown
-loses no in-flight data. It is the cross-process edge a cluster uses between nodes (Stage 2 dials it
-through the `Connector`); on its own it does not yet exercise operator parallelism or the keyed shuffle.
+## Phase 1: Cloud-native outputs and direct worker writes *(S3 complete)*
 
-### Stage 1.5 — Parallel topology and the keyed shuffle · **Done**
+1. **Write Zarr and Parquet directly to S3** *(done)*: native `BlobWriter` + `BlobUpload` contract in `nautilus-core`
+   with S3 implementation in `nautilus-store` (streaming 8 MiB multipart upload + single-PUT fast path for Parquet,
+   concurrent `put_batch` + inline Zarr v3 `consolidated_metadata` + `.nautilus-writing` marker for Zarr), with local
+   paths as a secondary backend.
+2. **Parallel worker-to-S3 writes** *(done)*: for `s3://` Zarr outputs, every worker's `RemoteEncode` writes finished
+   chunks directly to the bucket, releases its memory lease immediately, and sends only a zero-body `Encoded::Written`
+   receipt back to process 0; process 0 commits array metadata and root `zarr.json` last.
+3. **Additional object stores (`gs://`)** *(optional follow-up)*: add GCS over the same `BlobWriter` / `Store`
+   interface when needed.
 
-An operator runs as multiple instances, each owning a key range, with the keyed shuffle (`HashPartitioner`,
-generalized to `KeyGroupPartitioner` in Stage 2) routing each batch to the owning instance and `Mailbox`
-fan-in conserving rows. The per-instance report groups by `(operator_id, subtask_index, node)`. Stage 2
-subsumed the original single-process channel mesh into the compiler and executor, and `nautilus run
---parallelism`/`--workers` drives parallelism from the CLI; Stage 3 made the fluent `Stream` DSL
-(`.run(parallelism=, workers=)`) the way to express it.
+---
 
-### Stage 2 — Compile, deploy, decentralized control plane · **Done**
+## Phase 2: Core query completeness *(complete)*
 
-A `LogicalGraph` (`nautilus.api`) compiles to a serializable `PhysicalPlan` (`nautilus.compile`) and runs
-through a per-worker executor over an injected `Connector` (`nautilus.runtime`), single-process or across
-many worker processes via a coordinator — placement, two-phase bootstrap, launcher, key-group partitioning,
-and symmetric EOS-draining teardown (`nautilus.cluster.deploy`). Co-located edges stay in-process; only a
-true shuffle crosses workers, over the Stage 1 `SocketChannel` reached by a node address. `nautilus run
---workers/--parallelism` drives it; telemetry aggregates at the coordinator with per-worker attribution.
+Lift the expression and grouping restrictions that block common real-world pipelines on Parquet, Zarr, and GeoTIFF.
 
-### Stage 3 — Full DSL, two-input join, Arrow hot path · **Done**
+1. **Ungrouped outputs & global aggregations** *(done)*: `filter`/`select`/`with_column`/`drop`/`rename` pipelines
+   stream directly from `scan` to `encode` for `collect()`, `write_parquet()`, and `write_zarr()`, and 0-key
+   `group_by().agg(...)` computes global summaries.
+2. **Hash-table `group_by` for general keys** *(done)*: `HashFold` supports arbitrary-range and computed integers,
+   `Utf8`/`LargeUtf8` strings, `Date32`/`Date64`/`Timestamp`, multi-column composite keys, and explicit
+   `drop_nulls=False` alongside the existing flat-array fast path (`KeyLayout::Range`), with distributed wire merging
+   over Arrow IPC key batches (`State::keys`).
+3. **Post-aggregation transforms** *(done)*: `CompiledPost` runs post-aggregation `filter` (`HAVING`) and `select`
+   inside `LocalEncode`/`RemoteEncode` on both table and Zarr block outputs.
+4. **Broader Parquet inputs** *(done)*: `read_parquet` accepts lists of paths, globs (`*`, `**`, `?`, `[abc]`), and
+   nested Hive-partitioned directories on local disk and S3, unioning differing file schemas by column name with nulls
+   for missing optional columns and refusing type conflicts clearly.
+5. **Expressions & statistical aggregates** *(done)*: added `when`/`then`/`otherwise`, `lit`, unary `-a`, `abs`,
+   `sqrt`, `log`, `is_null`, `is_not_null`, `fill_null`, `between`, `%`, `**`, safe numeric promotion, Welford/Chan
+   parallel `var(ddof=0|1)` and `std(ddof=0|1)`, and boolean `any()`/`all()`.
 
-A fluent graph-building API, an inner streaming equi-join, and a columnar shuffle. Landed in
-independently-shippable sub-stages, each green across pytest / mypy / ruff / black / import-linter:
+---
 
-- **3.0 — Arrow hot path · Done.** The keyed shuffle (`runtime.partition._route_keyed`) routes by
-  `dictionary_encode` → per-distinct-key bucket → `take`/`filter` instead of a per-row Python loop,
-  byte-for-byte identical to the old routing (a fuzz oracle pins the rid→instance map; the structural
-  digest is unchanged). +24% on `bench-keyed` at 1000 keys, 2.3× at 50 keys. (`PERFORMANCE_CHANGELOG`.)
-- **3.1 — DAG IR + DAG-aware compiler · Done.** `LogicalGraph` now carries an explicit `LogicalEdge`
-  list with per-edge input ports and keying, so a two-input join is expressible; `compile_graph` lowers
-  the DAG (deterministic topological order, position-derived ids, the join's two edges sharing one
-  group table). A linear graph carries no edges and compiles byte-for-byte as before.
-- **3.2 — Two-input actor + executor wiring · Done.** `run_transform` and a new `run_two_input` share one
-  loop core; the two-input one dispatches each batch to `process_left`/`process_right` by its input's
-  side and forwards EOS after both ports close. The executor
-  wires a port-ordered mailbox and one Output per outbound edge (list-valued edge maps — also the latent
-  fan-out edge-loss fix).
-- **3.3 — `HashJoin` operator · Done.** The concrete inner symmetric-hash equi-join: buffers both sides
-  by key, emits each match as the later side arrives (order-independent), drops the right's key columns
-  and rejects an output column-name collision, clears at EOS. Verified in-process, parallel (co-partition),
-  and across worker processes (distributed result + digest match single-process). (Left/right/outer joins
-  were added later: they also flush the side's unmatched rows at EOS with the other side null, and run at
-  parallelism 1 only — see `DESIGN.md` for why. Inner joins still run at any width.)
-- **3.4 — Fluent `Stream` DSL · Done.** `nautilus.dsl.Stream` (`source(...)` → `map`/`filter`/`tokenize`/
-  `count_by`/`apply`/`join` → `.run(workers=, parallelism=)`/`.collect()`) is the public
-  surface for building a pipeline — immutable, join-capable, the same graph in-process and across workers.
-  The boundary runners moved into a new `nautilus.driver` package (making the report-layer firewall a
-  package-level import-linter contract, plus a fifth contract enforcing IR purity), and the redundant
-  Stage-2 builder path (`Stage`/`graph_from_stages`/`run_parallel_chain`) is retired.
+## Phase 3: Array and geospatial completeness *(complete)*
 
-The design forks these settled live where they apply: join semantics and the hot-path firewall in
-`DESIGN.md`, the self-join deferral at the rejection site (`nautilus.api.graph`), and the report-layer
-and IR-purity firewalls as import-linter contracts in `pyproject.toml`.
+Make Zarr v3 and GeoTIFF outputs self-describing and remove manual geometry workarounds. (Zarr v2 is explicitly out of
+scope; Nautilus supports Zarr v3 only.)
 
-### Stage 4 — Multi-node via docker-compose · Done
+1. **Zarr v3 coordinates and sharding** *(done)*:
+   - `GroupWriter` preserves 1-D coordinate arrays (`latitude`, `longitude`, `time`, or pixel-center `y`/`x` derived
+     from GeoTIFF spatial transforms) alongside data arrays and includes them in inline `consolidated_metadata`.
+   - Full Zarr v3 `sharding_indexed` codec support on both read (parallel shard index loading from start or end with
+     CRC32C verification, sparse shard/chunk skipping, and exact byte-range inner-chunk reads) and write
+     (`write_zarr(path, shard_shape=...)` with CRC32C index footers).
+   - Opening a Zarr v3 group fetches all 1-D coordinate array chunks in a single parallel batch.
+2. **GeoTIFF ergonomics, spatial metadata, and COG outputs** *(done)*:
+   - `window` is optional on `read_geotiff(source, window=None)`, defaulting to the full extent of the finest band.
+   - Arbitrary non-block-aligned GeoTIFF windows work in both `write_zarr` (re-chunked cleanly onto the source's natural
+     tile size) and `write_geotiff`.
+   - CRS (EPSG) and window-adjusted 6-parameter affine geotransforms are preserved from GeoTIFF inputs into Zarr v3
+     root attributes (`geo:transform`, `proj:code`, plus 1-D pixel-center `y`/`x` coordinates) and GeoTIFF output tags.
+   - Native Cloud-Optimized GeoTIFF sink (`write_geotiff(path)`) streaming directly to S3 or local paths with
+     front-loaded IFD (Classic TIFF LE or BigTIFF LE), planar Deflate-compressed tiles, GeoTIFF CRS/transform tags, and
+     `GDAL_NODATA`, supporting single- and multi-band 2-D outputs.
 
-The same `PhysicalPlan` runs across separate containers addressed by service DNS — only how a worker is
-*started* changes, not an operator or a channel. The data plane is already cross-host (the Stage 1
-`SocketChannel`/`EdgeListener` over TCP, dialed through the `AddressBook`); what is single-machine is the
-control plane — local process spawn, the `multiprocessing` queues carrying control messages, and
-exit-code crash detection. Stage 4 networks those three primitives behind one seam and leaves the data
-path untouched. The model is a long-lived worker daemon the coordinator dials, chosen as the foundation
-for the eventual Kubernetes deployment (each worker a Pod behind a stable Service DNS name, the
-coordinator a Job that dials them; the bind-vs-advertise split below maps straight onto a Pod that binds
-`0.0.0.0` and advertises its Pod DNS); local spawn stays the default for a single-machine run. Security
-is **out of scope** here — Stage 4 is correct only on an isolated, trusted network (see Stage 5).
-Landed in independently-shippable sub-stages, each green across pytest / mypy / ruff / black /
-import-linter:
+---
 
-- **4.0 — Worker-cohort seam · Done.** A `WorkerCohort` ABC abstracts the three machine-specific
-  control primitives behind `send` / `next_event(watch=)` / `reap`. `LocalCohort` wraps today's spawn +
-  `multiprocessing.Queue` + exit-code path unchanged, so `deploy`'s body and every `test_cluster_*` stay
-  byte-for-byte — a pure refactor that introduces the seam the remote path plugs into.
-- **4.1 — Bind-vs-advertise + bounded dials · Done.** A worker binds all interfaces but *registers* a
-  separate routable advertised address, because `getsockname()` on a `0.0.0.0` bind returns the
-  undialable `0.0.0.0`. The data dial gains a connect timeout and the data sockets gain TCP keepalive, so
-  a misadvertised peer or a mid-job partition becomes a bounded error instead of an indefinite hang. The
-  local default keeps advertise == bind == loopback, so existing runs are unaffected.
-- **4.2 — Control link + daemon + RemoteCohort · Done.** `nautilus worker` is a long-lived daemon the
-  coordinator dials; `cluster.control_link` frames `Launch`/`Abort` down and `Register`/`Done`/`Failed`
-  up one TCP control connection per worker. A control-connection drop before `Done` aborts the job (the
-  network replacement for a missing exit code); a wedged abort self-terminates the daemon out-of-band
-  (the replacement for the local SIGKILL); a normal job end returns the daemon to idle for the next
-  `Launch`. A hermetic loopback test runs `deploy(daemons=…)` against subprocess daemons, so the
-  multi-node *control* path is green without Docker.
-- **4.3 — docker-compose harness · Done.** A `Dockerfile` and `docker-compose.yml` run two worker daemons
-  plus a coordinator on one bridge network, addressed by service DNS, with healthcheck/`depends_on`
-  ordering so the coordinator dials only bound daemons. Each daemon-hosted worker's telemetry node carries
-  its advertised host (`worker-{id}@host`, the k8s Pod name later), so a multi-node report shows *which
-  container* an operator ran on rather than collapsing every host to its worker id — the development loop
-  reads these reports. A Docker-marked, skipped-by-default integration test forces a cross-container keyed
-  shuffle and asserts the distributed run conserves the single-process row count and that the keyed
-  operator ran on both container hosts. The repo's first CI workflows land here (the base correctness
-  gates, plus a separate Docker job).
+## Phase 4: Cluster reliability at larger scale *(complete)*
 
-### Stage 5 — Security · **Done** (auth, TLS, fail-closed; codec-hardening and per-identity authz deferred)
+Fix operational and I/O limits that show up past 4 pods or in shared Kubernetes clusters.
 
-Stage 4 runs across a trusted compose network; Stage 5 makes it safe on an untrusted one. The decision
-that shapes the rest: because the plan legitimately carries lambda operator factories that only cloudpickle
-can serialize, the fix is **not** to replace the codec but to **authenticate the peer before deserializing
-its bytes** — so an unauthenticated party never gets a plan (or a frame) loaded. `nautilus.security` holds
-the one shared primitive both planes use.
+1. **Container memory-limit detection** *(done)*: `nautilus-runtime::memory::machine_bytes()` detects Linux cgroup v2
+   (`memory.max`, walking `/proc/self/cgroup` hierarchy) and cgroup v1 (`memory.limit_in_bytes`, ignoring unlimited
+   kernel sentinels) and caps against host RAM so containers without `--memory` budget against their pod limit.
+2. **Adaptive store concurrency and backoff (`nautilus-store`)** *(done)*:
+   - Per-store AIMD concurrency limiter (`AdaptiveSlots`) halves effective concurrency on HTTP `429`/`503` (debounced
+     with a shared cooldown) and recovers additively after clean windows, updating telemetry `capacity`.
+   - Bounded AWS IAM/IMDS/Pod-Identity/STS credential fetches with a 10 s per-read timeout (`with_read_timeout`), 10 s
+     retry timeout, and capped credential retries (`CREDENTIAL_ATTEMPTS = 2`) instead of ~170 s hangs.
+   - Local file `(size, mtime)` version fingerprinting (`Listed::version` + `Store::read_local_checked` wired through
+     `nautilus-cache`) and unversioned HTTP `Last-Modified` / `Content-Length` fallback fingerprints detect files
+     modified between planning and reading.
+3. **Worker daemon operational hardening** *(done)*:
+   - `nautilus worker` handles `SIGTERM` identically to `SIGINT` (notifying active runs and exiting `0` cleanly instead
+     of hard-crashing with `143`).
+   - Added `--data-port` to `nautilus worker` (`run_daemon` / `_native.serve` / `Daemon`) for fixed peer ports behind
+     firewalls and Kubernetes `NetworkPolicy`.
+   - Skipped reserving 64 MiB (`ROOM_BYTES`) of peer receive room on processes that receive no peer payloads
+     (`deal::largest_payload(plan) == 0`).
+   - Eliminated the duplicate `Use::Cache` TCP clique and `N * (N - 1)` cache reader threads by multiplexing cache
+     controls over existing connections (`Connection::set_control_tap` + 2-hop star relay through process 0), and
+     switched worker↔worker peering to a sparse merger-neighbor topology (`Deal::peer_neighbors`: `N - 1` star
+     connections on ungrouped/single-group jobs instead of `N * (N - 1)`).
 
-- **Authenticate both planes.** *Done.* A mutual HMAC challenge-response, keyed by one operator-provided
-  secret (`NAUTILUS_CLUSTER_SECRET`, same value on every node), runs once per connection *before* any
-  payload — on the control `Launch`/`Abort` path (`daemon`/coordinator) and the data-edge handshake
-  (`EdgeListener`/`SocketConnector`). An unidentified peer can neither run a plan nor inject frames. The
-  secret is *injected* into `nautilus.transport` (never imported), preserving the data-path ⊥ control-plane
-  layer boundary.
-- **Contain the `0.0.0.0` bind and the dashboard.** *Done.* Binding a non-loopback interface without a
-  secret is refused (`require_secret_for_bind`), so the exposed-and-unauthenticated config is unreachable
-  by default rather than merely discouraged. The dashboard/`serve` HTTP API is bearer-token gated (the
-  token defaults to the cluster secret) and likewise refuses a non-loopback bind without one.
-- **Encrypt both planes (TLS).** *Done, opt-in.* `NAUTILUS_CLUSTER_TLS_CERT`/`_KEY`/`_CA` turn on mutual
-  TLS on the control and data connections (confidentiality + integrity for an on-path attacker; the HMAC
-  alone already covers an off-path one).
-- **DoS hardening.** *Partial.* The cheap fixed-size handshake gates a connection before any large frame
-  is allocated, and the TLS handshake is time-bounded (asyncio's default is 60s). Per-peer connection
-  rate-limits / count caps on the listeners remain open.
-- **Schema the control wire (replace cloudpickle).** *Deferred, by design.* Auth-before-deserialize closes
-  the RCE for the unauthenticated-peer threat with zero API change; a schema'd codec (or import-path-only
-  operators) would shrink the blast radius of an *authenticated-but-malicious* peer, but it is a large
-  API change and still needs the auth above. Tracked as defense-in-depth.
-- **Authorize the control port.** *Minimal.* The shared secret is the trust domain — holding it authorizes
-  submit/abort. Per-identity authorization (distinct submit vs abort rights) is deferred; it needs an
-  identity model beyond one shared secret.
+---
 
-### Stage 6 — Async I/O in operators and sinks · **Done**
+## Deferred (build only when a concrete workload requires it)
 
-Opens the awaiting seam beyond the source — to write results to an external store and to enrich a record
-inside intermediate operators — while keeping keyed state single-writer. The async-stage design and
-invariants are `DESIGN.md` mechanism 8; the loop mechanics are the `run_async_transform` /
-`run_async_sink` docstrings.
+These items remain out of scope until real workloads justify their complexity:
 
-- **6.0–6.2 — Async sink · Done.** `AsyncSink` (an authored, awaiting terminal) and `run_async_sink`;
-  the conditional `CollectSink` synthesis that leaves every existing graph byte-for-byte unchanged; the
-  DSL `.sink()` → `SinkHandle`; the `async.*` telemetry; and the cross-process path.
-- **6.3 — Async transform · Done.** The fetch/integrate split for an awaiting *intermediate* operator
-  (`AsyncOneInputOperator`, `AsyncMapBatch`), driven by `run_async_transform`'s ordered reorder loop —
-  stateless and keyed, with the await-time state guard enforced on `OperatorContext`. DSL `.map_async` /
-  `.apply_async`; the `async_one_input` IR kind; the cross-process path. Emission is ordered (the digest
-  stays reproducible).
-- **6.4 — Unordered mode + the NDVI example rework · Done.** A stateless async map may emit in
-  **completion order** (`ordered=False`) — a slow batch no longer blocks a finished one — with EOS still a
-  hard barrier; rejected for keyed stages so the digest stays reproducible. The
-  Sentinel-2 example is reworked into a `Stream` graph that moves COG open + range-read + decode out of
-  the source into an async transform (`AsyncNdviTiles`, which also reduces each tile to its NDVI partial so
-  raw pixels never cross the shuffle), with an opt-in `--write` async sink.
+- **Checkpointing and resume across failures.** Saves operator/reduction state periodically to a manifest so killed
+  multi-hour jobs can resume without recomputing closed groups. Defer until S3 writes and hash-table state layouts
+  stabilize.
+- **Unbounded streams, event-time watermarks, and mid-run results.** Growing input lists, late-data handling, and
+  updating open group outputs while a run is still in progress.
+- **Coordinator-less clusters ("no special calling process").** Direct worker-to-S3 writes (Phase 1) remove the
+  calling process as a data bottleneck without requiring distributed consensus.
+- **Joins and sorts.** Per `DESIGN.md`, do not hand-roll a general SQL join engine; integrate DataFusion behind a
+  single operator boundary only when workloads require joins or sorts that do not fit after `collect()`.
+- **Deterministic float summation.** Fixing fold order across threads/processes trades away parallel throughput for
+  ULP-level reproducibility.
+- **Python UDFs on the data path.** Permanently out of scope: no Python runs per row or per batch.
 
-## Telemetry · **Done**
+---
 
-Self-describing telemetry, with analysis left outside the engine (see `DESIGN.md`). Every run ships a
-versioned `RunReport` — JSON, a token-budgeted markdown digest for agents, and the generated
-`docs/telemetry-reference.md` — and a live HTTP dashboard serves the same report mid-run: single-process,
-or aggregated live across every worker in a distributed run (each worker pushes a snapshot to the
-coordinator on an interval, which rebuilds and serves the merged report). Reserved catalog keys fill in as
-Stages 1.5–4 land.
+## Known performance costs
 
-## CLI · **Done**
+Investigate one at a time when profiles or EKS benchmarks show them as the dominant cost:
 
-`nautilus` (also `python -m nautilus`): `run`, `worker` (the multi-node worker daemon a coordinator
-dials), `examples`, `catalog`, `reference`, `dashboard` (live telemetry — single-process, or
-`--workers`/`--daemons` to serve a distributed run's telemetry aggregated live) and `serve`, `version`,
-`task` (prints a ready-to-paste agent prompt), and the benchmarking pair `bench` / `bench-check`
-(median-of-trials throughput vs. a baseline; the CI regression gate). A pipeline is a built-in name or
-`module:function`.
+- **Split memory accounting:** the reader pays for all decoded blocks of a split at once even though a scan instance
+  only holds one or two blocks in memory at a time, which leaves threads idle at tight memory limits.
+- **Pass-through columns:** expressions that reference a plain column still copy through strip evaluation.
+- **Shared cache memory:** `--cache` is carved out of the same memory limit as reader splits, and images referenced by
+  multiple items can be fetched by more than one pod.
+
+---
+
+## Working in several checkouts
+
+`README.md` has the build and test commands, and `.github/workflows/ci.yml` lists the checks required before merge.
+
+**One checkout, one environment, and one build directory.** `maturin develop` writes the compiled module into
+`src/nautilus/`. Never share a `target/` directory between checkouts: Cargo compares timestamps across matching crate
+names and can skip rebuilding changed files. On APFS (macOS), clone a build directory with `cp -cRp OTHER/target target`.

@@ -1,71 +1,34 @@
-"""Telemetry value types — the instruments an actor writes and the snapshot it produces.
+"""Telemetry value types — what the engine hands over when it is asked what it has recorded.
 
-These are pure, lock-free, single-writer primitives (the owning actor loop is the only writer). They
-hold plain ints/lists and allocate nothing per record. A :class:`Histogram` uses fixed, explicit
-bucket boundaries so ``observe`` is an allocation-free ``bisect`` + increment and the result is exact
-and deterministic (a future diff tool compares by boundary *value*, never array index).
-
-The instruments live on the data path. A point-in-time :class:`InstanceSnapshot` (frozen, picklable —
-so it survives crossing a process boundary in Stage 2) is read at the job boundary and handed to the
-report layer.
+The engine counts in ``crates/nautilus-runtime`` and returns a plain dict whose shape ``RecorderRegistry.snapshot`` in
+``_native.pyi`` documents. :func:`read_snapshot` turns it into the frozen :class:`Snapshot` that the report layer reads.
 """
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any
 
-#: A label set, normalized to a sorted tuple of ``(name, value)`` string pairs so it is hashable,
-#: deterministic, and picklable. Build with :func:`make_labels`.
+#: A label set, normalized to a sorted tuple of ``(name, value)`` string pairs so it is hashable
+#: and deterministic.
 Labels = tuple[tuple[str, str], ...]
 
 
-def make_labels(values: dict[str, object]) -> Labels:
-    """Normalize a label mapping into a sorted, stringified :data:`Labels` tuple."""
-    return tuple(sorted((k, str(v)) for k, v in values.items()))
+class Tier(IntEnum):
+    """Telemetry recording detail level."""
 
-
-# --- Instruments (mutable, single-writer) ------------------------------------------------------
-
-
-class Counter:
-    """A monotonically increasing integer."""
-
-    __slots__ = ("value",)
-
-    def __init__(self) -> None:
-        self.value = 0
-
-    def add(self, n: int = 1) -> None:
-        self.value += n
-
-
-class Gauge:
-    """A level that can move up and down. Tracks last/min/max so a rollup can reduce per spec."""
-
-    __slots__ = ("last", "min", "max", "_seen")
-
-    def __init__(self) -> None:
-        self.last = 0.0
-        self.min = 0.0
-        self.max = 0.0
-        self._seen = False
-
-    def set(self, v: float) -> None:
-        self.last = v
-        if not self._seen:
-            self.min = self.max = v
-            self._seen = True
-        else:
-            if v < self.min:
-                self.min = v
-            if v > self.max:
-                self.max = v
+    OFF = 0
+    COUNTERS = 1
+    COUNTERS_PLUS_EVENTS = 2
+    FULL = 3
 
 
 @dataclass(frozen=True, slots=True)
 class HistogramData:
-    """An immutable read of a histogram: per-bucket counts plus the boundaries they correspond to."""
+    """An immutable read of a histogram: per-bucket counts plus the boundaries they correspond to.
+    ``boundaries`` are upper-inclusive edges: a value equal to a boundary is in that bucket."""
 
     boundaries: tuple[int, ...]
     buckets: tuple[int, ...]  # length == len(boundaries) + 1 (last is the overflow bucket)
@@ -75,47 +38,17 @@ class HistogramData:
     max: int | None
 
 
-class Histogram:
-    """Fixed-bucket distribution. ``boundaries`` are upper-inclusive edges; ``observe`` is O(log n)."""
-
-    __slots__ = ("boundaries", "buckets", "count", "sum", "min", "max")
-
-    def __init__(self, boundaries: tuple[int, ...]) -> None:
-        self.boundaries = boundaries
-        self.buckets = [0] * (len(boundaries) + 1)
-        self.count = 0
-        self.sum = 0
-        self.min: int | None = None
-        self.max: int | None = None
-
-    def observe(self, v: int) -> None:
-        # boundaries are upper-inclusive ("le"): a value equal to a boundary lands in that bucket.
-        self.buckets[bisect_left(self.boundaries, v)] += 1
-        self.count += 1
-        self.sum += v
-        if self.min is None or v < self.min:
-            self.min = v
-        if self.max is None or v > self.max:
-            self.max = v
-
-    def data(self) -> HistogramData:
-        return HistogramData(
-            self.boundaries, tuple(self.buckets), self.count, self.sum, self.min, self.max
-        )
-
-
-# --- Events & snapshot --------------------------------------------------------------------------
-
-
 @dataclass(frozen=True, slots=True)
 class EventRecord:
-    """A discrete, structured event. ``fields`` is a sorted tuple (closed per its EventSpec)."""
+    """A discrete, structured event."""
 
     seq: int
     at_micros: int
     operator_id: str
     name: str
     fields: tuple[tuple[str, object], ...]
+    #: The process that recorded it, named as the ``node`` of its rows is. ``seq`` counts per process.
+    node: str = "local"
 
     def as_dict(self) -> dict[str, object]:
         return dict(self.fields)
@@ -123,7 +56,10 @@ class EventRecord:
 
 @dataclass(frozen=True, slots=True)
 class InstanceSnapshot:
-    """A frozen, picklable point-in-time read of one instance's instruments."""
+    """A frozen point-in-time read of one instance's instruments.
+
+    ``operator_id``, ``subtask_index`` and ``node`` together name one row of a snapshot.
+    """
 
     operator_id: str
     op_class: str
@@ -133,5 +69,52 @@ class InstanceSnapshot:
     counters: dict[tuple[str, Labels], int] = field(default_factory=dict)
     gauges: dict[tuple[str, Labels], tuple[float, float, float]] = field(default_factory=dict)
     histograms: dict[tuple[str, Labels], HistogramData] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """Everything the engine has recorded of one run up to a moment."""
+
+    #: ``waiting`` until the run begins, ``planning``, ``running``, then ``completed``, ``failed`` or ``cancelled``.
+    status: str = "waiting"
+    started_at_micros: int = 0
+    wall_micros: int = 0
+    threads: int = 0
+    cores: int = 0
+    memory_limit_bytes: int = 0
+    #: The names of the outputs. The label ``output`` of a metric is a place in this tuple.
+    outputs: tuple[str, ...] = ()
+    #: What ``nautilus.explain`` prints for the run; empty until it is planned.
+    plan: str = ""
+    instances: tuple[InstanceSnapshot, ...] = ()
     events: tuple[EventRecord, ...] = ()
     events_dropped: int = 0
+
+
+def read_snapshot(raw: Mapping[str, Any]) -> Snapshot:
+    """The dict of ``_native.RecorderRegistry.snapshot`` as a :class:`Snapshot`."""
+    instances = tuple(
+        InstanceSnapshot(
+            **{
+                **one,
+                "histograms": {key: HistogramData(**h) for key, h in one["histograms"].items()},
+            }
+        )
+        for one in raw["instances"]
+    )
+    events = tuple(_event(one) for one in raw["events"])
+    outputs = tuple(raw["outputs"])
+    return Snapshot(**{**raw, "outputs": outputs, "instances": instances, "events": events})
+
+
+def _event(raw: Mapping[str, Any]) -> EventRecord:
+    fields = dict(raw["fields"])
+    node = str(raw["node"]) if "node" in raw else str(fields.pop("node", "local"))
+    return EventRecord(
+        seq=raw["seq"],
+        at_micros=raw["at_micros"],
+        operator_id=raw["operator_id"],
+        name=raw["name"],
+        fields=tuple(sorted(fields.items())),
+        node=node,
+    )

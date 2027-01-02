@@ -1,0 +1,42 @@
+{
+  "version": 2,
+  "nodes": [
+    {"read_geotiff": {
+      "items": 0,
+      "bands": [
+        {"name": "red", "image": "red", "sample": 1, "missing": 0},
+        {"name": "nir", "image": "nir", "sample": 1, "missing": 0}
+      ],
+      "window": {"row": 4096, "column": 4096, "height": 6144, "width": 6144}
+    }},
+    {"select": {"input": 0,
+      "columns": [
+        {"name": "month", "value": {"column": "month"}},
+        {"name": "iso_year", "value": {"column": "iso_year"}},
+        {"name": "iso_week", "value": {"column": "iso_week"}},
+        {"name": "y", "value": {"column": "y"}},
+        {"name": "x", "value": {"column": "x"}},
+        {"name": "ndvi", "value": {"binary": {"op": "divide",
+          "left": {"binary": {"op": "subtract",
+            "left": {"cast": {"value": {"column": "nir"}, "to": "float32"}},
+            "right": {"cast": {"value": {"column": "red"}, "to": "float32"}}}},
+          "right": {"binary": {"op": "add",
+            "left": {"cast": {"value": {"column": "nir"}, "to": "float32"}},
+            "right": {"cast": {"value": {"column": "red"}, "to": "float32"}}}}}}}
+      ],
+      "rasters": [{"name": "field_id", "constant": 1}]
+    }},
+    {"group_by": {"input": 1, "keys": ["month", "y", "x"], "aggregates": [
+      {"name": "ndvi_max", "function": "max", "value": {"column": "ndvi"}},
+      {"name": "observations", "function": "count", "value": {"column": "ndvi"}, "cast": "uint16"}
+    ]}},
+    {"group_by": {"input": 1, "keys": ["iso_year", "iso_week", "field_id"], "aggregates": [
+      {"name": "mean_ndvi", "function": "mean", "value": {"column": "ndvi"}},
+      {"name": "pixels", "function": "count", "value": {"column": "ndvi"}}
+    ]}}
+  ],
+  "outputs": [
+    {"input": 2, "sink": {"write_zarr": {"path": "monthly.zarr"}}},
+    {"input": 3, "sink": {"write_parquet": {"path": "field_week.parquet"}}}
+  ]
+}

@@ -1,133 +1,170 @@
-"""The CLI: humans run pipelines and read telemetry; `task` prints an agent-ready prompt."""
+"""Tests for the stdlib CLI: ``version``, ``run``, ``explain``, and ``worker``."""
+
+from __future__ import annotations
 
 import json
+import pathlib
+import subprocess
+import sys
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from typer.testing import CliRunner
 
-import nautilus
-from nautilus.cli import app
-
-runner = CliRunner()
+import nautilus as nt
+from nautilus.cli import main
 
 
-def test_examples_lists_pipelines():
-    result = runner.invoke(app, ["examples"])
-    assert result.exit_code == 0
-    assert "wordcount" in result.stdout
+def _write_module(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str]:
+    data = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"k": [1, 1, 2, 2], "v": [10.0, 20.0, 30.0, 40.0]}), data)
+    mod = tmp_path / "my_job.py"
+    mod.write_text(f"""
+import nautilus as nt
+from nautilus import col
+
+def totals():
+    return nt.read_parquet({str(data)!r}).group_by("k").agg(total=col("v").sum(), n=nt.count())
+
+def bad():
+    return 42
+""")
+    return mod, "my_job:totals"
 
 
-def test_run_shows_summary_and_output():
-    result = runner.invoke(app, ["run", "wordcount"])
-    assert result.exit_code == 0
-    assert "rows in" in result.stdout
-    assert "operator" in result.stdout
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
+    main(["version"])
+    assert capsys.readouterr().out.strip() == nt.__version__
 
 
-def test_run_save_writes_valid_json_report(tmp_path):
-    out = tmp_path / "report.json"
-    result = runner.invoke(app, ["run", "wordcount", "--show", "none", "--save", str(out)])
-    assert result.exit_code == 0
-    doc = json.loads(out.read_text())
-    assert doc["schema_version"] == 3
-    assert doc["summary"]["total_rows_out"] > 0
+def test_run_and_save_report(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, target = _write_module(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    report_path = tmp_path / "report.json"
+    main(["run", target, "--threads", "2", "--save", str(report_path), "--show", "summary"])
+    out = capsys.readouterr().out
+    assert "status=completed" in out
+    assert "rows_in=4" in out
+    saved = json.loads(report_path.read_text())
+    assert saved["status"] == "completed"
+    assert saved["summary"]["total_rows_in"] == 4
 
 
-def test_run_unknown_pipeline_exits_nonzero():
-    result = runner.invoke(app, ["run", "does-not-exist"])
-    assert result.exit_code == 2
+def test_explain(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, target = _write_module(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    main(["explain", target, "--threads", "2"])
+    out = capsys.readouterr().out
+    assert "sum of v" in out
 
 
-def test_task_prompt_includes_task_telemetry_and_definitions():
-    result = runner.invoke(app, ["task", "make tokenize faster", "--on", "wordcount"])
-    assert result.exit_code == 0
-    assert "make tokenize faster" in result.stdout
-    assert "Telemetry from the latest run" in result.stdout
-    # the prompt (printed plain, not via Rich) carries full, untruncated metric definitions
-    assert "operator.process_micros" in result.stdout
-    assert "Where to look" in result.stdout
+def test_bad_target_exits_nonzero(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_module(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "my_job:bad"])
+    assert exc.value.code == 1
+    assert "error:" in capsys.readouterr().err
 
 
-def test_task_without_pipeline_omits_telemetry():
-    result = runner.invoke(app, ["task", "add a feature"])
-    assert result.exit_code == 0
-    assert "add a feature" in result.stdout
-    assert "Telemetry from the latest run" not in result.stdout
+def test_worker_refuses_nonloopback_without_secret(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("NAUTILUS_CLUSTER_SECRET", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        main(["worker", "--listen", "0.0.0.0:9000", "--advertise", "worker-0"])
+    assert exc.value.code == 1
+    assert "NAUTILUS_CLUSTER_SECRET" in capsys.readouterr().err
 
 
-def test_task_can_write_prompt_to_file(tmp_path):
-    out = tmp_path / "prompt.md"
-    result = runner.invoke(app, ["task", "optimize", "--on", "wordcount", "--save", str(out)])
-    assert result.exit_code == 0
-    assert "optimize" in out.read_text()
-
-
-def test_catalog_markdown_lists_every_metric():
-    result = runner.invoke(app, ["catalog", "--md"])
-    assert result.exit_code == 0
-    assert "operator.process_micros" in result.stdout
-    assert "Nautilus telemetry reference" in result.stdout
-
-
-def test_dashboard_single_process_serves_and_exits():
-    # --no-linger + a bounded pipeline: serve, run to completion, exit on its own. COLUMNS keeps the Rich
-    # panel from wrapping the phrases asserted below.
-    result = runner.invoke(
-        app,
-        ["dashboard", "wordcount", "--no-linger", "--no-open", "--port", "0"],
-        env={"COLUMNS": "200"},
-    )
-    assert result.exit_code == 0, result.output
-    assert "live dashboard" in result.stdout
-    assert "single process" in result.stdout
-
-
-def test_dashboard_distributed_serves_across_workers():
-    # --workers 2 with no --parallelism: parallelism now defaults to --workers, so this is a *real*
-    # 2-worker run (not capped to 1), serving the aggregated report, then exiting with --no-linger.
-    result = runner.invoke(
-        app,
-        ["dashboard", "wordcount", "--workers", "2", "--no-linger", "--no-open", "--port", "0"],
-        env={"COLUMNS": "200"},
-    )
-    assert result.exit_code == 0, result.output
-    assert "across 2 workers" in result.stdout
-
-
-@pytest.mark.filterwarnings("ignore:requested")  # the cap warning is asserted in test_cluster_scale
-def test_dashboard_reports_capped_worker_count_honestly():
-    # Explicitly setting --parallelism below --workers still caps, and says so: parallelism 1 fills one
-    # worker, so three requested reads as "1 of 3". (Without --parallelism it would default to 3 — no cap.)
-    result = runner.invoke(
-        app,
+def test_worker_starts_and_passes_healthcheck() -> None:
+    proc = subprocess.Popen(
         [
-            "dashboard",
-            "wordcount",
-            "--workers",
-            "3",
-            "--parallelism",
-            "1",
-            "--no-linger",
-            "--no-open",
-            "--port",
-            "0",
+            sys.executable,
+            "-m",
+            "nautilus",
+            "worker",
+            "--listen",
+            "127.0.0.1:0",
+            "--bind",
+            "127.0.0.1",
+            "--advertise",
+            "127.0.0.1",
         ],
-        env={"COLUMNS": "200"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    assert result.exit_code == 0, result.output
-    assert "across 1 of 3 workers" in result.stdout
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line.startswith("listening on 127.0.0.1:"), line
+        addr = line.split()[-1]
+        check = subprocess.run(
+            [sys.executable, "-m", "nautilus", "worker", "--healthcheck", addr],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert check.returncode == 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert proc.stderr is not None
+    err = proc.stderr.read()
+    assert "worker daemon started" in err
+    assert "worker daemon stopped" in err
 
 
-def test_parallelism_defaults_to_workers():
-    from nautilus.cli import _resolve_parallelism
-
-    # unset → parallelism matches the worker count (as many ways of work as workers)
-    assert _resolve_parallelism(None, 3) == 3
-    assert _resolve_parallelism(1, 3) == 1  # explicit wins — the decouple case
-    assert _resolve_parallelism(None, 1) == 1
-
-
-def test_version():
-    result = runner.invoke(app, ["version"])
-    assert result.exit_code == 0
-    assert nautilus.__version__ in result.stdout
+def test_worker_json_logs_on_stderr(tmp_path: pathlib.Path) -> None:
+    data = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"k": [1, 1, 2, 2], "v": [10.0, 20.0, 30.0, 40.0]}), data)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "nautilus",
+            "worker",
+            "--listen",
+            "127.0.0.1:0",
+            "--bind",
+            "127.0.0.1",
+            "--advertise",
+            "127.0.0.1",
+            "--log-format",
+            "json",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line.startswith("listening on 127.0.0.1:"), line
+        host, _, port_str = line.split()[-1].rpartition(":")
+        nt.read_parquet(data).group_by("k").agg(s=nt.col("v").sum()).collect(
+            threads=1, daemons=[(host, int(port_str))]
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert proc.stderr is not None
+    records = [json.loads(raw) for raw in proc.stderr.read().splitlines() if raw.strip()]
+    messages = [rec["fields"]["message"] for rec in records]
+    assert "worker daemon started" in messages
+    assert "run prepared" in messages
+    assert "run finished" in messages
+    assert "worker daemon stopped" in messages

@@ -1,36 +1,45 @@
-# Stage 4 multi-node harness: two worker daemons and a coordinator on one bridge network, addressed by
-# service DNS. The coordinator dials the daemons (it never spawns them) and runs a keyed word-count whose
-# shuffle, at parallelism 2, genuinely crosses the two containers; it saves the telemetry report to a
-# mounted volume the integration test reads back. Each worker advertises its service name, binds all
-# interfaces, and only becomes a depends_on target once its control port accepts (the healthcheck).
+# One run on three containers: two worker daemons, and the job, which calls them by their service names and divides the
+# example pipeline `compose_job:keyed` among itself and them. The job saves the telemetry report to a mounted volume that the
+# integration test reads back. For your own job change `command`, and mount your module in `job` and your data in all
+# three.
 #
-# No `ports:` — the worker control and data ports stay on the internal bridge. The daemons bind 0.0.0.0,
-# so (Stage 5) they authenticate every peer with the cluster secret below and refuse to bind without it.
+# No `ports:` — the daemons are reached only on the network between these containers.
 
-# The shared secret every service authenticates with (Stage 5). A demo value so the harness runs
-# hermetically; inject a real one (`export NAUTILUS_CLUSTER_SECRET=$(openssl rand -hex 32)`) in any real
-# deployment, and add NAUTILUS_CLUSTER_TLS_* to encrypt.
+# A daemon listens on all interfaces of its container, and refuses to do so without this secret; the job proves that it
+# knows it. A demo value so that `docker compose up` works as it is; anywhere else set your own
+# (`export NAUTILUS_CLUSTER_SECRET=$(openssl rand -hex 32)`).
 x-cluster-env: &cluster-env
   NAUTILUS_CLUSTER_SECRET: ${NAUTILUS_CLUSTER_SECRET:-compose-demo-secret-change-me-0123456789}
 
 services:
   worker-0:
     build: .
-    image: nautilus:stage4
-    command: worker --listen 0.0.0.0:9000 --advertise worker-0 --bind 0.0.0.0
+    image: nautilus:latest
+    # --advertise: the name under which the other daemon reaches this one, here the service name.
+    command: worker --listen 0.0.0.0:9000 --advertise worker-0 --bind 0.0.0.0 --memory 1500MB
+    cpus: 2
+    mem_limit: 2g
     environment: *cluster-env
+    volumes:
+      - bench:/bench:ro
+    # The job starts only when both daemons accept connections.
     healthcheck:
       test: ["CMD", "nautilus", "worker", "--healthcheck", "127.0.0.1:9000"]
       interval: 1s
       timeout: 2s
       retries: 30
-    restart: unless-stopped  # revive a daemon after a wedged-abort self-kill
+    # A daemon that cannot end a failed job ends its own process, and is started again here.
+    restart: unless-stopped
 
   worker-1:
     build: .
-    image: nautilus:stage4
-    command: worker --listen 0.0.0.0:9000 --advertise worker-1 --bind 0.0.0.0
+    image: nautilus:latest
+    command: worker --listen 0.0.0.0:9000 --advertise worker-1 --bind 0.0.0.0 --memory 1500MB
+    cpus: 2
+    mem_limit: 2g
     environment: *cluster-env
+    volumes:
+      - bench:/bench:ro
     healthcheck:
       test: ["CMD", "nautilus", "worker", "--healthcheck", "127.0.0.1:9000"]
       interval: 1s
@@ -38,18 +47,35 @@ services:
       retries: 30
     restart: unless-stopped
 
-  coordinator:
+  job:
     build: .
-    image: nautilus:stage4
-    environment: *cluster-env
+    image: nautilus:latest
+    # Each process starts a thread per core that its container may use, so `cpus` sets the threads as well.
+    cpus: 2
+    # What the container may use before the kernel kills it. Without --memory, Linux containers default to half of
+    # their cgroup mem_limit; setting --memory 1500MB explicitly here uses more of the 2g container while keeping
+    # headroom for page cache and kernel overhead. The same holds for the daemons.
+    mem_limit: 2g
+    environment:
+      <<: *cluster-env
+      # The pipeline writes its input here before the run. Every process opens the input itself, so the daemons
+      # mount the same volume at the same path.
+      NAUTILUS_BENCH_DIR: /bench
+      NAUTILUS_BENCH_ROWS: ${NAUTILUS_BENCH_ROWS:-1000000}
+      NAUTILUS_BENCH_KEYS: ${NAUTILUS_BENCH_KEYS:-1000}
     depends_on:
       worker-0:
         condition: service_healthy
       worker-1:
         condition: service_healthy
     command: >
-      run wordcount --parallelism 2
+      run compose_job:keyed --memory 1500MB
       --daemons worker-0:9000,worker-1:9000
       --save /out/report.json --head 0 --show none
     volumes:
       - ./.compose-out:/out
+      - ./examples:/app:ro
+      - bench:/bench
+
+volumes:
+  bench:

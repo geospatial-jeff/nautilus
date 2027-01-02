@@ -4,16 +4,17 @@ on:
   push:
   pull_request:
 
-# The multi-node integration test: builds the image and runs two worker daemons plus a coordinator across
-# separate containers via docker compose, asserting the distributed result matches a single-process run.
+# The test of the image: builds it, runs the job of docker-compose.yml across three containers with limited cores and
+# memory, two worker daemons and the process that calls them, and checks the report that the job leaves on the mounted
+# volume.
 # Separate from the base CI so a Docker-less contributor's run is unaffected; the GitHub-hosted ubuntu
 # runner ships Docker and the compose plugin.
 jobs:
-  multinode:
+  image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv venv --python 3.14
-      - run: uv pip install -e ".[dev]"
-      - run: uv run pytest -m docker tests/integration -v
+      # nautilus itself is not installed: the test only looks at what comes out of the container.
+      - run: uv venv --python 3.14 && uv sync --locked
+      - run: uv run --no-sync pytest -m docker tests/integration -v
