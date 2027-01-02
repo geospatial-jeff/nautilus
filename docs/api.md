@@ -61,6 +61,16 @@ Every combinator returns a new `Dataset`, so a value is reusable and side-effect
       heading_level: 2
       show_root_heading: true
 
+::: nautilus.lit
+    options:
+      heading_level: 2
+      show_root_heading: true
+
+::: nautilus.when
+    options:
+      heading_level: 2
+      show_root_heading: true
+
 ::: nautilus.count
     options:
       heading_level: 2

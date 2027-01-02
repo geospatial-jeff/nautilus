@@ -6,8 +6,8 @@ Runnable snippets for common tasks. Nearly all write a small file and read it wi
 ## Transform, filter, reshape
 
 Chain per-row operations — `select` keeps the columns you name and adds computed ones, and `filter` keeps
-the rows you want. Both take expressions over columns, not Python functions. Only the result of a
-`group_by` can be collected or written, so the chain ends in one.
+the rows you want. Both take expressions over columns, not Python functions. Ungrouped chains can be
+collected or written directly, or followed by `group_by(...).agg(...)`:
 
 ```python
 import nautilus as nt
@@ -21,8 +21,6 @@ result = (
     nt.read_parquet("orders.parquet")
     .select("item", total=col("qty") * col("price"))
     .filter(col("total") > 4.0)
-    .group_by("item")
-    .agg(total=col("total").sum())
     .collect()
 )
 # [{'item': 1, 'total': 6.0}, {'item': 2, 'total': 7.5}]
@@ -33,17 +31,17 @@ result = (
 ## Group and aggregate
 
 `group_by(...).agg(...)` groups by one or more keys and reduces each group. Each keyword names an output
-column as `col(input_column).function()`, where the function is one of `sum`, `count`, `mean`, `min`, or
-`max`. A row with a null key is left out. A key of a table is a column of integers in a narrow range, so
-the cities have numbers here.
+column as `col(input_column).function()`, where the function is one of `sum`, `count`, `mean`, `var`, `std`,
+`min`, `max`, `any`, or `all`. Keys can be integers, strings, dates, timestamps, or multiple columns. A row
+with a null key is left out by default (`drop_nulls=False` keeps it as its own `null` group).
 
 ```python
-readings = pa.table({"city": [1, 1, 2, None], "temp": [10.0, 20.0, 30.0, 40.0]})
+readings = pa.table({"city": ["Oslo", "Oslo", "Rome", None], "temp": [10.0, 20.0, 30.0, 40.0]})
 pq.write_table(readings, "cities.parquet")
 
 temp = col("temp")
 nt.read_parquet("cities.parquet").group_by("city").agg(avg=temp.mean(), n=temp.count()).collect()
-# [{'city': 1, 'avg': 15.0, 'n': 2}, {'city': 2, 'avg': 30.0, 'n': 1}]
+# [{'city': 'Oslo', 'avg': 15.0, 'n': 2}, {'city': 'Rome', 'avg': 30.0, 'n': 1}]
 ```
 
 The cells of a Zarr array are rows too, and the names of its dimensions are columns. This is the mean per
@@ -202,8 +200,10 @@ months, rows, columns: (2, 1024, 1024)
 
 ## Concatenate streams
 
-There is no `union`, but `read_parquet` of a folder reads all its `*.parquet` files as one table — every
-row from each, duplicates kept, like SQL `UNION ALL`. The files must share a schema.
+There is no `union`, but `read_parquet` accepts a folder (including nested Hive-partitioned subdirectories), a glob
+pattern, or a list of paths and reads all matching `*.parquet` files as one table — every row from each, duplicates
+kept, like SQL `UNION ALL`. Files with differing columns are unioned by column name with nulls for missing optional
+columns.
 
 ```python
 import pathlib
@@ -218,8 +218,7 @@ nt.read_parquet("events").group_by("id").agg(n=nt.count(), ms=col("ms").sum()).c
 
 ## Explode a list column
 
-The native engine has no `explode`: a cell holds one number or one bool, and a list column that a
-computation uses is refused. The Python engine, on the branch `main`, has it.
+The native engine has no `explode`: list columns are refused. The Python engine, on the branch `main`, has it.
 
 ## Enrich with async I/O
 
@@ -229,16 +228,17 @@ result. Look up what you need before the run: for images, a value per scene can 
 
 ## Count the whole stream, sort, take top N
 
-There is no `count`, `sort`, or `limit` verb for a whole dataset, and `group_by` needs a key. Count per
-group, `collect`, then use pyarrow:
+Use `group_by().agg(...)` with no keys for a whole-dataset summary (count, sum, mean, min, max, var, std).
+There is no `sort` or `limit` verb: collect the result, then sort or slice the `pyarrow.Table`:
 
 ```python
 pq.write_table(pa.table({"item": [1, 2, 3, 1], "amount": [4.0, 7.5, 3.0, 2.0]}), "sales.parquet")
 
+total = nt.read_parquet("sales.parquet").group_by().agg(n=nt.count()).collect()
+# [{'n': 4}]
+
 sales = nt.read_parquet("sales.parquet").group_by("item").agg(amount=col("amount").sum(), n=nt.count())
-rows  = sales.collect()
-total = sum(rows["n"].to_pylist())                              # count every row -> 4
-top2  = rows.sort_by([("amount", "descending")]).slice(0, 2)
+top2  = sales.collect().sort_by([("amount", "descending")]).slice(0, 2)
 # [{'item': 2, 'amount': 7.5, 'n': 1}, {'item': 1, 'amount': 6.0, 'n': 2}]
 ```
 

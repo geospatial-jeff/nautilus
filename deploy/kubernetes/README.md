@@ -55,7 +55,7 @@ starts.
 ## Run your own pipeline
 
 A pipeline is a function in a Python file, which the
-[CLI reference](https://geospatial-jeff.github.io/nautilus/cli-reference/#the-pipeline-argument) describes. Put it beside
+[CLI reference](https://geospatial-jeff.github.io/nautilus/cli-reference/#the-target-argument) describes. Put it beside
 a kustomization that takes an overlay, mounts the file into the working directory of the Job's image, and mounts a
 volume for the data in the Job and in the daemons, at the same path:
 
@@ -110,11 +110,11 @@ patches:
 together (`ReadWriteMany`). The daemons only read from it, and need it only for inputs that are files: images and Zarr
 arrays that every pod reaches over HTTP need no volume there, and neither do Parquet files in an S3 bucket. For a
 bucket at AWS, give the service account of the Job and of the daemons a role that may read it, and no key is stored
-anywhere. For another store, give both its `AWS_` variables from a Secret, as both get `NAUTILUS_CLUSTER_SECRET`. The
-[deployment guide](https://geospatial-jeff.github.io/nautilus/deployment/#inputs-and-outputs) has the variables and
+anywhere. For another store, give both its `AWS_` variables from a Secret, as both get `NAUTILUS_CLUSTER_SECRET`. The [deployment guide](https://geospatial-jeff.github.io/nautilus/deployment/#inputs-and-outputs) has the variables and
 the order in which a process looks for credentials.
-Outputs are files that the pod of the Job writes, so they must go to a volume: what a pipeline writes elsewhere is gone
-with the pod.
+Outputs can go directly to S3 (`s3://`, with workers writing Zarr chunks directly in parallel while the Job commits
+metadata last), or to a volume mounted on the Job pod for local paths; what a pipeline writes outside a volume or
+bucket is gone with the pod.
 
 Only the Job runs your Python. The daemons are sent the plan and need neither your file nor the packages it imports,
 but they must have the same version of nautilus as the Job. A pipeline that needs more Python packages needs an image
@@ -128,22 +128,6 @@ run at a time.
 A run fails as a whole when a daemon is lost, and the Job is not tried again: a new run starts from the beginning.
 A daemon that cannot end its part of a failed run ends its own process, and Kubernetes starts its container again.
 
-## Watch a run
-
-With `dashboard` in place of `run`, and `--no-linger` so that the Job ends with the run, the pod of the Job serves the
-[live dashboard](https://geospatial-jeff.github.io/nautilus/dashboard/) for all pods of the run:
-
-```yaml
-args: ["dashboard", "jobs:write", "--memory", "3GB", "--no-linger"]
-```
-
-```
-kubectl -n nautilus-bench port-forward job/nautilus 8787
-```
-
-The page is then at <http://127.0.0.1:8787/>. The server listens only inside the pod, and `port-forward` reaches it there,
-so it needs no Service and no token.
-
 ## Tuning
 
 | knob | where | note |
@@ -151,7 +135,8 @@ so it needs no Service and no token.
 | daemons | `replicas` of the StatefulSet, and `NAUTILUS_DAEMONS` in `base/kustomization.yaml`, which names them | the Job deals each pod a share of the input in proportion to its threads |
 | placement | the overlay | `cross-node` uses the cores of several nodes; `intra-node` shows what a run costs without the network between them |
 | threads | `limits.cpu` of each pod | one per whole CPU of the limit; without a limit one per core of the node |
-| memory | `--memory` and `limits.memory` of each pod | keep `--memory` about a quarter below the limit |
+| memory | `--memory` and `limits.memory` of each pod | without `--memory`, Linux containers default to half of their cgroup limit; setting `--memory` about a quarter below `limits.memory` gives predictable headroom |
+| peer port | `--data-port` of the daemons | `0` (default) picks an ephemeral port; set a fixed port when restricting pod-to-pod traffic with a `NetworkPolicy` |
 | cache | `--cache` of the daemons | the part of `--memory` in which a daemon keeps what it has read from a bucket or over HTTP, mostly for later runs. The pods find each other by the names in `NAUTILUS_DAEMONS`; nothing else has to be set |
 | workload size of the smoke test | `NAUTILUS_BENCH_ROWS` / `_KEYS` in `base/kustomization.yaml` | bigger `_ROWS` = longer, steadier run |
 
@@ -166,7 +151,5 @@ and since it listens on all interfaces of its pod, it refuses to start without o
 sent. On a network that others can read, give the daemons and the Job a certificate as well: mount the files and name
 them in `NAUTILUS_CLUSTER_TLS_CERT`, `_KEY` and `_CA`, which the
 [CLI reference](https://geospatial-jeff.github.io/nautilus/cli-reference/#worker-daemons) describes. Give the daemons no
-Service that is reachable from outside the cluster.
-
-To serve the dashboard to other machines (`--host 0.0.0.0`), put a token into `NAUTILUS_DASHBOARD_TOKEN` from a Secret;
-without one the command refuses to start. The token and the report cross the network unencrypted, so put TLS in front.
+Service that is reachable from outside the cluster, and set `--data-port` on the workers if you restrict pod-to-pod
+traffic with a Kubernetes `NetworkPolicy`.

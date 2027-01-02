@@ -19,12 +19,6 @@ soon as its own bytes are there, while the rest of the request still arrives, so
 
 ## Distributed performance
 
-[`benchmarks/README.md`](https://github.com/geospatial-jeff/nautilus/blob/main/benchmarks/README.md) has the times of ten
-jobs on one to four pods of a Kubernetes cluster on AWS. Each pod has one CPU, and the input is in S3. It also says how to
-run them.
-
-## Benchmarks
-
-The [`benchmarks/`](https://github.com/geospatial-jeff/nautilus/blob/main/benchmarks/README.md) directory holds the
-benchmark suite, and the [performance changelog](https://github.com/geospatial-jeff/nautilus/blob/main/PERFORMANCE_CHANGELOG.md)
-records each optimization and its measured effect.
+[`benchmarks/README.md`](https://github.com/geospatial-jeff/nautilus/blob/main/benchmarks/README.md) has the thirteen
+jobs on one to four pods of a Kubernetes cluster on AWS. Each pod has one CPU, and the input is in S3. It also says
+how to run them and compare two runs with `benchmarks/compare.py`.

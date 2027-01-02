@@ -7,7 +7,6 @@
 .mypy_cache
 .pytest_cache
 .ruff_cache
-.import_linter_cache
 .compose-out
 # The host's build of the engine: large, and the module is for another system but would be packed into the wheel.
 target

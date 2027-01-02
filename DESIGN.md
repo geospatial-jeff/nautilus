@@ -5,8 +5,9 @@ limit for each process. A Python program describes the computation. A compiled e
 that share memory, and returns when the results are written. No Python code touches the data in between.
 
 The engine on `main` was built to be decentralized and entirely streaming. **This one is not there yet.** A run can be
-divided among processes on several machines, which compute as equals, but the process that called `run` plans it,
-writes every output and ends it. A run streams in that no stage waits for the whole input, but the input is listed
+divided among processes on several machines, which compute as equals (and write `s3://` Zarr chunks directly to object
+storage), while the process that called `run` plans it, commits outputs, writes local/Parquet/GeoTIFF outputs, and ends
+it. A run streams in that no stage waits for the whole input, but the input is listed
 before the run begins, and the results can be opened only when it ends. "A run on several processes" says what is
 built, "What attaches later" where the rest fits, and `IMPLEMENTATION_PLAN.md` what is next.
 
@@ -64,7 +65,7 @@ files do not declare theirs.
 
 An operation with a missing operand gives a missing cell, except that `&` and `|` follow Arrow's three-valued logic.
 A filter drops the cells for which its condition is missing. Aggregates skip missing values, and `group_by` skips
-rows whose key is missing, as xarray and pandas do. NaN that an expression computes is a value and spreads. In a
+rows whose key is missing by default (`drop_nulls=True`), or groups them under `null` when `drop_nulls=False`. NaN that an expression computes is a value and spreads. In a
 table, a group without rows is absent; in an array, its cell is missing and its count is 0.
 
 **A mask is carried only where it can matter.** What stands in a cell that the filter drops is not defined, so a column
@@ -175,7 +176,9 @@ Three rules keep the count honest, and breaking one loses data silently:
 ## Memory: one limit in bytes
 
 `memory="2GB"` is a promise about the process as the operating system sees it, not about what the engine
-believes it uses.
+believes it uses. Without `--memory`, the default limit is half of the machine's RAM — or, on Linux inside a container,
+half of the smaller of host RAM and the container's cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`)
+limit.
 
 1. **Fixed bytes are taken before the first read:** what the process already holds, measured at that moment, with the
    Python interpreter, the rasters and the headers in it; the buffers of each thread; and those of the open requests.
@@ -254,7 +257,7 @@ The price is that a deal by estimates is less even than one by the sizes in the 
 not fit is found by the process that opens it, after the run was dealt.
 
 The files must be the same for all. An object in a store has a version, and the calling process sends those that it
-has met. For a local path the blocks and row groups are compared, and a process that finds others refuses the run. The
+has met. For a local path the blocks, row groups, and per-process `(size, mtime)` fingerprints are checked, and a process that finds others refuses the run. The
 values are not compared, because that would take reading them all.
 
 **A process gets a range of the order, not a set of blocks.** Inside its range a process counts ranks from zero, has
@@ -280,7 +283,8 @@ that. A payload that leaves a process leaves its ticket behind, and gets a new o
 mark" is a statement about one process, and these two messages are what joins the processes.
 
 **No two processes can wait for each other.** Only readers wait, each for bytes of its own limit. What a process
-holds for others is set aside before the first read: the state of every group it merges, and room for payloads that
+holds for others is set aside before the first read: the state of every group it merges, and (only on processes that
+actually receive peer payloads) room for payloads that
 have arrived and are not folded in yet. A process whose limit is too small for that refuses the job, with the sizes,
 as a run on one process refuses a limit that its state does not fit into. The bytes of a payload that is sent away
 stay paid for in the sender until the receiver has taken it in, and a receiver takes a payload from a connection only
@@ -303,17 +307,20 @@ that does not answer in time, or that is busy with another run. A daemon then wa
 end its job within ten seconds ends its own process instead, so that whatever started it starts a new one: a daemon that
 hangs would keep its port and its memory. Nothing is resumed, because nothing is saved yet.
 
-**Every two processes of a run have two connections, which are made for the run and closed at its end.** One carries the
-run and one the headers that the caches ask each other for. They do so while the processes plan, when nobody takes
-messages from the connection of the run. The calling process dials every daemon, and of two daemons the one that comes
-first in the roster dials the other, before the run is dealt.
+**Connections are sparse and multiplexed, made for the run and closed at its end.** The calling process opens **one**
+connection to each worker daemon (`N - 1` total), multiplexing run control, data payloads, and cache traffic over the
+same socket via a `"cache:"` control tap. Between worker daemons, a daemon dials only the peer daemons it exchanges
+merger state with (`Deal::peer_neighbors`, on `--data-port` or an ephemeral port if `0`), with the lower-numbered
+daemon dialing the higher-numbered one. On ungrouped or single-group jobs where workers do not exchange merger state
+with each other, workers open zero peer-to-peer connections (`N - 1` star total). Cache requests between workers that
+have no direct peer edge relay through the calling process in at most two hops (acyclic star hub), so every remote
+header is still read from the store only once without maintaining an `N * (N - 1)` TCP mesh.
 No connection is kept for the next run, because the end of a connection then has one meaning: the process at the other end is
 lost to the run, or has given the run up. A caller that gives up before the run only drops its connections, a daemon
 whose caller is gone ends its job, and nothing is sent twice or connected again. A connection that outlived its run
 would need messages for all of that, would have to be watched while no run uses it, and made again when it had broken.
-The price is paid at the start of every run and grows with the square of the number of processes: N processes make
-N(N-1) connections, 12 for four and 240 for sixteen. Each takes the handshake of TCP, that of TLS if there are
-certificates, and the proof of the secret, and a daemon plans only when it has its connections to all the others.
+Each connection takes the handshake of TCP, that of TLS if there are
+certificates, and the proof of the secret, and a daemon plans once its required peer connections are established.
 Every process records when it had its connections, as the event `run.connected`.
 
 **A connection on which nothing arrives for 30 seconds is ended.** Each side of a connection writes a few
@@ -355,8 +362,10 @@ did not need them and crossed the network a second time, and every one of the cl
 cache.
 
 - *The version is part of the key.* groupcache assumes that the value of a key never changes. An object can be replaced
-  under its name, so the key has the `ETag`. A run learns it from the first answer for an object, which it always takes
-  from the store, and only then finds what an earlier run has kept.
+  under its name, so the key carries the `ETag` (falling back to `Last-Modified` / `Content-Length` on unversioned HTTP
+  servers). Local files record `(size, mtime)` per process to detect mid-run replacement. A run learns the remote
+  version from the first answer for an object, which it always takes from the store, and only then finds what an earlier
+  run has kept.
 - *A daemon keeps its cache from run to run, and the calling process does not,* because it ends with its run. A run that
   is divided like an earlier one finds its chunks where they are needed. One that is divided in another way reads those
   again that another process has, which costs a request and no wrong value.
@@ -378,6 +387,11 @@ one lost packet would hold up every answer.
 each open one, so one lookup answers all that wait for it and those that follow shortly. On EKS, where each connection
 still asked by itself, a pod sent the name server of the cluster 600 packets in one run on S3. In most runs on four
 pods a few of the answers were lost, and each lost answer kept a thread waiting for 5 seconds.
+
+**Per-store concurrency adapts to throttling, and credential lookups are bounded.** Each store holds an AIMD slot
+limiter (`AdaptiveSlots`) that halves effective concurrency on HTTP `429`/`503` (debounced over a cooldown window) and
+recovers additively after clean request windows. AWS IAM/IMDS/Pod-Identity/STS credential fetches use a 10 s read
+timeout and capped retries so a missing role fails promptly rather than stalling a run.
 
 An address never says how its store is reached. The endpoint and the credentials of a bucket come from the
 environment of the process that reads, so no plan, `explain` text, report or error holds a credential, and a daemon,
@@ -493,7 +507,7 @@ same byte ranges.
 bring joins, sorts, spill and SQL. But its operators know no unit smaller than their whole input: they finish at its
 end, cannot wait for memory, and count only the bytes they declare. Arrays, shared scans, the memory limit, arriving
 data and checkpoints would all be built around it, and then it runs one aggregate. It adds 21 MB, and 105 s to a clean
-build. *Reconsider* when a job needs a join, a sort, SQL, text keys or a grouping larger than memory: a table step can
+build. *Reconsider* when a job needs a join, a sort, SQL, or a grouping larger than memory: a table step can
 call DataFusion from one operator, behind one crate, whose input ends at each checkpoint. Do not write those operators
 here.
 
@@ -518,8 +532,6 @@ now.
 
 | Later | Where it attaches |
 |---|---|
-| **Integer keys without a narrow range** | A hash table held in the scan, with one merger per range of hashes. Its size is not known beforehand, so it takes the bytes it needs and the reader pauses until they are given back. If it alone exceeds the limit the run fails and names it; there is no spill to disk |
-| **Array outputs for any window** | A step between state and encode that glues chunks from neighbouring blocks. What it holds is paid for like state |
 | **Resume a killed run** | A manifest names the last saved rank, the state files and the finished outputs. A restarted run loads them and starts its list of splits at that rank. The plan must be the same, so a plan can be written to a file and compared |
 | **Scenes that arrive over time** | The list of splits grows, and ranks are given in order of arrival. The operators do not change. More blocks stay open, so the state and the checkpoint are larger |
 | **Event time** | For a list, the planner computes the rank at which a group closes. For arriving data the source declares it: once it has seen a time later than the group's end plus the allowed delay, the group closes at the current rank. A scene that comes later is counted and reported, not dropped silently |

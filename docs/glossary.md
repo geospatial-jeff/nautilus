@@ -43,7 +43,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Transform** — A `filter` or a `select`: it computes from the columns of a cell and needs no other
   cell. The transforms of all outputs are compiled into one `Program`, which the scan runs.
 - **Sink** — The end of the graph: it consumes the result of one output (`Sink`; for `write_parquet`,
-  `write_zarr` and `collect`). It publishes the output atomically at commit (completing a multipart upload,
+  `write_zarr`, `write_geotiff` and `collect`). It publishes the output atomically at commit (completing a multipart upload,
   writing root `zarr.json` last, or renaming a staged local path), so an incomplete output cannot be opened.
 - **Stage** — One of the steps that the engine divides every run into (`Stage`). **scan** decodes,
   filters and computes, and folds state that is small; **state** folds what the scan sends or merges what
@@ -72,7 +72,7 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   and `group_by(...).agg(...)`, which count as one. `drop`, `rename` and `with_column` add a `select`, and
   `count_by` a `group_by`. A terminal is what plans and runs the Dataset:
   `collect`, or `nt.run` for one or more outputs.
-- **Output** — A Dataset and where its rows go, as `write_parquet` and `write_zarr` return it
+- **Output** — A Dataset and where its rows go, as `write_parquet`, `write_zarr`, and `write_geotiff` return it
   (`nautilus.Output`). The outputs of one run read the same input and share its scan.
 - **Expression** — A value per cell, computed from the columns of the same cell, such as
   `col("a") * col("b")` (`nautilus.Expr`). It is a description that the engine compiles, not a Python
@@ -142,7 +142,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Keyed state** — What `group_by` keeps per key while cells arrive (for example, a running sum and
   count per station, from which the mean is made at the end) (`State`).
 - **Key** — The value, or combination of values, by which `group_by` puts cells together (for example, the
-  station of a reading). Rows with the same key share state. A row whose key is missing is left out.
+  station of a reading). Rows with the same key share state. A row whose key is missing is left out by default
+  (`drop_nulls=True`), or placed in a `null` group when `drop_nulls=False`.
 - **Group** — The cells with the same key. Where `explain` and `DESIGN.md` say that a group *closes*, they
   mean the part of the key that is constant within an item, such as the month. The state of
   a month is finished after the last split of that month, and that of an **owner** already after the last one
@@ -151,7 +152,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   yet. The largest amount open at once decides how much memory a run needs at least.
 - **Key layout** — How a key that varies within an item becomes a place in the state (`KeyLayout`): the
   cell's place in its block (`Cell`), the place along one dimension (`Axis`), the label in a raster
-  (`Raster`), or the value of an integer column whose range is narrow (`Range`).
+  (`Raster`), the value of an integer column whose range is narrow (`Range`), or a hash table (`Hash`) for
+  wide-range/computed integers, strings, dates/timestamps, composite keys, and `drop_nulls=False`.
 - **Raster** — An array of integer labels in the shape of the window, such as the number of the field that
   each pixel belongs to (`nautilus.Raster`, made by `nt.raster`). It can only be a key.
 - **Owner** — The one instance of the state stage that holds the state of a block, when the result
@@ -183,10 +185,11 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 - **Reader** — The thread that admits the splits in rank order, each when its bytes and the state it opens
   fit into the memory limit. Each process of a run has one, for its own splits.
 - **Memory limit (`memory`)** — The bytes that a whole process may use, the Python interpreter
-  included. What the process holds already and the buffers of all threads are set aside before the first
+  included. On Linux without `--memory`, it defaults to half of the smaller of host RAM and the container's
+  cgroup memory limit. What the process holds already and the buffers of all threads are set aside before the first
   read; splits and state are paid for out of the rest. Each process of a run has its own limit. In a run on
-  several, a process also sets aside the state of the groups whose home it is, and room for what other
-  processes send it.
+  several, a process also sets aside the state of the groups whose home it is, and (only if it receives peer
+  payloads) room for what other processes send it.
 - **Backpressure** — Flow control in which a slow consumer slows its producers. A split gives its bytes back
   only when it is finished, so while the compute threads are behind, the next split does not fit and the
   reader waits.
@@ -197,7 +200,8 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
   the interpreter lock (GIL) until it returns.
 - **Calling process** — The process in which `nt.run` or `nautilus run` was called. It is the whole run,
   unless `daemons` names worker daemons. Then it plans, deals the splits, computes a share like every other
-  process, and alone has the sinks. The report calls it `local`.
+  process, commits outputs, and writes local, Parquet, and GeoTIFF outputs (while `s3://` Zarr chunks are written
+  directly by every worker). The report calls it `local`.
 - **Worker daemon** — A long-lived process that `nautilus worker` starts and that takes part in the runs
   that name it, one run at a time. It runs no Python of the pipeline: it is sent the plan document, opens
   the inputs itself and computes its share on its own threads, inside its own memory limit. The report
@@ -216,15 +220,15 @@ engine has, such as the keyed shuffle, are in the glossary on the branch `main`.
 
 ## Cross-worker connections
 
-A run on one process has none. Between the processes of a run on several, the calling process has
-two connections to every worker daemon and every daemon two to every other. One carries the job and the words that
-start and end a run, the parts of groups that the deal cut, and compressed results on their way to the calling
-process. The other carries the headers that the processes ask each other's **cache** for. No cell crosses: every process
-decodes what it reads.
+A run on one process has none. Between the processes of a run on several, the calling process opens **one**
+connection to each worker daemon, multiplexing run control, data payloads, and cache requests over the same
+socket. Worker daemons connect only to the peer daemons they exchange merger state with (`Deal::peer_neighbors`),
+and cache requests between non-peered workers relay through the calling process in at most two hops. No cell
+crosses: every process decodes what it reads.
 
 - **Bind address** — The interface and port on which a worker daemon listens. A daemon has two: the one
-  that the calling process dials (`--listen`), and one for the other daemons, on a port that the system
-  picks (`--bind`).
+  that the calling process dials (`--listen`), and one for peer daemons (`--bind` and `--data-port`, where
+  `0` lets the system pick an ephemeral port).
 - **Advertised address** — The host under which a worker daemon tells the other daemons to dial it
   (`--advertise`). It differs from the bind address when a daemon listens on every IPv4 address of its
   machine: `0.0.0.0` is where it listens, and its DNS name is where others find it.

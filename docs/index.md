@@ -54,7 +54,7 @@ stations.agg(mean=col("temperature").mean()).collect(threads=4)
 
     ---
 
-    Tables enter and leave as Arrow — `collect` returns a `pyarrow.Table`. Arrays are read from Zarr and GeoTIFFs and written as Zarr.
+    Tables enter and leave as Arrow — `collect` returns a `pyarrow.Table`. Arrays are read from Zarr v3 and GeoTIFFs and written as Zarr v3 or Cloud-Optimized GeoTIFFs.
 
     [:octicons-arrow-right-24: Glossary](glossary.md)
 

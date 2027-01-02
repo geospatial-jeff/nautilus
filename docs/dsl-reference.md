@@ -55,7 +55,8 @@ Python code runs between the start of a run and its result.
 | `.count_by(key, count_col="count")` | Rows per key: short for `.group_by(key).agg(count=nt.count())`. |
 
 There is no `map`, `flat_map`, `apply`, `map_async`, `tokenize` or `explode`: the first four take a Python
-function, and the last two need text or lists in a cell, which holds a number or a bool. The Python engine on
+function, and the last two need text manipulation or list cells (strings, dates, and timestamps are supported as
+grouping keys and ungrouped pass-through columns, not inside per-cell expressions). The Python engine on
 the branch `main` has them.
 
 A name that is absent from the data raises at the verb if the verb before it says which columns there are, as
@@ -162,9 +163,9 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 |---|---|
 | `.collect()` | Run and return the rows as a `pyarrow.Table`; `.to_pylist()` on it gives `{column: value}` dicts. Takes the options of `nt.run`. |
 | `.run()` | The same, with the report beside the rows: returns a `RunResult`, whose `.to_table()` gives the rows and whose `.telemetry` is the `RunReport`. |
-| `nt.run([outputs], threads=None, memory=None, telemetry=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
+| `nt.run([outputs], threads=None, memory=None, telemetry=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's (or Linux container's cgroup) memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
 | `await .run_async()`, `await nt.run_async([outputs])` | The same in a program with an event loop, which stays free during the run. Cancelling the task ends the run. |
-| `.write_parquet(path)` | An output for `nt.run`: one Parquet file (`s3://bucket/key.parquet` or local path) with a row per group. |
+| `.write_parquet(path)` | An output for `nt.run`: one Parquet file (`s3://bucket/key.parquet` or local path) with the rows of the dataset (grouped or ungrouped). |
 | `.write_zarr(path, shard_shape=None)` | An output for `nt.run`: a Zarr v3 group (`s3://bucket/prefix.zarr` or local path) with an array per output column, preserved 1-D coordinate arrays, CF/GeoZarr CRS & affine transform attributes (`proj:code`, `geo:transform`), inline consolidated metadata, and optional Zarr v3 `sharding_indexed` sharding via `shard_shape`. |
 | `.write_geotiff(path)` | An output for `nt.run`: a Cloud-Optimized GeoTIFF (`s3://bucket/out.tif` or local path) with a front-loaded IFD, Deflate-compressed tiles, and preserved CRS/affine geotransform tags, for a single- or multi-band 2-D array of uniform data type. |
 | `nt.explain([outputs])` | What a run would do, as text, without running it. Takes `threads`, `memory` and `daemons` of `nt.run`. |

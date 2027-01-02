@@ -1,6 +1,6 @@
 # Nautilus — project guidance
 
-Nautilus is a decentralized, entirely-streaming parallel compute framework. In a distributed system the
+Nautilus is a streaming parallel compute framework over chunked arrays and tables. In a distributed system the
 documentation carries as much of the design as the code does: invariants, why-not alternatives, and the
 contracts between processes are mostly invisible in the code itself. A wrong or stale doc misleads every
 future reader.
@@ -46,7 +46,7 @@ the *what-not-to-do*. A sentence that restates the code or the file tree is dele
 | README | just found the project | What is this, why should I care, how do I run it? |
 | DESIGN.md | about to build on or change it | Why is it built this way? |
 | IMPLEMENTATION_PLAN.md | building it now | What's done, what's next? |
-| Reference docs (glossary, CLI, telemetry) | looking one thing up | What does this term / command / metric mean? |
+| Reference docs (glossary, CLI, DSL, API) | looking one thing up | What does this term / command / verb mean? |
 | Module docstring (top of file) | about to edit this file | What is this file's job, and what invariants must I not break? |
 | Function / class docstring | calling it | What's the contract — arguments, result, gotchas? |
 | Inline comment | reading this exact line | Why this, instead of the obvious thing? |
@@ -66,8 +66,8 @@ This is the rule you must not break.
 - The **line-level reason** lives in an inline comment.
 
 Telemetry shows all three: that nautilus emits facts and not verdicts is a design decision, so it
-lives in DESIGN.md. That the recorder is single-writer and lock-free is a property of that code, so it
-lives in `recorder.py`'s docstring. That one line skips a catalog lookup is local, so it lives in an
+lives in DESIGN.md. That per-instance counters use lock-free atomics is a property of that code, so it
+lives in `nautilus-telemetry`'s module doc. That one line skips a branch on an empty strip is local, so it lives in an
 inline comment there. None of the three repeats anywhere else.
 
 Before you call a change done, re-read the docs you touched and confirm: no fact appears at two
@@ -87,19 +87,17 @@ delete it from every altitude but the right one.
 - **Plain English, no decoration.** NO metaphors or slogans ("cheat-sheet", "first-class", "under the
   hood", "ships the data agents use to build it"). State the fact.
 - **Match the code's words.** Use the exact names the code uses; never substitute synonyms.
-- **Never edit generated docs.** `docs/telemetry-reference.md` is generated from the catalog — change
-  the source and regenerate, never hand-edit the output.
 
 ### Example
 
 This is a module list with adjective glosses; it only parses if you already know the code, and it
 puts file-tree facts into a doc whose reader wants the *decision*:
 
-> the instruments (`model`), the metric `catalog` (the frozen source of truth …), the per-actor
-> `recorder` (single-writer, lock-free, zero-cost when off), and the `registry`
+> the `Stage` runner, the `Catalog` (the frozen source of truth …), the per-instance `Recorder`
+> (single-writer, lock-free, zero-cost when off), and the `Registry`
 
 At the design level, explain the decision instead and let the implementation details live in the code:
 
 > Instrumentation on the hot path only records raw numbers — it never assembles the report — so a run
-> pays as little as possible for telemetry. import-linter forbids the per-record code from importing
-> the report layer, so report-building can't creep onto the hot path.
+> pays as little as possible for telemetry. Snapshots are built on demand by whoever asks for a report,
+> so report-building never runs on a compute thread.

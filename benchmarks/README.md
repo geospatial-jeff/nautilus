@@ -1,6 +1,6 @@
 # Benchmarks
 
-Twelve jobs on real data, each run on one to four pods of a Kubernetes cluster with one CPU each. They show how close a run
+Thirteen jobs on real data, each run on one to four pods of a Kubernetes cluster with one CPU each. They show how close a run
 on N pods comes to taking an Nth of the time on one. Every result is compared with an expected one that pyarrow, numpy or
 rasterio computed, and never nautilus.
 
@@ -21,6 +21,7 @@ keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a
 | `monthly-means` | The mean of two bands in each month of three years | 607 Sentinel-2 scenes of one tile: 1,214 small GeoTIFFs, 6.4 GB |
 | `provider-zones` | Per `(provider, pickup zone)` across Q1: trips, mean & sample std of net fare, any fare > \$100, filtered to ≥ 1,000 trips (hash-table composite string+int64 `group_by`, S3 glob, post-agg `filter`/`select`) | 3 Parquet files of NYC FHVHV 2024 (~60M rows) |
 | `high-fare-trips` | Ungrouped filter & projection of Jan–Feb trips over \$250 with `when`/`sqrt`/`between` and pass-through strings & timestamps, written to Parquet (multi-path list, streaming `Scan -> Encode`) | 2 Parquet files of NYC FHVHV 2024 (~40M rows) |
+| `ndvi-cog` | Non-block-aligned Sentinel-2 window written in one scan as both a Cloud-Optimized GeoTIFF (`write_geotiff`) and a sharded Zarr v3 group (`shard_shape=[2048, 2048]`) with preserved CRS, affine transform, and 1-D pixel-center coordinates | 26 Sentinel-2 GeoTIFFs (red & nir), 4.4 GB |
 
 A new test belongs here if it runs a part of the engine that none of these does. What a verb means is tested in `tests/`.
 

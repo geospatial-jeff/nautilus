@@ -68,8 +68,8 @@ Without `AWS_SKIP_SIGNATURE`, a process takes the first credentials it finds, in
 3. The role of a task on ECS, at the address in `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`.
 4. The role of a pod with EKS Pod Identity, at the address in `AWS_CONTAINER_CREDENTIALS_FULL_URI`, with the token
    in the file that `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` names.
-5. The role of the machine, which only a machine at AWS has. Elsewhere that request fails, and the run with it after
-   about fifteen seconds.
+5. The role of the machine (EC2 IMDS), which only a machine at AWS has. Elsewhere that lookup is bounded by a 10 s
+   read timeout and capped retries so a missing role fails promptly rather than stalling.
 
 A pod at AWS therefore needs no key: give it a role, which sets the variables of 2 or 4 for you. If keys are set as
 well, the keys are used. A process asks for the credentials of a role when it first reads from a bucket, keeps them
@@ -92,8 +92,8 @@ therefore take the exit code at its word, but has to give each run a new path or
 | Exit code | What a scheduler should do |
 |---|---|
 | `0` | nothing; the outputs are complete |
-| `1` | the engine refused the pipeline or the run failed. Try again only if the message names a cause that passes, such as a server that did not answer or a worker daemon that was lost |
-| `2` | nothing helps but a change: the pipeline could not be loaded, an option is wrong, or the cluster secret cannot be used |
+| `1` | pipeline loading error, invalid option or cluster secret, refused plan, or failed run. Try again only if the message names a transient cause, such as a server that did not answer or a worker daemon that was lost |
+| `2` | CLI argument syntax error; fix the command before retrying |
 
 A failed run starts again from the beginning. `docker stop` ends a run as Ctrl-C does, without outputs.
 
@@ -105,8 +105,9 @@ A run on several machines has two roles. Both are the same image and the same co
   computes a share of the input on its own threads, inside its own memory limit. Then it waits for the next run; it
   serves one at a time.
 - **`nautilus run --daemons <roster>`** — the process that calls them. It divides the input into parts,
-  deals them among itself and the daemons in proportion to their threads, computes its own share, and
-  writes every output. Its report has the rows of all processes: its own as `local`, and those of the first daemon of
+  deals them among itself and the daemons in proportion to their threads, computes its own share, commits outputs, and
+  writes local, Parquet, and GeoTIFF outputs (while `s3://` Zarr chunks are written directly by every worker). Its
+  report has the rows of all processes: its own as `local`, and those of the first daemon of
   the roster as `worker-0@` and the host that the daemon advertises. In Python the roster is an argument:
   `nt.run(outputs, daemons=[("worker-0", 9000), ("worker-1", 9000)])`.
 
@@ -128,11 +129,15 @@ What has to be in place:
   machine, on a file system that they share or as copies, and an HTTP address or a bucket must answer all of them. A
   daemon needs the variables of a bucket in its own environment, because the plan it is sent holds only the address.
   A relative path is a file in the working directory of each process. A daemon that finds files of another layout
-  than the calling process, such as other names, sizes or row groups, refuses the run before any data is read. Values
+  than the calling process, such as other names, sizes or row groups, refuses the run before any data is read, and
+  mid-run modifications are detected via store `ETag` (falling back to `Last-Modified`/`Content-Length` on unversioned
+  HTTP servers) and per-process local `(size, mtime)` fingerprints. Values
   are not compared: a copy with the same layout and other values is not noticed, and its values end in the result. So
   keep copies the same.
-- **Only the calling process writes.** The outputs are files on its machine. The daemons send it what they have
-  computed, so a result as large as its input passes through that one machine.
+- **Direct S3 Zarr writes vs. calling-process outputs.** For `s3://` Zarr outputs, every worker writes its finished
+  chunks directly to the bucket and sends only a receipt to the calling process, which commits the Zarr metadata last.
+  Local outputs, Parquet files, and GeoTIFFs are written by the calling process, so their encoded parts cross to that
+  machine.
 - **The calling process dials each daemon** once at the address of `--listen` (multiplexing cache and run traffic on
   one connection), **and daemons dial only the peer daemons they exchange merger state with** at the host of
   `--advertise` and the port of `--data-port` (or an ephemeral port if `--data-port` is omitted or `0`). Setting

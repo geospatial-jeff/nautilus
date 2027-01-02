@@ -46,8 +46,8 @@ flowchart LR
 
 State is paid for in the same way, with the first split of its group, and given back when the group's result
 has been written. Only the reader ever waits: the threads that compute can always finish what they have begun,
-and that is what frees memory. You need to configure nothing; the limit is half of the machine's memory unless
-you set another, such as `memory="2GB"`.
+and that is what frees memory. You need to configure nothing; the limit is half of the machine's (or Linux
+container's cgroup) memory unless you set another, such as `memory="2GB"`.
 
 ## Scaling out
 
@@ -57,26 +57,28 @@ because no Python code runs between the start of a run and its result, so the GI
 
 **`daemons`** adds the cores of other machines. It names **worker daemons**: processes that `nautilus worker` has
 started there, and that wait for runs. The run is then divided among the process that called it and the daemons.
-Each reads, decodes and folds a share of the splits, in proportion to its threads, and the calling process
-writes the outputs.
+Each reads, decodes and folds a share of the splits, in proportion to its threads. For `s3://` Zarr outputs every
+worker writes its finished chunks directly to the bucket and the calling process commits metadata last; local, Parquet,
+and GeoTIFF outputs are written by the calling process.
 
 A third argument, **`memory`**, is the limit described above. It costs speed only when it is small: fewer
 splits then fit at a time, and threads run out of work. Every process of a run has a limit of its own.
 
 | Call | Compute threads | Memory limit |
 |---|---|---|
-| `nt.run(outputs)` | one per core | half of the machine's memory |
-| `nt.run(outputs, threads=4)` | 4 | half of the machine's memory |
+| `nt.run(outputs)` | one per core | half of the machine's (or container's cgroup) memory |
+| `nt.run(outputs, threads=4)` | 4 | half of the machine's (or container's cgroup) memory |
 | `nt.run(outputs, threads=4, memory="2GB")` | 4 | 2 GB |
 | `nt.run(outputs, threads=4, memory="2GB", daemons=[("worker-0", 9000)])` | 4 here, and those that the daemon was started with | 2 GB here, and the limit that the daemon was started with |
 
 `collect()` takes the same arguments. [Deployment](deployment.md#several-machines) says how to start daemons and
 what every machine of a run needs.
 
-Whatever the width, the graph you wrote is unchanged. A stateless step like `filter` processes different
-splits on different threads. A **keyed** step, `group_by`, needs every cell with the same key in one place, and
-how it gets there depends on the size of the state. Small state, such as a sum per field, is folded by each
-instance of the scan for itself, and a **merger** adds the parts up. One value per pixel is too much to hold
+Whatever the width, the graph you wrote is unchanged. An ungrouped pipeline (`filter`/`select` without `group_by`)
+streams directly from `scan` to `encode`. A **keyed** step, `group_by`, needs every cell with the same key in one
+place, and how it gets there depends on the key and state size. Narrow integer keys, rasters, and 1-D axes use
+flat arrays folded inside each scan instance and merged by a **merger**; wide-range integers, strings, dates,
+timestamps, and composite keys use a per-instance hash table merged by key. One value per pixel is too much to hold
 several times, so every **block** of the image has one **owner**, and the scan sends it the cells.
 
 ```mermaid
@@ -94,8 +96,9 @@ identical at any width, except that sums of floats can differ in the last digits
 Between processes the same holds for groups. The plan puts the splits of a group next to each other, and each
 process gets one range of that order, so most groups are read by one process and finished there. A group that
 lies across the boundary of two ranges is folded in part by each of the two, and one of them merges the parts.
-So no cell leaves the machine that read it: what crosses is what a group has been folded to, and the compressed
-results on their way to the calling process.
+So no cell leaves the machine that read it: what crosses is what a group has been folded to, and (for local, Parquet,
+and GeoTIFF outputs) the compressed results on their way to the calling process — while `s3://` Zarr chunks are written
+directly from each worker to object storage.
 
 ## Progress is counted
 
@@ -138,7 +141,8 @@ flowchart TB
 
 These four stages are the same for every computation; what differs is what the plan has them do. Every process
 of a run on several has them, with a fifth between state and encode that merges the groups of which several
-processes have a part, and with the sink in the calling process alone. The plan
+processes have a part; the sink commits outputs in the calling process (while `s3://` Zarr chunks are written directly
+from every worker's encode stage). The plan
 document is plain data and has no place for a Python function, which is why everything you compute has to be an
 expression, and why a worker daemon needs none of your code.
 

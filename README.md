@@ -66,7 +66,8 @@ Full command reference: [`docs/cli-reference.md`](docs/cli-reference.md).
 ## Running on several machines
 
 A run is one process unless you name worker daemons. Then it is divided among your process and them: each reads and
-computes a share of the input, and your process writes the outputs.
+computes a share of the input. For `s3://` Zarr outputs every worker writes its finished chunks directly to the bucket
+and your process commits the metadata last; local outputs, Parquet files, and GeoTIFFs are written by your process.
 
 ```bash
 # on each machine: a daemon that waits for runs, under the name at which the other daemons reach it
@@ -93,29 +94,28 @@ docker compose up --build      # builds the image, starts the daemons, runs the 
 
 ## Status
 
-A prototype, being built. **This is all that a computation can consist of today:**
+**What a computation can consist of today:**
 
 | Step | What there is |
 |---|---|
-| Read | `read_geotiff`, `read_zarr` (format 3), `read_parquet` |
-| Per cell | `filter` and `select` with `+ - * /`, comparisons, `& \| ~`, `is_in`, `cast` |
-| Per group | `group_by(...).agg(...)` with `sum`, `count`, `min`, `max`, `mean` |
-| Key | a column of the table of scenes, a dimension, a raster of labels, or one integer column whose values span at most 4,194,304 |
-| Result | `write_zarr`, `write_parquet` or `collect`, each only after `group_by(...).agg(...)` |
+| Read | `read_geotiff` (optional `window`, arbitrary non-block-aligned windows), `read_zarr` (Zarr v3 only, including `sharding_indexed`), `read_parquet` (files, directories, Hive partitions, globs, path lists, schema union) — on local disk, HTTP, or S3 (`s3://`) |
+| Per cell | `filter`, `select`, `drop`, `rename`, `with_column` with `+ - * / % **`, unary `-`, `abs`, `sqrt`, `log`, comparisons, `between`, `& \| ~`, `is_in`, `is_null`, `is_not_null`, `fill_null`, `when`/`then`/`otherwise`, `lit`, `cast` |
+| Per group | `group_by(...).agg(...)` (including 0-key global aggregations and `drop_nulls=False`) with `sum`, `count`, `min`, `max`, `mean`, `var`, `std`, `any`, `all`; post-aggregation `filter` and `select` |
+| Key | narrow integer columns (flat-array fast path), arbitrary-range/computed integers, strings, dates/timestamps, multi-column composite keys (hash table), item columns, Zarr coordinates/dimensions, or a 2-D `nt.raster` of labels |
+| Result | `write_parquet`, `write_zarr` (preserving 1-D coordinates, CRS/transform attributes, inline consolidated metadata, and optional `shard_shape`), `write_geotiff` (Cloud-Optimized GeoTIFF), or `collect` — both ungrouped and after `group_by(...).agg(...)`, to S3 (`s3://`) or local paths |
 
-There are no joins, no sorts and no functions of your own. A plan that cannot run raises an error before any data is
-read, and `nt.explain(outputs)` shows what the engine would do with one that can. The
+There are no joins, no sorts and no Python functions on the data path. A plan that cannot run raises an error before any
+data is read, and `nt.explain(outputs)` shows what the engine would do with one that can. The
 [DSL reference](docs/dsl-reference.md) has every verb and its rules.
 
-[`benchmarks/`](benchmarks/README.md) has ten jobs that run on one to four pods of a Kubernetes cluster, with their times,
-and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) says what is built next.
+[`benchmarks/`](benchmarks/README.md) has thirteen jobs that run on one to four pods of a Kubernetes cluster, with their
+times, and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) records what is built and what is deferred.
 [`DESIGN.md`](DESIGN.md) says why the engine is built the way it is. The earlier engine, written in Python, is on the
 branch `main`, and the published documentation describes that one until this branch is merged.
 
 ## Build and test
 
-You need Rust 1.101 or later, [uv](https://docs.astral.sh/uv/), and macOS or Linux. So far the engine has only been
-run on macOS.
+You need Rust 1.101 or later, [uv](https://docs.astral.sh/uv/), and macOS or Linux (x86-64 or ARM64).
 
 ```sh
 uv venv --python '>=3.14' && uv sync                # Python and the tools, in .venv

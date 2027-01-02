@@ -52,10 +52,9 @@ services:
     image: nautilus:latest
     # Each process starts a thread per core that its container may use, so `cpus` sets the threads as well.
     cpus: 2
-    # What the container may use before the kernel kills it. The kernel also counts files that were just written, and the
-    # engine promises only to stay below its own limit, so --memory is the smaller of the two. Without --memory
-    # the engine would take half of the memory of the whole machine, because it does not see mem_limit. The same
-    # holds for the daemons.
+    # What the container may use before the kernel kills it. Without --memory, Linux containers default to half of
+    # their cgroup mem_limit; setting --memory 1500MB explicitly here uses more of the 2g container while keeping
+    # headroom for page cache and kernel overhead. The same holds for the daemons.
     mem_limit: 2g
     environment:
       <<: *cluster-env

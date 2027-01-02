@@ -74,7 +74,7 @@ Choose run scope based on where you are in the loop:
   ```sh
   make -C infra/eks test ARGS="--tests zone-revenue satellite-images --pods 1 4 --runs 1" RESULTS=results/<label>.jsonl
   ```
-- **Full benchmark sweep** (all 10 jobs, 1–4 pods, 3 rounds — ~12–15 min):
+- **Full benchmark sweep** (all 13 jobs, 1–4 pods, 3 rounds — ~12–15 min):
   ```sh
   make -C infra/eks test RESULTS=results/<label>.jsonl
   ```

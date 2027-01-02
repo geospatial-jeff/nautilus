@@ -56,9 +56,10 @@ spec:
         - name: worker
           image: nautilus:latest # override to your registry via the kustomization `images:` transformer
           # --listen: where the Job dials. --advertise: the host at which the other daemons reach this one, the pod IP,
-          # which routes from pod to pod across nodes. --bind 0.0.0.0: the listener for them accepts on all interfaces.
-          # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half
-          # of the memory of the node. --cache: how much of it keeps what the daemons have read from a bucket or over
+          # which routes from pod to pod across nodes. --bind 0.0.0.0: the listener for them accepts on all interfaces
+          # (add --data-port <port> to fix the peer port for a NetworkPolicy).
+          # --memory: set below limits.memory for predictable headroom (without --memory, Linux containers default to
+          # half of their cgroup limit). --cache: how much of it keeps what the daemons have read from a bucket or over
           # HTTP. Each keeps what it has read itself, so all of them together hold as many times this as there are daemons.
           args: ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0", "--memory", "3GB", "--cache", "1GB"]
           ports:

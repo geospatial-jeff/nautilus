@@ -17,8 +17,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: uv run maturin develop --release --locked
-      - run: uv run pytest -q
-      - run: uv run mypy
-      - run: uv run ruff check .
-      - run: uv run black --check .
+      - run: uv run --no-sync maturin develop --release --locked
+      - run: uv run --no-sync pytest -q
+      - run: uv run --no-sync mypy
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync black --check .

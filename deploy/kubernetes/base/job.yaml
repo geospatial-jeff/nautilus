@@ -1,7 +1,7 @@
 # One run of `nautilus`, which this pod divides among itself and the worker daemons: a count by key over 20 million rows
 # that the pipeline makes itself. A Job and not a Deployment, because a run ends; the daemons stay for the next one.
-# This pod writes every output. Without the roster, and the init container that waits for its daemons, it does the
-# whole run alone.
+# This pod commits every output (and writes local/Parquet/GeoTIFF outputs; workers write s3:// Zarr chunks directly).
+# Without the roster, and the init container that waits for its daemons, it does the whole run alone.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -49,8 +49,8 @@ spec:
       containers:
         - name: nautilus
           image: nautilus:latest # override to your registry via the kustomization `images:` transformer
-          # --memory: must be below limits.memory. The engine does not see that limit, and without --memory takes half of
-          # the memory of the node. It limits this pod; each daemon has a limit of its own.
+          # --memory: set below limits.memory for predictable headroom (without --memory, Linux containers default to
+          # half of their cgroup limit). It limits this pod; each daemon has a limit of its own.
           args: ["run", "compose_job:keyed", "--memory", "3GB", "--show", "summary"]
           env:
             # The same secret as the daemons have.

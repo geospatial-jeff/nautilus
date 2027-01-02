@@ -20,7 +20,7 @@ can be divided.
 The function returns what to compute:
 
 - a `Dataset`, whose rows are collected, or
-- an `Output` or sequence of `Output`s, as `write_parquet` and `write_zarr` return them.
+- an `Output` or sequence of `Output`s, as `write_parquet`, `write_zarr`, and `write_geotiff` return them.
 
 The module is looked up in the working directory first. With this as `jobs.py`, `jobs:totals` is a dataset and
 `jobs:write` writes the same rows to a file:
@@ -77,13 +77,13 @@ nautilus run TARGET [options]
 | argument / option | default | description |
 |---|---|---|
 | `TARGET` | required | `module:function` returning a `Dataset`, `Output`, or sequence of `Output`s |
-| `--telemetry` | `counters` | `off` / `counters` / `events` / `full` |
+| `--telemetry` (alias `--tier`) | `counters` | `off` / `counters` / `events` / `full` |
 | `--show` | `summary` | `summary` / `json` / `none` |
 | `--save PATH` | none | write the full JSON report to `PATH`; also written when a run fails |
 | `--head` | `10` | rows of collected output to preview (`0` for none) |
 | `--threads` | one per core | threads that compute in this process |
-| `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
-| `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process, which writes the outputs |
+| `--memory` | half of the machine's (or Linux container's cgroup) memory | limit on the whole of this process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
+| `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process (for `s3://` Zarr outputs every worker writes its own chunks directly to S3 and this process commits metadata; local, Parquet, and GeoTIFF outputs are written by this process) |
 
 Example: `uv run nautilus run jobs:totals --show json --save report.json`
 With limits: `uv run nautilus run jobs:write --threads 4 --memory 2GB`
@@ -102,7 +102,7 @@ nautilus explain TARGET [options]
 |---|---|---|
 | `TARGET` | required | `module:function` returning a `Dataset`, `Output`, or sequence of `Output`s |
 | `--threads` | one per core | plan for this number of threads in this process |
-| `--memory` | half of the machine's memory | plan for this limit on this process |
+| `--memory` | half of the machine's (or Linux container's cgroup) memory | plan for this limit on this process |
 | `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); plan for a run that is divided among them and this process |
 
 With `--daemons` the daemons must be running, because each is asked for its threads and its memory limit; they read
@@ -125,16 +125,17 @@ nautilus worker [options]
 |---|---|---|
 | `--listen` | `127.0.0.1:9000` | `HOST:PORT` that a run dials, the one to name in `--daemons`; port `0` is any free one |
 | `--advertise` | `$NAUTILUS_ADVERTISE_HOST` or `--listen` host | the host at which the other daemons of a run reach this one: its DNS name or its address in their network |
-| `--bind` | `--listen` host | interface of a second port, which the system picks and which the other daemons dial |
+| `--bind` | `--listen` host | interface for the peer-to-peer data listener that other daemons dial |
+| `--data-port` | `0` | fixed port for peer-to-peer data connections (`0` lets the OS pick an ephemeral port); set to open a single port in firewalls or Kubernetes `NetworkPolicy` |
 | `--healthcheck` | none | do not start a daemon: connect to the `HOST:PORT` of one within two seconds, and exit with `0` if it accepts and `1` if not. Sends no secret |
 | `--threads` | one per core | threads that compute in this process, in every run that it takes part in |
-| `--memory` | half of the machine's memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
+| `--memory` | half of the machine's (or Linux container's cgroup) memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
 | `--cache` | an eighth of the memory limit | how much of `--memory` keeps what was read from distant stores, mostly for later runs; `0` keeps nothing |
 
 A daemon refuses to listen beyond the local machine without `NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is
 to reach need no secret: keep `127.0.0.1` as the host of `--listen`, `--advertise`, and `--bind`.
 
-Ctrl-C stops the daemon, and fails the run that it takes part in.
+`SIGINT` (Ctrl-C) and `SIGTERM` stop the daemon cleanly (exit code `0`), notifying and failing any active run.
 
 Example: `uv run nautilus worker --listen 0.0.0.0:9000 --advertise worker-0 --memory 3GB`
 
@@ -150,7 +151,7 @@ nautilus version
 
 | code | meaning |
 |---|---|
-| `0` | success |
+| `0` | success (and clean `SIGINT`/`SIGTERM` shutdown of `nautilus worker`) |
 | `1` | pipeline loading error, invalid option value, missing/invalid cluster secret or TLS configuration, refused or failed run, bind failure, or failed `--healthcheck` |
 | `2` | CLI argument syntax error (from `argparse`) |
-| `130` | interrupted by Ctrl-C |
+| `130` | `run` or `explain` interrupted by Ctrl-C |

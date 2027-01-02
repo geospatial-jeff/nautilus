@@ -48,7 +48,7 @@ for row in result.to_pylist():
 ```
 
 1.  Start a dataset from a Parquet file. The engine reads files, not tables in memory.
-2.  Group by `station`. A key column of a table holds integers; text has to be numbered first.
+2.  Group by `station`. Keys can be integers, strings, dates, timestamps, or multiple columns.
 3.  One column per aggregate — many rows in, one out per station.
 4.  Run it. Nothing executes until a terminal like `.collect()`, which returns a `pyarrow.Table`.
 
@@ -62,7 +62,7 @@ Three things worth noticing:
 
 - **It streams.** The data flows through in columnar chunks of rows, never gathered into one table in the
   middle. Memory depends on the groups, not on the size of the input, and has a limit: `memory="2GB"`, or
-  half of the machine's memory if you set none. A pipeline that cannot stay inside it is refused at the start.
+  half of the machine's (or Linux container's cgroup) memory if you set none. A pipeline that cannot stay inside it is refused at the start.
 - **It's lazy.** `read_parquet(...).group_by(...).agg(...)` only describes the pipeline. Nothing runs until
   a terminal — `.collect()` here, or `nt.run([...])` — asks for a result.
 - **Keys converge.** Each thread adds up the rows it reads, and the partial sums are merged by key, so every

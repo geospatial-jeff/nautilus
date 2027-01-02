@@ -60,9 +60,8 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
 # image that starts FROM this one.
 WORKDIR /app
 
-# What `docker stop` and Kubernetes send. nautilus ends a run on Ctrl-C and removes the unfinished outputs, and a
-# daemon stops on it; as the first process of a container it would ignore the usual SIGTERM and be killed after the
-# grace period.
+# What `docker stop` and Kubernetes send. `nautilus worker` handles both SIGINT and SIGTERM cleanly, while
+# `nautilus run` cancels cleanly via Python's KeyboardInterrupt on SIGINT and removes unfinished outputs.
 STOPSIGNAL SIGINT
 
 ENTRYPOINT ["nautilus"]

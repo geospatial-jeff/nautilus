@@ -18,14 +18,14 @@ machine or across worker daemons, inside a hard memory limit with no Python on t
   `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `write_geotiff`,
   `collect`, `run`, `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI
   (`worker`, `run`, `explain`, `version`) with `pyarrow` as the only runtime dependency.
-- **Verification (2027-01-01):** 296 Rust workspace tests, 382 Python tests (including runnable docs), 120
-  distributed benchmark runs on EKS (10 real-data jobs across 1–4 `c7i-flex.large` pods), and live 4-pod AWS S3
-  output verification (`satellite-images` & `temperature-extremes` direct worker-to-S3 Zarr + chained S3 Zarr
-  readback, `network-traffic` & 17 MiB multipart + `zone-revenue` single-PUT S3 Parquet, and S3 safety checks).
+- **Verification (2027-01-01):** 308 Rust workspace tests, 400 Python tests (including runnable docs), 13
+  distributed benchmark jobs on EKS (`c7i-flex.large` pods, including live 4-pod AWS S3 direct worker-to-S3 Zarr,
+  multipart & single-PUT S3 Parquet, `ndvi-cog`, `provider-zones`, `high-fare-trips`, and 16-pod cgroup + sparse
+  mesh verification).
 
 **Immediate release gate before merging `moonshot-native` to `main`:**
 
-- Verify GitHub Actions (`ci.yml` and `wheels.yml`) on Linux x86-64 and ARM64.
+- Verify GitHub Actions (`ci.yml`, `wheels.yml`, `docs.yml`, and `compose.yml`) pass on Linux x86-64, ARM64, and macOS.
 
 ---
 
@@ -120,7 +120,7 @@ Fix operational and I/O limits that show up past 4 pods or in shared Kubernetes 
 
 ## Deferred (build only when a concrete workload requires it)
 
-These items remain out of scope until Phases 1–4 are complete and real workloads justify their complexity:
+These items remain out of scope until real workloads justify their complexity:
 
 - **Checkpointing and resume across failures.** Saves operator/reduction state periodically to a manifest so killed
   multi-hour jobs can resume without recomputing closed groups. Defer until S3 writes and hash-table state layouts
