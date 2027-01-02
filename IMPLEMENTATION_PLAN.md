@@ -89,27 +89,32 @@ scope; Nautilus supports Zarr v3 only.)
 
 ---
 
-## Phase 4: Cluster reliability at larger scale
+## Phase 4: Cluster reliability at larger scale *(complete)*
 
 Fix operational and I/O limits that show up past 4 pods or in shared Kubernetes clusters.
 
-1. **Container memory-limit detection.** Read Linux cgroup v2 (`memory.max`) and v1 memory limits in
-   `nautilus-runtime::memory::machine_bytes()` so containers without an explicit `--memory` flag do not size their
-   budget against host RAM and get OOMKilled.
-2. **Adaptive store concurrency and backoff (`nautilus-store`).**
-   - Currently each pod independently allows up to 96 concurrent requests and only backs off the single failing
-     request on `429`/`503`. Add per-store concurrency throttling on `429`/`503` so larger clusters (16–64 pods) do
-     not hammer S3.
-   - Bound IAM/role credential fetches with an explicit timeout instead of waiting ~170s.
-   - Detect local files and unversioned HTTP objects modified between planning and reading (size + mtime check for
-     local files).
-3. **Worker daemon operational hardening.**
-   - Handle `SIGTERM` in `nautilus worker` the same as `SIGINT` so `kill` and standard Kubernetes pod termination
-     notify active runs cleanly instead of raising `WorkerCrashed`.
-   - Add `--data-port` to `nautilus worker` so firewalls and Kubernetes `NetworkPolicy` rules can allow a fixed peer
-     port instead of an ephemeral OS port.
-   - Skip reserving 64 MiB of peer receive room on processes that receive no peer payloads.
-   - Reduce connection fan-out (currently `2 * N * (N - 1)` TCP connections per run) when scaling past ~16 pods.
+1. **Container memory-limit detection** *(done)*: `nautilus-runtime::memory::machine_bytes()` detects Linux cgroup v2
+   (`memory.max`, walking `/proc/self/cgroup` hierarchy) and cgroup v1 (`memory.limit_in_bytes`, ignoring unlimited
+   kernel sentinels) and caps against host RAM so containers without `--memory` budget against their pod limit.
+2. **Adaptive store concurrency and backoff (`nautilus-store`)** *(done)*:
+   - Per-store AIMD concurrency limiter (`AdaptiveSlots`) halves effective concurrency on HTTP `429`/`503` (debounced
+     with a shared cooldown) and recovers additively after clean windows, updating telemetry `capacity`.
+   - Bounded AWS IAM/IMDS/Pod-Identity/STS credential fetches with a 10 s per-read timeout (`with_read_timeout`), 10 s
+     retry timeout, and capped credential retries (`CREDENTIAL_ATTEMPTS = 2`) instead of ~170 s hangs.
+   - Local file `(size, mtime)` version fingerprinting (`Listed::version` + `Store::read_local_checked` wired through
+     `nautilus-cache`) and unversioned HTTP `Last-Modified` / `Content-Length` fallback fingerprints detect files
+     modified between planning and reading.
+3. **Worker daemon operational hardening** *(done)*:
+   - `nautilus worker` handles `SIGTERM` identically to `SIGINT` (notifying active runs and exiting `0` cleanly instead
+     of hard-crashing with `143`).
+   - Added `--data-port` to `nautilus worker` (`run_daemon` / `_native.serve` / `Daemon`) for fixed peer ports behind
+     firewalls and Kubernetes `NetworkPolicy`.
+   - Skipped reserving 64 MiB (`ROOM_BYTES`) of peer receive room on processes that receive no peer payloads
+     (`deal::largest_payload(plan) == 0`).
+   - Eliminated the duplicate `Use::Cache` TCP clique and `N * (N - 1)` cache reader threads by multiplexing cache
+     controls over existing connections (`Connection::set_control_tap` + 2-hop star relay through process 0), and
+     switched worker↔worker peering to a sparse merger-neighbor topology (`Deal::peer_neighbors`: `N - 1` star
+     connections on ungrouped/single-group jobs instead of `N * (N - 1)`).
 
 ---
 

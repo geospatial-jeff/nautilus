@@ -23,6 +23,13 @@ const BLOCKING_THREADS: usize = 4;
 /// How long opening a connection may take. A request that needs the connection has failed then, and is sent again.
 const CONNECT: Duration = Duration::from_secs(5);
 
+/// Per-read idle timeout on the underlying HTTP client. Bounds stalled credential/IMDS/STS fetches without
+/// limiting large streaming S3 object reads (the timer resets after every received chunk).
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total retry budget for internal credential fetches (IMDSv2 / EKS Pod Identity / STS).
+const CREDENTIAL_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a connection that no request uses is kept. Amazon S3 closes one after 25 to 30 seconds (measured from
 /// us-east-2 on 2026-12-31), and a request that is sent at that moment fails and is sent again. So this process
 /// closes the connection first.
@@ -161,6 +168,22 @@ pub(crate) fn version(tag: Option<&str>) -> Option<Arc<str>> {
     tag.map(|tag| tag.trim_matches('"').into())
 }
 
+/// The version fingerprint of a remote object: `ETag` if present, otherwise a fallback from `Last-Modified` and
+/// `Content-Length` so unversioned HTTP objects modified between planning and reading are still detected.
+pub(crate) fn meta_version(meta: &object_store::ObjectMeta) -> Option<Arc<str>> {
+    if let Some(tag) = version(meta.e_tag.as_deref()) {
+        return Some(tag);
+    }
+    let ts = meta.last_modified.timestamp();
+    if ts != 0 {
+        return Some(format!("lm:{ts}:{}", meta.size).into());
+    }
+    if meta.size > 0 {
+        return Some(format!("sz:{}", meta.size).into());
+    }
+    None
+}
+
 pub(crate) fn is_s3(object: &str) -> bool {
     object.starts_with("s3://")
 }
@@ -184,15 +207,17 @@ fn options(names: &Names) -> ClientOptions {
     ClientOptions::new()
         .with_allow_http(true)
         // Of a request as a whole: `Remote::attempt` limits each of its steps, and a large answer may take long.
+        // `read_timeout` resets on each chunk read, bounding stalled credential/IMDS/STS fetches without cutting streams.
         .with_timeout_disabled()
         .with_connect_timeout(CONNECT)
+        .with_read_timeout(READ_TIMEOUT)
         // One connection for each open request: `DESIGN.md`, "Reading from a distant store".
         .with_http1_only()
         .with_pool_idle_timeout(IDLE)
         .with_dns_resolver(Arc::new(names.clone()))
 }
 
-/// `Attempts` sends a request again, so the client does not.
+/// `Attempts` sends a request again, so the client does not. Bounds internal credential retries as well.
 fn once() -> RetryConfig {
-    RetryConfig { max_retries: 0, ..RetryConfig::default() }
+    RetryConfig { max_retries: 0, retry_timeout: CREDENTIAL_RETRY_TIMEOUT, ..RetryConfig::default() }
 }

@@ -28,10 +28,11 @@ two worker daemons and the one that calls them. It leaves its report in `.compos
 
 - **Threads follow the container.** The engine starts one per core that the container may use; `--threads` sets another
   number.
-- **Memory does not.** Without `--memory` the limit is half of the memory of the *machine*, whatever the container is
-  given, and the system kills a container that exceeds its own. So always set `--memory`, about a quarter below what the
-  container has. A pipeline that cannot stay inside it is refused before any data is read, with a list of what it
-  needs; `nautilus explain jobs:write --memory 3GB` shows that list without a run.
+- **Memory follows the container too.** On Linux, without `--memory` the default limit is half of the smaller of host
+  RAM and the container's cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`) limit. Setting `--memory`
+  explicitly (about a quarter below the container limit) is still recommended for predictable headroom. A pipeline that
+  cannot stay inside it is refused before any data is read, with a list of what it needs;
+  `nautilus explain jobs:write --memory 3GB` shows that list without a run.
 
 Both hold for a worker daemon as well, which takes the same two options. It has a third, `--cache`: how much of its
 `--memory` keeps what was read from distant stores, an eighth if you do not set it. Each daemon
@@ -132,10 +133,14 @@ What has to be in place:
   keep copies the same.
 - **Only the calling process writes.** The outputs are files on its machine. The daemons send it what they have
   computed, so a result as large as its input passes through that one machine.
-- **The calling process dials each daemon** at the address of `--listen`, once for the run and once for the cache, **and the daemons dial each other** at the
-  host of `--advertise`, on a port that the system picks when a daemon starts. So a firewall between the daemons
-  cannot open one port for them. A name in the roster or in `--advertise` is looked up every time a process tries to
-  connect, in every run. An address is not looked up. Nothing dials the calling process.
+- **The calling process dials each daemon** once at the address of `--listen` (multiplexing cache and run traffic on
+  one connection), **and daemons dial only the peer daemons they exchange merger state with** at the host of
+  `--advertise` and the port of `--data-port` (or an ephemeral port if `--data-port` is omitted or `0`). Setting
+  `--data-port` allows firewalls and Kubernetes `NetworkPolicy` rules to open a single fixed peer port. A name in the
+  roster or in `--advertise` is looked up every time a process tries to connect, in every run. An address is not looked
+  up. Nothing dials the calling process.
+- **Graceful shutdown.** `nautilus worker` handles `SIGTERM` the same as `SIGINT`: it notifies any active run, flushes
+  final telemetry figures, and exits with status `0`.
 - **Threads and memory belong to a process.** `--threads` and `--memory` of `run` are those of the calling process, and
   each daemon has the ones that `nautilus worker` was given. A daemon whose limit is too small for its share refuses
   the run, with the list of what it needs.

@@ -240,7 +240,7 @@ fn explain(
 /// Serves the runs of other processes until a signal handler raises. `src/nautilus/_native.pyi` has the contract.
 #[pyfunction]
 #[pyo3(signature = (
-    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, on_bound = None
+    listen_host, listen_port, bind, advertise, threads, memory, cache, secret, tls, on_bound = None, data_port = 0
 ))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
@@ -255,6 +255,7 @@ fn serve(
     secret: Option<Vec<u8>>,
     tls: Option<(PathBuf, PathBuf, PathBuf)>,
     on_bound: Option<Py<PyAny>>,
+    data_port: u16,
 ) -> PyResult<()> {
     // The engine calls `on_bound` and has nobody to raise to. What the function raises is kept here: it stops the
     // daemon, and is raised when the daemon has stopped.
@@ -262,6 +263,7 @@ fn serve(
     let daemon = Daemon {
         listen: (listen_host, listen_port),
         bind,
+        data_port,
         advertise,
         options: Options { threads, memory, cache },
         security: security(secret, tls),

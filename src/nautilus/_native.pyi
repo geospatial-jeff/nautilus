@@ -153,6 +153,7 @@ def serve(
     secret: bytes | None,
     tls: tuple[str, str, str] | None,
     on_bound: Callable[[int], object] | None = None,
+    data_port: int = 0,
 ) -> None:
     """Makes this process a daemon: it takes part in the runs of the processes that name it in ``daemons``, one run at
     a time, with these ``threads`` and this ``memory``, of which ``cache`` bytes keep what it has read from distant

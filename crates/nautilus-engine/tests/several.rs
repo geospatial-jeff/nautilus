@@ -331,8 +331,8 @@ fn every_process_records_when_it_is_connected_and_the_caller_when_its_connection
     let others = cluster.figures.read();
     assert_eq!(others.len(), 2);
     for figures in &others {
-        // To the other daemon. The connection to the caller is the one on which the job came.
-        assert_eq!(number(figures, "run.connected", "connections"), 1, "{}", figures.node);
+        // Sparse peer mesh: workers only connect to other workers when they exchange merger states.
+        assert!(number(figures, "run.connected", "connections") <= 1, "{}", figures.node);
         assert!(number(figures, "run.connected", "micros") < LONG.as_micros() as u64, "{}", figures.node);
     }
 }

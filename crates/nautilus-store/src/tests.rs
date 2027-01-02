@@ -654,3 +654,91 @@ fn store_writer_validates_schemes_and_supports_local_operations() {
     assert!(!writer.has_prefix(&prefix).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adaptive_concurrency_throttles_on_503_and_recovers() {
+    // First two requests get HTTP 503 SlowDown; subsequent requests succeed.
+    let server = Server::start(|request| if request < 2 { Fault::Status(503) } else { Fault::None });
+    let recorder = Arc::new(StoreRecorder::new(Arc::new(EventLog::new(Tier::Counters, 0))));
+    let store = Store::with_waits(8, SHORT, Duration::from_millis(5), Some(recorder.clone()));
+    assert_eq!(store.current_concurrency_limit(), 8);
+
+    // One request that hits 503 twice and then succeeds reduces the adaptive limit.
+    let found = store.read(&[server.part(0..128)]).unwrap();
+    assert_eq!(found[0][..], body()[0..128]);
+    let throttled_limit = store.current_concurrency_limit();
+    assert!(throttled_limit < 8, "expected limit < 8 after 503s, got {throttled_limit}");
+    assert_eq!(recorder.capacity.value(), throttled_limit as u64);
+
+    // Sustained clean requests recover the limit additively back toward 8.
+    for i in 0..40u64 {
+        let start = i * 64;
+        let _ = store.read(&[server.part(start..start + 32)]).unwrap();
+    }
+    assert!(
+        store.current_concurrency_limit() > throttled_limit,
+        "expected limit to recover above {throttled_limit}, got {}",
+        store.current_concurrency_limit()
+    );
+}
+
+#[test]
+fn local_file_modification_between_list_and_read_is_refused() {
+    let dir = std::env::temp_dir().join(format!("nautilus-store-local-ver-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data.bin");
+    std::fs::write(&file, b"original-contents").unwrap();
+    let path = file.display().to_string();
+
+    let store = Store::new(4);
+    let listed = store.list(&path).unwrap();
+    assert_eq!(listed.len(), 1);
+    let version = listed[0].version.clone();
+    assert!(version.is_some(), "local list must populate size+mtime version");
+
+    // Reading with the matching version succeeds.
+    let read = ReadRange::part(path.as_str().into(), 0..8);
+    let loaded = store.read_local_checked(std::slice::from_ref(&read), std::slice::from_ref(&version)).unwrap();
+    assert_eq!(&loaded[0].bytes[..], b"original");
+
+    // Modifying the file invalidates the recorded version and is refused.
+    std::fs::write(&file, b"modified-contents-longer").unwrap();
+    let err = store.read_local_checked(&[read], &[version]).unwrap_err();
+    assert_eq!(err.kind, nautilus_core::ErrorKind::Io);
+    assert!(err.message.contains("modified while it was read"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unversioned_http_object_replacement_is_detected_via_last_modified() {
+    use std::io::Read;
+    use std::sync::atomic::AtomicUsize;
+
+    // Serve a file with NO ETag header, only Last-Modified; change Last-Modified on the second request.
+    let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut conn, _)) = listener.accept() {
+            let n = hits_bg.fetch_add(1, Relaxed);
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let lm = if n == 0 { "Wed, 21 Oct 2015 07:28:00 GMT" } else { "Thu, 22 Oct 2015 07:28:00 GMT" };
+            let payload = if n == 0 { b"abcdefghij" } else { b"0123456789" };
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nContent-Range: bytes 0-9/10\r\nLast-Modified: {lm}\r\n\r\n"
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            let _ = conn.write_all(payload);
+        }
+    });
+
+    let store = Store::with_waits(2, SHORT, FIRST_WAIT, None);
+    let url: Arc<str> = format!("http://127.0.0.1:{port}/noetag.bin").into();
+    let first = store.load(&[ReadRange::part(url.clone(), 0..10)], &[None]).unwrap();
+    assert!(first[0].version.is_some(), "expected Last-Modified fallback version");
+    let err = store.load(&[ReadRange::part(url, 0..10)], &[first[0].version.clone()]).unwrap_err();
+    assert!(err.message.contains("replaced while it was read"), "{err}");
+}

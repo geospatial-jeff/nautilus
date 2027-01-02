@@ -35,7 +35,6 @@ use nautilus_runtime::Limits;
 
 use crate::{LOOK, Options};
 
-use mesh::Visitors;
 use session::converse;
 use watchdog::{Over, Watch, end_the_process, watchdog};
 
@@ -43,9 +42,10 @@ use watchdog::{Over, Watch, end_the_process, watchdog};
 pub struct Daemon {
     /// Where the caller dials (`--listen`), as host and port. Port 0 is any free port.
     pub listen: (String, u16),
-    /// The interface of the data listener (`--bind`), on which the other daemons of a run connect. It gets any free
-    /// port.
+    /// The interface of the data listener (`--bind`), on which the other daemons of a run connect.
     pub bind: String,
+    /// The port of the data listener (`--data-port`). Port 0 lets the OS pick any free port.
+    pub data_port: u16,
     /// The host under which other daemons reach the data listener (`--advertise`).
     pub advertise: String,
     /// The threads and the memory of this process, for every job.
@@ -67,13 +67,13 @@ pub struct Daemon {
 ///
 /// A job that does not end within ten seconds of being told to stop ends the whole process with exit status 1.
 pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
-    let Daemon { listen: (host, port), bind, advertise, options, security, on_bound } = daemon;
+    let Daemon { listen: (host, port), bind, data_port, advertise, options, security, on_bound } = daemon;
     must_have_secret(&host, &security)?;
     must_have_secret(&bind, &security)?;
     let limits = options.limits()?;
     let net = Arc::new(Net::new(security)?);
     let callers = net.listen(&host, port)?;
-    let data = net.listen(&bind, 0)?;
+    let data = net.listen(&bind, data_port)?;
     let shared = Arc::new(Shared {
         net,
         data,
@@ -82,7 +82,6 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         kept: Arc::new(Kept::new(options.cache_bytes(limits))),
         stopping: AtomicBool::new(false),
         busy: AtomicBool::new(false),
-        visitors: Mutex::default(),
         watches: Mutex::default(),
         is_over: AtomicBool::new(false),
     });
@@ -164,7 +163,6 @@ struct Shared {
     stopping: AtomicBool,
     /// Whether a job has the daemon. See `Slot`.
     busy: AtomicBool,
-    visitors: Mutex<Visitors>,
     /// One per thread of a caller that has not ended.
     watches: Mutex<Vec<Arc<Watch>>>,
     /// Set when `serve` returns, for the watchdog.

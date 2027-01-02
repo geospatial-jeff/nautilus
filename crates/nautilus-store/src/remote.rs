@@ -21,10 +21,10 @@ use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedLis
 use object_store::path::Path as Key;
 use object_store::{GetOptions, GetRange, ObjectStore, RetryError};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
-use tokio::time::{sleep, timeout};
+use tokio::sync::Notify;
+use tokio::time::{sleep, sleep_until, timeout};
 
-use crate::client::{Shared, in_bucket, is_s3, version};
+use crate::client::{Shared, in_bucket, is_s3, meta_version};
 use crate::coalesce::{Arriving, Joined, is_empty, join_with_versions};
 use crate::dns::ASKING;
 use crate::{Listed, Loaded};
@@ -36,13 +36,136 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 /// How often a request is sent before it counts as failed. With [`FIRST_WAIT`] doubled each time and each wait
 /// shortened by up to half, a server has between 6 and 13 seconds to recover, and more if it stalls.
 pub(crate) const ATTEMPTS: u32 = 8;
+/// Bounded attempts when AWS IAM/IMDS/Pod-Identity credential retrieval itself fails, preventing ~170s hangs.
+pub(crate) const CREDENTIAL_ATTEMPTS: u32 = 2;
 pub(crate) const FIRST_WAIT: Duration = Duration::from_millis(100);
 
 /// How long dropping a store waits for its open requests to end. They end at their next step on an io thread.
 pub(crate) const CLOSING: Duration = Duration::from_secs(1);
 
+/// Per-store AIMD concurrency limiter: starts at `max_capacity`, halves on HTTP `429`/`503` (debounced so one burst
+/// does not collapse immediately to 1) with a brief shared cooldown, and recovers additively after a full window of
+/// clean responses.
+pub(crate) struct AdaptiveSlots {
+    max_capacity: usize,
+    state: Mutex<SlotState>,
+    notify: Notify,
+}
+
+struct SlotState {
+    limit: usize,
+    in_flight: usize,
+    success_streak: usize,
+    last_throttle: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+pub(crate) struct AdaptivePermit<'a> {
+    slots: &'a AdaptiveSlots,
+}
+
+impl Drop for AdaptivePermit<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.slots.state);
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.slots.notify.notify_one();
+    }
+}
+
+impl AdaptiveSlots {
+    pub(crate) fn new(max_capacity: usize) -> Self {
+        let cap = max_capacity.max(1);
+        AdaptiveSlots {
+            max_capacity: cap,
+            state: Mutex::new(SlotState {
+                limit: cap,
+                in_flight: 0,
+                success_streak: 0,
+                last_throttle: None,
+                cooldown_until: None,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn current_limit(&self) -> usize {
+        lock(&self.state).limit
+    }
+
+    pub(crate) async fn acquire(&self) -> std::result::Result<AdaptivePermit<'_>, ()> {
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            let wait_until = {
+                let mut state = lock(&self.state);
+                let now = Instant::now();
+                if let Some(until) = state.cooldown_until
+                    && now < until
+                {
+                    Some(until)
+                } else if state.in_flight < state.limit {
+                    state.in_flight += 1;
+                    return Ok(AdaptivePermit { slots: self });
+                } else {
+                    None
+                }
+            };
+            if let Some(until) = wait_until {
+                sleep_until(until.into()).await;
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    pub(crate) fn on_throttle(&self, debounce: Duration, cooldown: Duration, recorder: Option<&StoreRecorder>) {
+        let new_limit = {
+            let mut state = lock(&self.state);
+            let now = Instant::now();
+            let should_cut = state.last_throttle.is_none_or(|last| now.duration_since(last) >= debounce);
+            if should_cut {
+                state.limit = (state.limit / 2).max(1);
+                state.last_throttle = Some(now);
+            }
+            state.success_streak = 0;
+            let until = now + cooldown;
+            state.cooldown_until = Some(state.cooldown_until.map_or(until, |prev| prev.max(until)));
+            state.limit
+        };
+        if let Some(rec) = recorder {
+            rec.capacity.set(new_limit as u64);
+        }
+    }
+
+    pub(crate) fn on_success(&self, recorder: Option<&StoreRecorder>) {
+        let raised = {
+            let mut state = lock(&self.state);
+            if state.limit < self.max_capacity {
+                state.success_streak += 1;
+                if state.success_streak >= state.limit {
+                    state.limit += 1;
+                    state.success_streak = 0;
+                    Some(state.limit)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(new_limit) = raised {
+            self.notify.notify_one();
+            if let Some(rec) = recorder {
+                rec.capacity.set(new_limit as u64);
+            }
+        }
+    }
+}
+
 pub(crate) struct Remote {
-    pub(crate) slots: Semaphore,
+    pub(crate) slots: AdaptiveSlots,
     /// That of the process, from the first remote read of this store on.
     pub(crate) shared: OnceLock<Arc<Shared>>,
     /// The clients this store has used, by server and by bucket: one stays the same for the whole run, whatever
@@ -210,7 +333,7 @@ impl Remote {
             found.extend(objects.map(|object| Listed {
                 name: format!("s3://{bucket}/{}", object.location),
                 size: object.size,
-                version: version(object.e_tag.as_deref()),
+                version: meta_version(&object),
             }));
             token = page_token;
             if token.is_none() {
@@ -255,7 +378,7 @@ impl Remote {
         let stalled = |_| self.stalled(true);
         let options = GetOptions { head: true, ..GetOptions::default() };
         match timeout(self.patience, client.get_opts(key, options)).await.map_err(stalled)? {
-            Ok(answer) => Ok(Some((answer.meta.size, version(answer.meta.e_tag.as_deref())))),
+            Ok(answer) => Ok(Some((answer.meta.size, meta_version(&answer.meta)))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(Failure::of(&error, true)),
         }
@@ -341,13 +464,20 @@ impl Remote {
         Ok(Attempts { remote: self, object, made: 0, wait: self.first_wait, _slot: slot })
     }
 
-    /// Makes one attempt and records it.
+    /// Makes one attempt, records it, and updates per-store AIMD concurrency on success or `429`/`503`.
     pub(crate) async fn sent<T>(
         &self,
         attempt: impl Future<Output = std::result::Result<T, Failure>>,
     ) -> std::result::Result<T, Failure> {
         let sent = self.recorder.as_deref().map(Sent::new);
         let answer = ASKING.scope(self.recorder.clone(), attempt).await;
+        match &answer {
+            Ok(_) => self.slots.on_success(self.recorder.as_deref()),
+            Err(failure) if failure.is_throttle => {
+                self.slots.on_throttle(self.first_wait, self.first_wait, self.recorder.as_deref());
+            }
+            Err(_) => {}
+        }
         if let Some(sent) = sent {
             sent.ended(answer.is_ok());
         }
@@ -379,10 +509,10 @@ impl Remote {
             Err(error) => return Err(Failure::of(&error, hides)),
         };
         if let Some(answer) = answer {
-            let found = crate::client::version(answer.meta.e_tag.as_deref());
+            let found = crate::client::meta_version(&answer.meta);
             if version.is_some() && found.is_some() && *version != found {
                 let message = "the object was replaced while it was read".to_string();
-                return Err(Failure { message, can_pass: false });
+                return Err(Failure::fatal(message));
             }
             if found.is_some() {
                 *version = found;
@@ -416,7 +546,7 @@ struct Attempts<'a> {
     /// Those that have failed.
     made: u32,
     wait: Duration,
-    _slot: SemaphorePermit<'a>,
+    _slot: AdaptivePermit<'a>,
 }
 
 impl Attempts<'_> {
@@ -427,8 +557,9 @@ impl Attempts<'_> {
         if !failure.can_pass {
             return Err(Error::io(format!("{object}: {}", failure.message)));
         }
-        if self.made == ATTEMPTS {
-            return Err(Error::io(format!("{object}: {} ({ATTEMPTS} attempts)", failure.message)));
+        let max = failure.max_attempts;
+        if self.made >= max {
+            return Err(Error::io(format!("{object}: {} ({} attempts)", failure.message, self.made)));
         }
         // Between half of the wait and all of it, so that requests that failed together do not come back together.
         // Every `RandomState` has other keys.
@@ -478,16 +609,26 @@ pub(crate) struct Failure {
     pub(crate) message: String,
     /// Whether the same request can succeed later.
     pub(crate) can_pass: bool,
+    /// Whether the server asked us to slow down (`429` or `503`).
+    pub(crate) is_throttle: bool,
+    /// Maximum attempts for this class of failure (shorter for credential/IMDS stalls).
+    pub(crate) max_attempts: u32,
 }
 
 impl Failure {
+    pub(crate) fn fatal(message: String) -> Failure {
+        Failure { message, can_pass: false, is_throttle: false, max_attempts: 1 }
+    }
+
     pub(crate) fn passing(message: String) -> Failure {
-        Failure { message, can_pass: true }
+        Failure { message, can_pass: true, is_throttle: false, max_attempts: ATTEMPTS }
     }
 
     /// `hides` is for an answer whose body must not be repeated, as that of a bucket.
     pub(crate) fn of(error: &object_store::Error, hides: bool) -> Failure {
-        let can_pass = match status(error) {
+        let code = status(error);
+        let is_throttle = matches!(code, Some(429 | 503));
+        let can_pass = match code {
             // 501: the server does not know the request.
             Some(status) => matches!(status, 408 | 429 | 500 | 502..=599),
             // Without a status, no complete answer came. The other kinds say that the request cannot be sent at all.
@@ -498,8 +639,19 @@ impl Failure {
             Some((status, body)) if hides => said(&status.to_string(), body.unwrap_or("")),
             _ => error.to_string(),
         };
-        Failure { message, can_pass }
+        let max_attempts = if hides && is_credential_error(&message) { CREDENTIAL_ATTEMPTS } else { ATTEMPTS };
+        Failure { message, can_pass, is_throttle, max_attempts }
     }
+}
+
+/// Whether an S3 client error originated while fetching IAM/IMDS/Pod-Identity/STS credentials.
+fn is_credential_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("credential")
+        || lower.contains("imds")
+        || lower.contains("169.254.169.254")
+        || lower.contains("169.254.170.")
+        || lower.contains("webidentity")
 }
 
 /// What a bucket answered, without the body: the status and, if the body is the XML of an S3 error, its code and its

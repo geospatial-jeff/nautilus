@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use nautilus_core::plan::Plan;
 use nautilus_core::telemetry::Tier;
-use nautilus_core::{Error, ErrorKind, Payload, Result, To, lock};
+use nautilus_core::{Error, ErrorKind, Payload, Result, To};
 use nautilus_net::{Connection, Control, Links, LinksConfig, Written, decode_constants};
 use nautilus_runtime::{Graph, Held, Peers, RecorderRegistry, Remote};
 use nautilus_store::Store;
@@ -16,7 +16,7 @@ use nautilus_store::Store;
 use crate::caller::SHUTDOWN_PATIENCE;
 use crate::connections::Connections;
 use crate::figures::Figures;
-use crate::peers::{CacheLinks, Use};
+use crate::peers::CacheLinks;
 use crate::planner::Outline;
 use crate::protocol::{Job, Message, VERSION};
 use crate::{LOOK, REQUESTS, attended, check_and_open_registry, graph};
@@ -74,7 +74,6 @@ pub(super) fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
             true => run,
             false => return,
         },
-        Ok(Message::Peer { run, process: 0, cache: true }) => return lock(&shared.visitors).came(run, caller),
         _ => return,
     };
     // The caller waits for the other daemons to take part.
@@ -206,39 +205,35 @@ fn prepare(
     };
     let registry = RecorderRegistry::new(tier, job.events);
     registry.begin(shared.limits)?;
+    let (prepared, needed_peers) = plan_part(shared, job, constants, registry, connections, watch)?;
     let began = Instant::now();
     let caller = connections.get(0)?;
-    let mut to_caches: Vec<_> = job.names.iter().map(|_| None).collect();
-    for (process, used_for, connection) in connect(shared, job, &mut || interrupted(shared, caller, watch))? {
-        match used_for {
-            Use::Run => connections.add(process, connection),
-            Use::Cache => to_caches[process] = Some(connection),
-        }
+    for (process, connection) in connect(shared, job, &needed_peers, &mut || interrupted(shared, caller, watch))? {
+        connections.add(process, connection);
     }
-    registry.waited_for_others(began.elapsed());
-    registry.event(Tier::Counters, "run.connected", || {
-        vec![("connections", (processes - 2).into()), ("micros", (began.elapsed().as_micros() as u64).into())]
+    prepared.registry.waited_for_others(began.elapsed());
+    prepared.registry.event(Tier::Counters, "run.connected", || {
+        vec![("connections", needed_peers.len().into()), ("micros", (began.elapsed().as_micros() as u64).into())]
     });
-    plan_part(shared, job, constants, registry, connections.get(0)?, to_caches, watch)
+    Ok(prepared)
 }
 
-/// Waits for the caller's [`Message::Deal`], plans this process's part of it, and builds the graph. `to_caches` are the
-/// connections to the caches of the other processes.
-///
-/// With an error of kind `Memory` the caller is told what the part needs and what the limit of this process is.
+/// Waits for the caller's [`Message::Deal`], plans this process's part of it, and builds the graph.
+/// Returns the prepared run and the sparse set of worker peers this worker needs to connect to.
 fn plan_part(
     shared: &Shared,
     job: &Job,
     constants: Bytes,
     registry: Arc<RecorderRegistry>,
-    caller: &Connection,
-    to_caches: Vec<Option<Connection>>,
+    connections: &Connections,
     watch: &Watch,
-) -> std::result::Result<Prepared, Halt> {
+) -> std::result::Result<(Prepared, Vec<usize>), Halt> {
+    let caller = connections.get(0)?;
     let limits = shared.limits;
     let store = Store::with_recorder(REQUESTS, registry.store());
-    // Before the wait: another process that has the deal earlier asks this one for headers.
-    let (cache, cache_links) = CacheLinks::start(store, shared.kept.clone(), job.process, to_caches)?;
+    // Multiplexes cache traffic onto the existing connection to the caller (process 0).
+    let (cache, cache_links) =
+        CacheLinks::start(store, shared.kept.clone(), job.process, job.names.len(), connections)?;
     let plan = Plan::from_json(&job.document)?;
     let decoded = decode_constants(&constants)?;
     // They can be as large as a raster, and the plan keeps what it needs of the decoded ones.
@@ -273,11 +268,13 @@ fn plan_part(
     if let Some(halt) = halt {
         return Err(halt);
     }
-    let plan = planned?.physical;
+    let planned = planned?;
+    let plan = planned.physical;
+    let needed_peers = planned.peer_neighbors;
     drop(decoded);
     // No text of the plan: the figures of a daemon carry none, and the caller has that of the whole run.
     let need = check_and_open_registry(&plan, Some(&shared.kept), limits, &registry, || Ok(String::new()))?;
-    Ok(Prepared { graph: graph(plan, need.fixed(), cache)?, room: need.room(), cache_links, registry })
+    Ok((Prepared { graph: graph(plan, need.fixed(), cache)?, room: need.room(), cache_links, registry }, needed_peers))
 }
 
 /// Runs this process's part of a job to its end, sends the caller the last figures, and closes the connections of
@@ -288,7 +285,7 @@ fn run_part(shared: &Shared, started: Started<'_>, watch: &Watch) {
     // The run must get on from here, or end.
     watch.watched();
     let name = job.names[job.process].clone();
-    let others = job.names.len() - 1;
+    let others = connections.others().len();
     let links = Links::start(
         &shared.net,
         LinksConfig {

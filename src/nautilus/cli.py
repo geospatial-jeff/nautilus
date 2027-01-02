@@ -105,6 +105,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             listen_port,
             bind_host,
             advertise_host,
+            data_port=args.data_port,
             threads=args.threads,
             memory=args.memory,
             cache=args.cache,
@@ -168,6 +169,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_worker = sub.add_parser("worker", help="Start a worker daemon or check one's health")
     p_worker.add_argument("--listen", default="127.0.0.1:9000", help="HOST:PORT to listen on")
     p_worker.add_argument("--bind", default=None, help="Interface for peer-to-peer connections")
+    p_worker.add_argument(
+        "--data-port",
+        type=int,
+        default=0,
+        help="Fixed port for peer-to-peer data connections (0 for ephemeral)",
+    )
     p_worker.add_argument("--advertise", default=None, help="Hostname advertised to other peers")
     p_worker.add_argument("--threads", type=int, default=None, help="Compute threads")
     p_worker.add_argument("--memory", default=None, help="Memory limit (e.g. 2GB)")

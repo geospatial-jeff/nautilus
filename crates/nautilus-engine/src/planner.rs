@@ -50,6 +50,8 @@ pub struct Planned {
     pub physical: PhysicalPlan,
     /// Who decided the order of its splits.
     pub leader: Leader,
+    /// Worker peers (excluding process 0 and this process) that exchange merger states with this process.
+    pub peer_neighbors: Vec<usize>,
 }
 
 /// Plans a run on one process with this many instances of the scan. Reads headers through `fetch` and creates nothing.
@@ -188,9 +190,11 @@ impl Outline {
         let encoders: u64 = outputs.iter().map(|output| output.sink.encoder_bytes()).sum();
         let fixed_bytes = (source.decoder_bytes(&wanted) + encoders) * instances as u64;
         let share = (deal.ranges.len() > 1).then(|| deal.share(&outputs, blocks, process));
+        let peer_neighbors =
+            if deal.ranges.len() > 1 { deal.peer_neighbors(&outputs, blocks, process) } else { vec![] };
         let source = Arc::from(source);
         let physical = PhysicalPlan { source, wanted, splits, outputs, instances, fixed_bytes, state, share };
-        Ok(Planned { physical, leader })
+        Ok(Planned { physical, leader, peer_neighbors })
     }
 
     /// The bytes of the cells of a split that the scan sends on.

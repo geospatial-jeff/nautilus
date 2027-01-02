@@ -46,6 +46,7 @@ impl Daemons {
             let daemon = Daemon {
                 listen: ("127.0.0.1".into(), 0),
                 bind: "127.0.0.1".into(),
+                data_port: 0,
                 advertise: "127.0.0.1".into(),
                 options: options.clone(),
                 security: security.clone(),

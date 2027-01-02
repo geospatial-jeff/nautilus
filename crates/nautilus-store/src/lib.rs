@@ -44,10 +44,10 @@ use bytes::Bytes;
 use nautilus_core::telemetry::StoreRecorder;
 use nautilus_core::{BlobWriter, Error, ReadRange, Result, lock};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 use client::is_s3;
-use remote::{CLOSING, FIRST_WAIT, Open, PATIENCE, Remote};
+use remote::{AdaptiveSlots, CLOSING, FIRST_WAIT, Open, PATIENCE, Remote};
 use write::StoreWriter;
 
 pub use coalesce::{JOIN_GAP, requests};
@@ -101,7 +101,7 @@ impl Store {
             recorder.capacity.set(requests.max(1) as u64);
         }
         let remote = Remote {
-            slots: Semaphore::new(requests.max(1)),
+            slots: AdaptiveSlots::new(requests.max(1)),
             shared: OnceLock::new(),
             servers: Mutex::default(),
             buckets: Mutex::default(),
@@ -126,6 +126,23 @@ impl Store {
     /// Reads ranges of local files on this thread.
     pub fn read_local(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>> {
         local::read_local(reads, self.remote.recorder.as_deref())
+    }
+
+    /// Reads ranges of local files on this thread, verifying `(size, mtime)` fingerprints against `versions`.
+    pub fn read_local_checked(&self, reads: &[ReadRange], versions: &[Option<Arc<str>>]) -> Result<Vec<Loaded>> {
+        if reads.len() != versions.len() {
+            return Err(Error::invalid(format!(
+                "Store::read_local_checked: {} reads with {} versions",
+                reads.len(),
+                versions.len()
+            )));
+        }
+        local::read_local_checked(reads, versions, self.remote.recorder.as_deref())
+    }
+
+    /// Current adaptive concurrency limit (equals initial `requests` unless throttled by `429`/`503`).
+    pub fn current_concurrency_limit(&self) -> usize {
+        self.remote.slots.current_limit()
     }
 
     /// What this store records in.

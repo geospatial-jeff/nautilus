@@ -22,7 +22,6 @@ mod handshake;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::channel;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow::array::RecordBatch;
@@ -31,7 +30,7 @@ use nautilus_cache::{Cache, Kept};
 use nautilus_core::plan::{Constant, Plan};
 use nautilus_core::telemetry::Tier;
 use nautilus_core::{Error, Result};
-use nautilus_net::{Connection, Control, Links, LinksConfig, Net, Security, encode_constants};
+use nautilus_net::{Control, Links, LinksConfig, Net, Security, encode_constants};
 use nautilus_runtime::{Graph, Limits, Peers, RecorderRegistry, Remote};
 use nautilus_store::Store;
 
@@ -39,7 +38,7 @@ use crate::connections::Connections;
 use crate::deal::Deal;
 use crate::explain::{self, ProcessInfo, Processes};
 use crate::figures::Others;
-use crate::peers::{self, CacheLinks, Target, Use};
+use crate::peers::CacheLinks;
 use crate::planner::Outline;
 use crate::protocol::{Job, Message};
 use crate::{Options, REQUESTS, attended, check_and_open_registry, graph, headers};
@@ -171,12 +170,9 @@ fn run_with_daemons(
     let connections = Connections::new(names.clone(), connections);
     send_jobs(document, constants, &run, &team, &connections, registry)?;
 
-    let waiting = Instant::now();
-    let to_caches = connect_caches(&net, &run, &team, &cluster.daemons, cancel)?;
-    registry.waited_for_others(waiting.elapsed());
     let store = Store::with_recorder(REQUESTS, registry.store());
-    // Kept until the end of this function: the daemons ask this process for headers while they plan.
-    let (cache, _cache_links) = CacheLinks::start(store, kept.clone(), 0, to_caches)?;
+    // Multiplexes cache traffic onto the existing connections to every worker (no second TCP clique).
+    let (cache, _cache_links) = CacheLinks::start(store, kept.clone(), 0, names.len(), &connections)?;
     let (outline, deal) = attended(&cache, &mut || cancel.ask(), || {
         let mut outline = Outline::open(&plan, constants, &cache)?;
         let deal = outline.deal(&team.threads())?;
@@ -235,28 +231,6 @@ fn run_with_daemons(
         vec![("finished", ended.finished().into()), ("micros", (returned.elapsed().as_micros() as u64).into())]
     });
     result
-}
-
-/// Connects the cache of this process to that of every daemon. The result has one entry per process.
-fn connect_caches(
-    net: &Arc<Net>,
-    run: &str,
-    team: &Team,
-    daemons: &[(String, u16)],
-    cancel: &mut Asked<'_>,
-) -> Result<Vec<Option<Connection>>> {
-    let (arrive, arrivals) = channel();
-    for (process, address) in (1..).zip(daemons) {
-        let name = team.members[process].name.clone();
-        let target = Target { process, name, address: address.clone(), used_for: Use::Cache };
-        peers::dial(net, run, 0, target, &arrive);
-    }
-    let mut must_halt = || cancel.ask().then(|| Error::cancelled("the run was cancelled"));
-    let mut connections: Vec<_> = team.members.iter().map(|_| None).collect();
-    for (process, _, connection) in peers::arrived(daemons.len(), &arrivals, &mut must_halt)? {
-        connections[process] = Some(connection);
-    }
-    Ok(connections)
 }
 
 /// Sends every daemon its job.

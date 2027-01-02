@@ -54,7 +54,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
-pub use link::Connection;
+pub use link::{Connection, ControlSender};
 pub use links::{Links, LinksConfig, Written};
 pub use wire::{Control, decode_constants, encode_constants};
 

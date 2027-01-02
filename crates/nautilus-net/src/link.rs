@@ -35,7 +35,7 @@ use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -211,9 +211,16 @@ struct Outbox {
     shut: bool,
 }
 
+struct ControlTap {
+    prefix: &'static str,
+    on_control: Arc<dyn Fn(Control) + Send + Sync>,
+    on_end: Arc<dyn Fn() + Send + Sync>,
+}
+
 struct Inward {
     mode: Mode,
     ended: Option<Ended>,
+    tap: Option<ControlTap>,
 }
 
 /// Where what arrives goes.
@@ -343,7 +350,11 @@ impl Link {
             more: Notify::new(),
             idle,
             write_over: Notify::new(),
-            inward: Mutex::new(Inward { mode: Mode::Before { controls: VecDeque::new(), at_run: false }, ended: None }),
+            inward: Mutex::new(Inward {
+                mode: Mode::Before { controls: VecDeque::new(), at_run: false },
+                ended: None,
+                tap: None,
+            }),
             changed: Condvar::new(),
             taken_over: Notify::new(),
             tasks: Mutex::new(Tasks { handles: vec![], ended: false }),
@@ -465,16 +476,18 @@ impl Link {
     /// Ends the link, unless it has ended: nothing more is written or read, what is in line is dropped, the socket
     /// is closed, and a run that has the connection is told `cause`. Does not wait, so any thread may call it.
     pub(crate) fn end(&self, cause: Ended) {
-        let run = {
+        let (run, on_end) = {
             let mut inward = lock(&self.inward);
             if inward.ended.is_some() {
                 return;
             }
             inward.ended = Some(cause.clone());
-            match &inward.mode {
+            let on_end = inward.tap.take().map(|tap| tap.on_end);
+            let run = match &inward.mode {
                 Mode::Run(run) => Some(run.clone()),
                 Mode::Before { .. } => None,
-            }
+            };
+            (run, on_end)
         };
         self.stop_writing();
         let handles = {
@@ -485,6 +498,9 @@ impl Link {
         // The tasks own the two halves of the stream, which is closed when both are dropped.
         handles.iter().for_each(AbortHandle::abort);
         self.changed.notify_all();
+        if let Some(on_end) = on_end {
+            on_end();
+        }
         if let Some(run) = run {
             run.gone(cause);
         }
@@ -610,19 +626,34 @@ impl Link {
         }
     }
 
-    /// Passes a control on: to the engine's queue before a run, to the run afterwards. `run` is the run once this
-    /// task has seen it.
+    /// Passes a control on: to any matching tap first, then to the engine's queue before a run, or to the run
+    /// afterwards. `run` is the run once this task has seen it.
     fn control(&self, run: &mut Option<Run>, control: Control) -> std::result::Result<(), Ended> {
-        if run.is_none() {
+        let tapped = {
             let mut inward = lock(&self.inward);
-            match &mut inward.mode {
-                Mode::Before { controls, .. } => {
-                    controls.push_back(control);
-                    self.changed.notify_all();
-                    return Ok(());
+            if let Some(tap) = &inward.tap
+                && control.text.starts_with(tap.prefix)
+            {
+                Some(tap.on_control.clone())
+            } else if run.is_none() {
+                match &mut inward.mode {
+                    Mode::Before { controls, .. } => {
+                        controls.push_back(control);
+                        self.changed.notify_all();
+                        return Ok(());
+                    }
+                    Mode::Run(taken) => {
+                        *run = Some(taken.clone());
+                        None
+                    }
                 }
-                Mode::Run(taken) => *run = Some(taken.clone()),
+            } else {
+                None
             }
+        };
+        if let Some(on_control) = tapped {
+            on_control(control);
+            return Ok(());
         }
         match run.as_ref() {
             Some(run) => run.control(control),
@@ -706,6 +737,48 @@ impl Connection {
         }
     }
 
+    /// Returns a lightweight handle for posting control frames onto this connection without keeping it alive.
+    pub fn control_sender(&self) -> ControlSender {
+        ControlSender { link: Arc::downgrade(&self.link) }
+    }
+
+    /// Intercepts incoming `Control` frames whose text starts with `prefix`, delivering them directly to `on_control`
+    /// instead of queueing them for [`Connection::receive`] or `Links`. Calls `on_end` once if the connection ends
+    /// while the tap is installed.
+    pub fn set_control_tap(
+        &self,
+        prefix: &'static str,
+        on_control: Arc<dyn Fn(Control) + Send + Sync>,
+        on_end: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let (drained, already_ended) = {
+            let mut inward = lock(&self.link.inward);
+            let mut drained = vec![];
+            if let Mode::Before { controls, .. } = &mut inward.mode {
+                let mut kept = VecDeque::with_capacity(controls.len());
+                for control in controls.drain(..) {
+                    if control.text.starts_with(prefix) {
+                        drained.push(control);
+                    } else {
+                        kept.push_back(control);
+                    }
+                }
+                *controls = kept;
+            }
+            let ended = inward.ended.is_some();
+            if !ended {
+                inward.tap = Some(ControlTap { prefix, on_control: on_control.clone(), on_end: on_end.clone() });
+            }
+            (drained, ended)
+        };
+        for control in drained {
+            on_control(control);
+        }
+        if already_ended {
+            on_end();
+        }
+    }
+
     /// Closes the connection as a drop does, while others still use it: a call that waits on it returns at once.
     pub fn close(&self) {
         self.link.end(Ended::Here);
@@ -779,6 +852,31 @@ impl Drop for Connection {
     fn drop(&mut self) {
         if !self.link.adopted.load(SeqCst) {
             self.link.end(Ended::Here);
+        }
+    }
+}
+
+/// Weak handle for posting `Control` frames (such as multiplexed cache words) onto an existing [`Connection`] without
+/// preventing the link from shutting down.
+#[derive(Clone)]
+pub struct ControlSender {
+    link: Weak<Link>,
+}
+
+impl ControlSender {
+    /// Puts a control in line behind those that were sent before, dropping `held` when written or abandoned.
+    pub fn post_held(&self, control: Control, held: Box<dyn Send>) -> Result<()> {
+        let link = self.link.upgrade().ok_or_else(|| Error::lost("connection is closed"))?;
+        match link.push(Out::Control { control, written: Some(Box::new(move || drop(held))) }) {
+            true => Ok(()),
+            false => Err(link.lost()),
+        }
+    }
+
+    /// Removes any installed control tap on the underlying connection.
+    pub fn clear_tap(&self) {
+        if let Some(link) = self.link.upgrade() {
+            lock(&link.inward).tap = None;
         }
     }
 }

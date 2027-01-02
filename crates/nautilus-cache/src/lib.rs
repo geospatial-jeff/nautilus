@@ -60,6 +60,11 @@ pub trait Peers: Send + Sync {
     /// dropped when the bytes are written or never will be, and not before. An error if the process cannot be reached
     /// any more; [`Cache::lost`] is then called as well.
     fn post(&self, process: usize, text: String, bytes: Bytes, held: Box<dyn Send>) -> Result<()>;
+
+    /// Whether this process currently has a peer link to `process`. Defaults to `true` (full mesh).
+    fn has(&self, _process: usize) -> bool {
+        true
+    }
 }
 
 /// The cache of one process for one run. A clone is the same cache.
@@ -269,15 +274,48 @@ impl Cache {
         Store::is_local(object)
     }
 
-    /// Reads ranges of local files on this thread.
+    /// Reads ranges of local files on this thread, verifying `(size, mtime)` fingerprints against previously seen
+    /// versions so local files modified between planning and reading are rejected cleanly.
     pub fn read_local(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>> {
-        self.0.store.read_local(reads)
+        let expected: Vec<Option<Arc<str>>> = {
+            let state = lock(&self.0.state);
+            reads
+                .iter()
+                .map(|r| {
+                    let key = r.object.strip_prefix("file://").unwrap_or(&r.object);
+                    state.versions.get(key).or_else(|| state.versions.get(&r.object)).cloned()
+                })
+                .collect()
+        };
+        let loaded = self.0.store.read_local_checked(reads, &expected)?;
+        {
+            let mut state = lock(&self.0.state);
+            for (read, item) in reads.iter().zip(&loaded) {
+                let Some(ver) = &item.version else { continue };
+                let key: Arc<str> = read.object.strip_prefix("file://").unwrap_or(&read.object).into();
+                if let Some(prev) = state.versions.get(&key) {
+                    if prev != ver {
+                        return Err(Error::io(format!("{key}: the file was modified while it was read")));
+                    }
+                } else {
+                    state.versions.insert(key, ver.clone());
+                }
+            }
+        }
+        Ok(loaded.into_iter().map(|item| item.bytes).collect())
     }
 
-    /// The versions of the objects that this process knows by now, for [`learn`](Cache::learn) in another.
+    /// The versions of the remote objects that this process knows by now, for [`learn`](Cache::learn) in another.
+    /// Local file `(size, mtime)` fingerprints stay per-process so replicated local copies with different timestamps
+    /// on separate machines are checked locally rather than across hosts.
     pub fn versions(&self) -> Vec<(Arc<str>, Arc<str>)> {
         let state = lock(&self.0.state);
-        state.versions.iter().map(|(object, version)| (object.clone(), version.clone())).collect()
+        state
+            .versions
+            .iter()
+            .filter(|(object, _)| !Store::is_local(object))
+            .map(|(object, version)| (object.clone(), version.clone()))
+            .collect()
     }
 
     /// Takes over what another process of the run knows.
@@ -500,8 +538,18 @@ impl Inner {
                 Entry::Vacant(load) => load.insert(vec![waiter]),
             };
             let owner = self.owner(&read.object);
-            if may_ask && owner != self.process && !state.lost.contains(&owner) {
-                of_others.entry(owner).or_default().push((key, read));
+            let target = if owner == self.process {
+                None
+            } else if self.peers.as_ref().is_some_and(|peers| peers.has(owner)) {
+                Some(owner)
+            } else if self.process != 0 && self.peers.as_ref().is_some_and(|peers| peers.has(0)) {
+                // Star-hub relay: ask process 0 (connected to all workers) so headers cross the store only once.
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(target) = target.filter(|target| may_ask && !state.lost.contains(target)) {
+                of_others.entry(target).or_default().push((key, read));
             } else {
                 own.push((key, read));
             }
@@ -702,6 +750,8 @@ impl Inner {
             };
         });
         let read = |Part { object, range, size, version }| (ReadRange { object, range, size }, version);
-        self.get(parts.into_iter().map(read).collect(), &answer, false);
+        // Process 0 relays cache asks for unconnected workers to the object's owner (worker -> 0 -> owner; strictly
+        // acyclic because workers never forward).
+        self.get(parts.into_iter().map(read).collect(), &answer, self.process == 0);
     }
 }

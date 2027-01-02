@@ -58,7 +58,8 @@ impl Need {
                 |cost: &&nautilus_core::physical::StateCost| (cost.opens..cost.closes).contains(&largest.rank);
             state.push((output.name.clone(), costs.iter().filter(is_open).map(|cost| cost.bytes).sum()));
         }
-        let room = if plan.share.is_some() { ROOM_BYTES.max(deal::largest_payload(plan)?) } else { 0 };
+        let payload = if plan.share.is_some() { deal::largest_payload(plan)? } else { 0 };
+        let room = if payload > 0 { ROOM_BYTES.max(payload) } else { 0 };
         Ok(Need {
             process: nautilus_runtime::memory::resident_bytes().saturating_sub(kept.map_or(0, Kept::bytes)),
             buffers: plan.fixed_bytes,
@@ -100,8 +101,8 @@ impl Need {
         if self.total() <= limit {
             return Ok(());
         }
-        // Only a process of several has a room.
-        let for_others = if self.room == 0 {
+        // Only a process of several holds memory for other processes.
+        let for_others = if self.room == 0 && self.mergers == 0 && self.cache == 0 {
             String::new()
         } else {
             format!(
@@ -197,5 +198,15 @@ mod tests {
              groups that this process merges for others and 67 MB for what other processes send it, 20 MB of state open at once \
              (monthly.zarr 20 MB), and 30 MB for one split"
         );
+    }
+
+    #[test]
+    fn worker_without_peer_payloads_reserves_zero_receive_room() {
+        let need = need(0, 40_000_000, 0);
+        assert_eq!(need.room(), 0);
+        assert_eq!(need.fixed(), 156_000_000);
+        let error = need.check(150_000_000).unwrap_err();
+        assert!(error.message.contains("40 MB for the cache"), "{}", error.message);
+        assert!(error.message.contains("0 MB for what other processes send it"), "{}", error.message);
     }
 }

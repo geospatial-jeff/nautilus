@@ -103,6 +103,35 @@ impl Deal {
         let (routes, mergers) = homes(outputs, &parts, blocks, &self.ranges, process);
         Share { process, processes: self.ranges.len(), routes, mergers }
     }
+
+    /// Worker processes (excluding process 0 and `process` itself) that exchange merger states with `process` in
+    /// this run. Symmetric and deterministic across every process so each worker connects only to peers it exchanges
+    /// data with.
+    pub(crate) fn peer_neighbors(&self, outputs: &[PhysicalOutput], blocks: u32, process: usize) -> Vec<usize> {
+        let parts: Vec<_> = self.parts.iter().map(Part::split).collect();
+        let me = process as u32;
+        let mut peers = std::collections::BTreeSet::new();
+        for output in outputs {
+            let places = match output.held {
+                HeldBy::Scan { .. } => 1,
+                HeldBy::Owners { .. } => blocks as usize,
+                HeldBy::Stream(_) => continue,
+            };
+            for ((place, group), processes) in contributors(output, &parts, &self.ranges, places) {
+                let home = processes[(group + place) % processes.len()];
+                if home == me {
+                    for &p in &processes {
+                        if p != me && p != 0 {
+                            peers.insert(p as usize);
+                        }
+                    }
+                } else if processes.contains(&me) && home != 0 {
+                    peers.insert(home as usize);
+                }
+            }
+        }
+        peers.into_iter().collect()
+    }
 }
 
 /// Deals splits, in their order, to processes with these weights, which are their threads. Every process gets a range
