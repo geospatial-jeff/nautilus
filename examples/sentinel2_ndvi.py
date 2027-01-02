@@ -134,10 +134,12 @@ def sentinel2_ndvi(
     """The mean NDVI and the number of valid pixels of each scene."""
     bands = ["red", "nir"]
     source = Sentinel2(scenes, bands) if root is None else Sentinel2(scenes, bands, root=root)
-    images = nt.read_geotiff(source, window=window)
-    red, nir = col("red").cast("float32"), col("nir").cast("float32")
-    ndvi = images.select("scene", ndvi=(nir - red) / (nir + red))
-    return ndvi.group_by("scene").agg(mean_ndvi=col("ndvi").mean(), valid_count=col("ndvi").count())
+    return (
+        nt.read_geotiff(source, window=window, dtype="float32")
+        .with_columns(ndvi=(col("nir") - col("red")) / (col("nir") + col("red")))
+        .group_by("scene")
+        .agg(mean_ndvi=col("ndvi").mean(), valid_count=col("ndvi").count())
+    )
 
 
 def main() -> None:
@@ -157,7 +159,7 @@ def main() -> None:
     window = nt.Window(*args.window) if args.window else WHOLE_TILE
     means = sentinel2_ndvi(args.scenes, root=args.root, window=window)
     if args.write:
-        report = nt.run([means.write_parquet(args.write)], threads=args.threads).telemetry
+        report = means.write_parquet(args.write).run(threads=args.threads).telemetry
         seconds = report.meta.wall_micros / 1e6
         print(f"wrote {args.write}: {report.total('io.bytes_read')} bytes read in {seconds:.2f} s")
         return

@@ -33,6 +33,7 @@ from nautilus._expr import (
     Aggregate,
     Expr,
     Number,
+    _value_type,
     columns_of,
     count,
     is_float,
@@ -46,11 +47,13 @@ from nautilus.telemetry import DEFAULT_CONFIG, RecorderRegistry, TelemetryConfig
 
 _VERSION = 2
 _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
+type DaemonSpec = str | tuple[str, int]
+type PathLike = str | os.PathLike[str]
 
 
 @dataclasses.dataclass(frozen=True)
 class Window:
-    """A rectangle of an image, in pixels: its first row and column, counted from 0 at the top left, and its size."""
+    """Pixel crop rectangle ``(row, column, height, width)``, zero-indexed from the top-left of the finest band."""
 
     row: int
     column: int
@@ -73,11 +76,11 @@ class _Column:
 
 @dataclasses.dataclass(frozen=True, eq=False, repr=False)
 class Dataset:
-    """A table with one row per cell, described and not computed.
+    """Immutable lazy dataset over Parquet, Zarr v3, or GeoTIFF.
 
-    ``read_parquet``, ``read_zarr`` and ``read_geotiff`` make one; do not construct it directly. Every verb returns a new
-    one and opens no file. A mistake raises ``ValueError`` or ``TypeError`` at the verb if it can be seen without a file,
-    and otherwise, as ``run`` says, when the plan is run or explained, before any data is read.
+    Created by ``read_parquet``, ``read_zarr``, or ``read_geotiff`` (do not construct directly). Combinators return a
+    new ``Dataset`` without opening files; terminals (``collect``, ``run``, ``nt.run``, ``nt.explain``) plan and
+    execute it.
     """
 
     #: The name and the arguments of a node of the plan document, except that a table or a raster stands where the
@@ -101,11 +104,7 @@ class Dataset:
         return f"<Dataset {' -> '.join(reversed(verbs))}{columns}>"
 
     def filter(self, condition: Expr) -> Dataset:
-        """Keep the rows for which ``condition`` is true, and drop those for which it is false or missing.
-
-        ``condition`` is an expression of type bool, such as ``col("a") > 0``, and not a function. ``col`` says which
-        columns it can use.
-        """
+        """Keep rows where boolean expression ``condition`` is ``True`` (drops ``False`` and null)."""
         with _naming("filter"):
             if not isinstance(condition, Expr):
                 raise TypeError(f"expected an expression such as col('a') > 0, not {condition!r}")
@@ -115,12 +114,10 @@ class Dataset:
         return self._then("filter", {"condition": condition.document}, self._columns)
 
     def select(self, *names: str, **columns: Expr | _native.Raster) -> Dataset:
-        """Replace the columns: keep those in ``names`` and add ``columns``, each computed from the old ones.
+        """Project existing columns in ``names`` and/or add computed columns via ``name=expr`` or ``name=nt.raster(...)``.
 
-        A column that is not named is gone. ``new=col("old")`` renames one.
-
-        A raster from ``raster`` gives every cell the label at its place, so it must have the shape of the window, or of
-        the last two dimensions of a Zarr array. Its column can only be a key of ``group_by``.
+        A label raster from ``nt.raster`` must match the read window shape (or the last two Zarr dimensions) and can
+        only be used as a ``group_by`` key.
         """
         with _naming("select"):
             for name in names:
@@ -147,10 +144,7 @@ class Dataset:
         return self._then("select", arguments, known)
 
     def drop(self, *names: str) -> Dataset:
-        """Remove these columns and keep the others.
-
-        A name that only the files could tell to be wrong is not noticed.
-        """
+        """Drop the listed columns and retain all others."""
         with _naming("drop"):
             if not names:
                 raise ValueError("expected at least one column")
@@ -160,11 +154,7 @@ class Dataset:
             return self._change("drop", dict.fromkeys(names))
 
     def rename(self, mapping: Mapping[str, str]) -> Dataset:
-        """Give columns new names, by an ``{old: new}`` mapping, and keep the others.
-
-        Two columns can swap their names. A new name that another column has raises ``ValueError`` if that is known
-        here; a column that only the files know is replaced.
-        """
+        """Rename columns using an ``{old: new}`` mapping, retaining all others."""
         with _naming("rename"):
             if not mapping:
                 raise ValueError("expected at least one column, as {old: new}")
@@ -177,34 +167,33 @@ class Dataset:
             return self._change("rename", dict.fromkeys(mapping) | renamed)
 
     def with_column(self, name: str, value: Expr | _native.Raster) -> Dataset:
-        """Add a column, or replace the one of this name, and keep the others.
-
-        ``value`` is what ``select`` takes for a new column, a raster included.
-        """
+        """Add or replace column ``name`` with an expression or ``nt.raster``, retaining all other columns."""
         with _naming("with_column"):
             _must_be_names([name])
             return self._change("with_column", {name: value})
 
+    def with_columns(self, **columns: Expr | _native.Raster) -> Dataset:
+        """Add or replace one or more columns via ``name=expr`` (or ``name=nt.raster(...)``), keeping all others."""
+        with _naming("with_columns"):
+            if not columns:
+                raise ValueError("expected at least one column, as name=expr")
+            _must_be_names([*columns])
+            return self._change("with_columns", columns)
+
     def count_by(self, key_col: str, count_col: str = "count") -> Dataset:
-        """The number of rows per value of ``key_col``, for which ``group_by`` has the limits."""
+        """Count rows per distinct value of ``key_col`` (shorthand for ``group_by(key_col).agg(...)``)."""
         with _naming("count_by"):
             return self.group_by(key_col).agg(**{count_col: count()})
 
     def group_by(self, *keys: str, drop_nulls: bool = True) -> Grouped:
-        """One row per distinct value of these columns or dimensions, once ``agg`` has said what to compute.
+        """Group rows by zero or more key columns or dimensions, followed by ``.agg(...)``.
 
-        Pass no keys (``group_by().agg(...)``) for a global aggregation over the whole dataset.
+        Pass no keys (``group_by().agg(...)``) for a global aggregation. When ``drop_nulls=True`` (default), rows with
+        a null key are excluded; when ``False``, nulls form their own group.
 
-        When ``drop_nulls`` is ``True`` (the default), rows with a missing key are skipped; when ``False``, missing
-        keys form their own group with ``null`` in the output key column.
-
-        Keys may be integers of any range, booleans, strings (``Utf8`` / ``LargeUtf8``), dates or timestamps
-        (``Date32`` / ``Date64`` / ``Timestamp``), rasters, coordinates, or ``ImageSource.items()`` columns, alone or
-        combined as multi-column keys. Narrow-range single integer keys use a flat array; wide ranges, strings, dates,
-        multi-column keys, and ``drop_nulls=False`` use a hash table.
-
-        A float column raises ``ValueError`` here if its type is known (unless constant within a split). Any other
-        unsupported key raises ``NotImplementedError`` when the plan is run.
+        Supports integers (≤ 65,536 span uses a flat array; wider spans use a flat open-addressed hash table),
+        booleans, strings (``Utf8``/``LargeUtf8``), dates/timestamps (``Date32``/``Date64``/``Timestamp``), rasters,
+        Zarr coordinates, ``ImageSource.items()`` columns, and composite multi-column keys.
         """
         with _naming("group_by"):
             if not isinstance(drop_nulls, bool):
@@ -219,10 +208,7 @@ class Dataset:
         return Grouped(self, keys, drop_nulls=drop_nulls)
 
     def write_parquet(self, path: str | os.PathLike[str]) -> Output:
-        """Write the rows to one Parquet file (``s3://bucket/key.parquet`` or a local path), which must not exist yet.
-
-        Nothing happens before ``run``. The rows are those of ``collect``, with the same limits.
-        """
+        """Create a Parquet ``Output`` (local path or ``s3://bucket/key.parquet``). Path must not already exist."""
         return Output(self, {"write_parquet": {"path": os.fspath(path)}})
 
     def write_zarr(
@@ -231,16 +217,12 @@ class Dataset:
         *,
         shard_shape: Sequence[int] | None = None,
     ) -> Output:
-        """Write a Zarr v3 group (``s3://bucket/prefix.zarr`` or a local path), which must not exist yet, with one
-        array per output column, 1-D coordinate arrays, CF/GeoZarr spatial metadata, and inline consolidated metadata.
+        """Create a Zarr v3 ``Output`` (local path or ``s3://bucket/prefix.zarr``). Path must not already exist.
 
-        Nothing happens before ``run``. Pass ``shard_shape`` (one positive multiple of the output chunk size per
-        dimension) to write Zarr v3 ``sharding_indexed`` shards with CRC32C indices. For unsharded, block-aligned
-        ``s3://`` targets in a multi-process run, every worker writes its finished chunks directly to the bucket and
-        the calling process commits metadata last.
-
-        Arbitrary GeoTIFF windows (including windows not aligned to a tile boundary) are re-chunked automatically onto
-        a uniform output chunk grid.
+        Preserves 1-D coordinate arrays, CF/GeoZarr CRS and affine transform attributes, and inline consolidated
+        metadata. Pass ``shard_shape`` (positive multiples of chunk sizes) to enable Zarr v3 ``sharding_indexed``
+        shards with CRC32C indices. For unsharded, block-aligned ``s3://`` outputs in distributed runs, every worker
+        uploads finished chunks directly to S3 while the coordinator commits metadata last.
         """
         with _naming("write_zarr"):
             if self._verb == "group_by" and self._columns is not None and self._shape is not None:
@@ -266,12 +248,10 @@ class Dataset:
         return Output(self, {"write_zarr": args})
 
     def write_geotiff(self, path: str | os.PathLike[str]) -> Output:
-        """Write a 2-D single- or multi-band Cloud-Optimized GeoTIFF (``s3://bucket/key.tif`` or a local path),
-        which must not exist yet.
+        """Create a Cloud-Optimized GeoTIFF ``Output`` (local path or ``s3://bucket/key.tif``). Path must not exist.
 
-        Tiles are Deflate-compressed in planar layout with the IFD placed at the front of the file, preserving the
-        source CRS (EPSG) and window-adjusted affine geotransform when available. All bands must share one numeric
-        data type (``float32``/``float64`` write NaN as ``GDAL_NODATA``).
+        Writes Deflate-compressed planar tiles with a front-loaded IFD, preserving CRS (EPSG) and window-adjusted
+        affine geotransform tags when available. All bands must share one numeric dtype.
         """
         with _naming("write_geotiff"):
             if self._verb == "group_by" and self._columns is not None and self._shape is not None:
@@ -291,9 +271,9 @@ class Dataset:
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
         registry: RecorderRegistry | None = None,
-        daemons: list[tuple[str, int]] | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
     ) -> RunResult:
-        """Run the plan and return its rows and the report about the run. For the arguments see :func:`run`."""
+        """Execute the dataset and return a ``RunResult`` containing both rows and ``.telemetry``. See :func:`run`."""
         return run(
             [Output(self, "collect")],
             threads=threads,
@@ -310,13 +290,12 @@ class Dataset:
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
         registry: RecorderRegistry | None = None,
-        daemons: list[tuple[str, int]] | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
     ) -> pa.Table:
-        """Run the plan and return its rows as a ``pyarrow.Table``, in no promised order.
+        """Execute the dataset and return rows as a ``pyarrow.Table`` (unordered).
 
-        Only the result of ``group_by`` can be collected, and not one with a value per cell, which needs
-        ``write_zarr``. Both raise ``NotImplementedError``. For the arguments and the other exceptions see
-        ``nautilus.run``. :meth:`run` returns the telemetry report beside the rows.
+        Supports both grouped and ungrouped tabular datasets; per-pixel array outputs require ``write_zarr`` or
+        ``write_geotiff``. Use :meth:`run` to also retrieve the ``RunReport`` telemetry.
         """
         result = self.run(
             threads=threads,
@@ -334,9 +313,9 @@ class Dataset:
         memory: int | str | None = None,
         telemetry: TelemetryConfig | None = None,
         registry: RecorderRegistry | None = None,
-        daemons: list[tuple[str, int]] | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
     ) -> RunResult:
-        """:meth:`run` for a program with an event loop. See :func:`run_async`."""
+        """Async variant of :meth:`run`. See :func:`run_async`."""
         return await run_async(
             [Output(self, "collect")],
             threads=threads,
@@ -345,6 +324,16 @@ class Dataset:
             registry=registry,
             daemons=daemons,
         )
+
+    def explain(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
+    ) -> str:
+        """Return the physical plan and memory estimate for collecting this dataset without reading data."""
+        return explain([Output(self, "collect")], threads=threads, memory=memory, daemons=daemons)
 
     def _then(
         self, verb: str, arguments: dict[str, Any], columns: Mapping[str, _Column] | None
@@ -355,7 +344,7 @@ class Dataset:
         """The same columns but for ``changes``, where ``None`` takes one away."""
         found: dict[str, _Column | None] = {}
         for name, value in changes.items():
-            with _naming(name if verb == "with_column" else None):
+            with _naming(name if verb in ("with_column", "with_columns") else None):
                 found[name] = None if value is None else self._computed(value)
         columns, changed = None, {**self._changed, **found}
         if self._columns is not None:
@@ -397,17 +386,17 @@ class Dataset:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Grouped:
-    """What ``group_by`` returns. Its only verb is ``agg``."""
+    """Grouped dataset returned by ``Dataset.group_by``; call ``.agg(...)`` to specify reductions."""
 
     input: Dataset
     keys: tuple[str, ...]
     drop_nulls: bool = True
 
     def agg(self, **aggregates: Aggregate) -> Dataset:
-        """One column per aggregate, beside the keys: ``agg(total=col("value").sum())``.
+        """Compute one output column per named aggregate (e.g. ``agg(total=col("value").sum())``).
 
-        A table has no row for a group without rows; an array has a missing value there, and 0 for a count. The result
-        can be filtered, projected, collected, or written to Parquet or Zarr.
+        The returned ``Dataset`` supports post-aggregation ``filter`` (``HAVING``), ``select``, ``collect``, and
+        writers.
         """
         calls, columns = [], {}
         for key in self.keys:
@@ -435,25 +424,68 @@ class Grouped:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Output:
-    """What ``write_parquet`` and ``write_zarr`` return: a dataset and where its rows go, for ``run`` and ``explain``."""
+    """Paired ``Dataset`` and writer sink returned by ``write_parquet``, ``write_zarr``, or ``write_geotiff``."""
 
     dataset: Dataset
     sink: str | dict[str, Any]
+
+    def run(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        registry: RecorderRegistry | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
+    ) -> RunResult:
+        """Execute this output and return its :class:`RunResult`."""
+        return run(
+            [self],
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            registry=registry,
+            daemons=daemons,
+        )
+
+    async def run_async(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        telemetry: TelemetryConfig | None = None,
+        registry: RecorderRegistry | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
+    ) -> RunResult:
+        """Async variant of :meth:`run`."""
+        return await run_async(
+            [self],
+            threads=threads,
+            memory=memory,
+            telemetry=telemetry,
+            registry=registry,
+            daemons=daemons,
+        )
+
+    def explain(
+        self,
+        *,
+        threads: int | None = None,
+        memory: int | str | None = None,
+        daemons: Sequence[DaemonSpec] | None = None,
+    ) -> str:
+        """Return the physical plan and memory estimate for this output without reading data."""
+        return explain([self], threads=threads, memory=memory, daemons=daemons)
 
 
 def read_parquet(
     path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
 ) -> Dataset:
-    """The rows of one or more Parquet files, directories (including nested Hive partitions), or glob patterns.
+    """Read one or more Parquet files, directories (incl. Hive partitions), globs, or path lists on local disk or S3.
 
-    ``path`` is a local path, an ``s3://bucket/key`` address, a glob pattern (``*``, ``**``, ``?``, ``[abc]``), or a
-    sequence of paths/globs. A bucket is reached as the ``AWS_`` variables of the process say; "Inputs and outputs" in
-    the deployment guide lists them.
-
-    Files with differing schemas are unioned by column name, filling missing optional columns with null; conflicting
-    types for the same column name raise ``NotImplementedError``. Columns of numbers, bools, strings
-    (``Utf8`` / ``LargeUtf8``), dates (``Date32`` / ``Date64``), and timestamps (``Timestamp``) can be used, stored
-    without compression or with Snappy or Zstandard.
+    Differing file schemas are unioned by column name with nulls for missing optional columns; conflicting types raise
+    ``NotImplementedError``. Supports numeric, boolean, string (``Utf8``/``LargeUtf8``), ``Date32``/``Date64``, and
+    ``Timestamp`` columns (uncompressed, Snappy, or Zstd).
     """
     if isinstance(path, str | os.PathLike):
         return Dataset("read_parquet", {"path": os.fspath(path)})
@@ -472,19 +504,10 @@ def read_parquet(
 
 
 def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) -> Dataset:
-    """The cells of a Zarr group of format 3: a row per cell of its largest arrays, which must have the same dimensions
-    and, if they are used together, the same chunks.
+    """Read data arrays and 1-D coordinate arrays from a Zarr v3 group over local disk, HTTP(S), or ``s3://``.
 
-    The columns are those arrays, and the arrays along one of their dimensions, such as the coordinates. A cell is
-    missing if it holds the ``_FillValue`` or ``missing_value`` of its array's attributes, or ``missing``, which does
-    not apply to coordinates. The ``fill_value`` of a Zarr array is a value and does not mean missing.
-
-    Numbers are used as they are stored. An array of cells that is packed with ``scale_factor`` or ``add_offset`` is
-    refused, but times that xarray stores as "days since" some day arrive as those numbers.
-
-    ``path`` is a local folder, or the ``http://``, ``https://`` or ``s3://`` address of a group with consolidated
-    metadata. A bucket is reached as for ``read_parquet``. Chunks can be compressed with Zstandard or not at all; any
-    other codec raises ``NotImplementedError`` when the plan is run.
+    Supports uncompressed, Zstd, and ``sharding_indexed`` codecs. Cells matching ``_FillValue``, ``missing_value``, or
+    ``missing`` are treated as null (``fill_value`` is treated as an ordinary value).
     """
     arguments: dict[str, Any] = {"path": os.fspath(path)}
     if missing is not None:
@@ -493,55 +516,75 @@ def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) ->
     return Dataset("read_zarr", arguments)
 
 
-def read_geotiff(source: ImageSource, *, window: Window | None = None) -> Dataset:
-    """The pixels of GeoTIFFs that show the same ground: a row per item of ``source`` and pixel of ``window``.
+def read_geotiff(
+    source: PathLike | Sequence[PathLike] | Mapping[str, Any] | pa.Table | ImageSource,
+    *,
+    bands: Mapping[str, int | str | Band] | Sequence[str] | None = None,
+    window: Window | None = None,
+    missing: Number | None = None,
+    scale: float = 1.0,
+    offset: float = 0.0,
+    dtype: str | None = None,
+) -> Dataset:
+    """Read a GeoTIFF or stack of spatially aligned GeoTIFFs over local disk, HTTP(S), or ``s3://``.
 
-    ``source`` says which images there are and which bands to take from them. ``Sentinel2`` is one; for other images
-    write a class with the two methods of ``ImageSource``. They are called once, here.
+    ``source`` can be:
 
-    ``window`` counts pixels of the finest band. Omit ``window`` (or pass ``None``) to read the full extent of the
-    finest band. A coarser band is repeated onto that grid; its pixels must be a whole number of times as large.
-    The dimensions are ``y`` and ``x``.
+    - **A single file path/URI:** ``read_geotiff("scene.tif", bands=["red", "green", "blue"])`` (or omit ``bands``
+      for a single-band ``"value"`` column; pass ``bands={"red": 1, "nir": 4}`` for explicit 1-based band indices).
+    - **A sequence of aligned paths/URIs:** ``read_geotiff(["may.tif", "june.tif"], bands={"red": 1, "green": 2})``.
+      Exposes a ``"path"`` column identifying each input file alongside the band columns.
+    - **A band-to-path(s) mapping:** ``read_geotiff({"red": "B04.tif", "nir": "B08.tif"}, missing=0, dtype="float32")``
+      (values may be single paths or equal-length sequences of paths for multi-scene stacks).
+    - **A scene table (``pyarrow.Table`` or column dict) with ``bands=``:**
+      ``read_geotiff(scenes, bands=["red", "nir"])`` or ``bands={"red": "B4", "nir": nt.Band("B5", missing=0)}``.
+      Non-image columns (such as ``month`` or ``week``) become scene metadata columns.
+    - **An ``ImageSource`` object** implementing ``items()`` and ``bands()``.
 
-    All images must show the same ground, because the window is counted from the corner of each. Those that say in their
-    headers that they lie elsewhere, or in another coordinate system, are refused: give the items of each place a
-    ``read_geotiff`` and a run of their own. An image that does not say where it lies is taken to lie where the others do.
-
-    A pixel is missing where the file holds its nodata value, or the ``missing`` of the band. A mask that is stored in the
-    file is refused. One in a file of its own (``x.tif.msk``) is not looked for, and the pixels under it count as values.
-    A scale or an offset that the file declares is not applied; ``Band`` can have them.
-
-    An image can have tiles or strips. Its samples must all have one type: bool, an integer of 8 to 64 bits, float32 or
-    float64. It can be compressed with Deflate, LZW, JPEG or Zstandard, or not at all. What is refused raises
-    ``NotImplementedError`` when the plan is run. A mistake in the arguments raises ``ValueError`` or ``TypeError`` here.
+    Args:
+        source: GeoTIFF path(s), band mapping, scene table, or ``ImageSource``.
+        bands: Band mapping or list of band names (not valid with ``ImageSource``).
+        window: Optional pixel crop ``Window(row, column, height, width)`` on the finest band's grid (default reads
+            the full extent). Coarser bands are upsampled by pixel repetition.
+        missing: Optional sentinel value treated as null across bands (in addition to file nodata tags).
+        scale: Multiplicative scale applied to stored pixels as ``stored * scale + offset``.
+        offset: Additive offset applied alongside ``scale``.
+        dtype: Optional NumPy-named dtype (e.g. ``"float32"``) to cast band pixels to on read.
     """
-    if not isinstance(source, ImageSource):
-        raise TypeError(
-            f"read_geotiff: expected an ImageSource, which has the methods items and bands, not {source!r}"
-        )
-    # Not inside `_naming`: what the user's own code raises stays as it is.
-    items, bands = source.items(), source.bands()
+    items, band_map = _resolve_geotiff_source(
+        source, bands=bands, missing=missing, scale=scale, offset=offset, dtype=dtype
+    )
     with _naming("read_geotiff"):
         if not isinstance(items, pa.Table):
             raise TypeError(f"items() returned no pyarrow.Table but {items!r}")
-        if not isinstance(bands, Mapping):
-            raise TypeError(f"bands() returned no mapping of names to bands but {bands!r}")
+        if not isinstance(band_map, Mapping):
+            raise TypeError(f"bands() returned no mapping of names to bands but {band_map!r}")
         if items.num_rows == 0:
             raise ValueError("there are no items")
-        if not bands:
+        if not band_map:
             raise ValueError("there are no bands")
-        _must_be_names([*bands])
+        _must_be_names([*band_map])
         _refuse_twice(items.column_names)
+        default_dtype = _value_type(dtype) if dtype is not None else None
         written, scaled = [], {}
-        for name, band in bands.items():
+        for name, band in band_map.items():
             with _naming(name):
                 written.append({"name": name} | _of_band(band, items))
+                target_dtype = _value_type(band.dtype) if band.dtype is not None else default_dtype
                 if (band.scale, band.offset) != (1, 0):
-                    stored = Expr({"column": name}).cast("float32")
-                    scaled[name] = stored * band.scale + band.offset
-        images = {band.image for band in bands.values()}
+                    calc_type = (
+                        target_dtype if target_dtype in ("float32", "float64") else "float32"
+                    )
+                    stored = Expr({"column": name}).cast(calc_type)
+                    expr = stored * band.scale + band.offset
+                    if target_dtype is not None and target_dtype != calc_type:
+                        expr = expr.cast(target_dtype)
+                    scaled[name] = expr
+                elif target_dtype is not None:
+                    scaled[name] = Expr({"column": name}).cast(target_dtype)
+        images = {band.image for band in band_map.values()}
         of_items = [name for name in items.column_names if name not in images]
-        _refuse_twice([*of_items, *bands, "y", "x"])
+        _refuse_twice([*of_items, *band_map, "y", "x"])
         place: dict[str, int] | None = None
         shape: tuple[int, int] | None = None
         if window is not None:
@@ -552,13 +595,206 @@ def read_geotiff(source: ImageSource, *, window: Window | None = None) -> Datase
                 raise ValueError(f"{window} is no part of an image")
             shape = (place["height"], place["width"])
     columns = {name: _Column(_type_name(items[name].type), None, True) for name in of_items}
-    columns |= {name: _Column() for name in bands}
+    columns |= {name: _Column() for name in band_map}
     columns |= {name: _Column(dimension=at) for at, name in enumerate(("y", "x"))}
     arguments: dict[str, Any] = {"items": items, "bands": written}
     if place is not None:
         arguments["window"] = place
     pixels = Dataset("read_geotiff", arguments, None, columns, shape)
     return pixels._change("with_column", scaled) if scaled else pixels
+
+
+def _resolve_geotiff_source(
+    source: PathLike | Sequence[PathLike] | Mapping[str, Any] | pa.Table | ImageSource,
+    *,
+    bands: Mapping[str, int | str | Band] | Sequence[str] | None,
+    missing: Number | None,
+    scale: float,
+    offset: float,
+    dtype: str | None,
+) -> tuple[Any, Any]:
+    """Normalize any supported ``read_geotiff`` input into ``(items_table, bands_mapping)``."""
+    if isinstance(source, ImageSource):
+        with _naming("read_geotiff"):
+            if bands is not None:
+                raise TypeError("cannot pass bands= together with an ImageSource")
+            if missing is not None or (scale, offset) != (1.0, 0.0):
+                raise TypeError(
+                    "missing, scale, and offset belong on Band when using an ImageSource"
+                )
+        # Keep user code outside `_naming` so exceptions from user methods stay unaltered.
+        return source.items(), source.bands()
+
+    with _naming("read_geotiff"):
+        if isinstance(source, str | os.PathLike):
+            paths = [os.fspath(source)]
+            band_map = _file_bands(
+                bands, image="__image__", missing=missing, scale=scale, offset=offset, dtype=dtype
+            )
+            return pa.table({"__image__": paths}), band_map
+
+        if isinstance(source, Sequence) and not isinstance(source, bytes | bytearray):
+            if not source:
+                raise ValueError("there are no items")
+            paths = []
+            for entry in source:
+                if not isinstance(entry, str | os.PathLike):
+                    raise TypeError(f"expected a path or URI in the sequence, not {entry!r}")
+                paths.append(os.fspath(entry))
+            band_map = _file_bands(
+                bands, image="__image__", missing=missing, scale=scale, offset=offset, dtype=dtype
+            )
+            columns: dict[str, Any] = {"__image__": paths}
+            if "path" not in band_map:
+                columns = {"path": paths, "__image__": paths}
+            return pa.table(columns), band_map
+
+        if isinstance(source, pa.Table) or (isinstance(source, Mapping) and bands is not None):
+            if isinstance(source, Mapping):
+                if not source:
+                    raise ValueError("there are no items")
+                table = pa.table(dict(source))
+            else:
+                table = source
+            if bands is None:
+                raise ValueError(
+                    "pass bands= when reading from a table (for example bands=['red', 'nir'])"
+                )
+            band_map = _table_bands(bands, missing=missing, scale=scale, offset=offset, dtype=dtype)
+            return table, band_map
+
+        if isinstance(source, Mapping):
+            if not source:
+                raise ValueError("there are no bands")
+            _must_be_names([*source])
+            normalized: dict[str, list[str]] = {}
+            length: int | None = None
+            for name, raw in source.items():
+                with _naming(name):
+                    if isinstance(raw, str | os.PathLike):
+                        entry_paths = [os.fspath(raw)]
+                    elif isinstance(raw, Sequence) and not isinstance(raw, bytes | bytearray):
+                        entry_paths = []
+                        for item in raw:
+                            if not isinstance(item, str | os.PathLike):
+                                raise TypeError(f"expected a path or URI, not {item!r}")
+                            entry_paths.append(os.fspath(item))
+                    else:
+                        raise TypeError(f"expected a path or sequence of paths, not {raw!r}")
+                    if not entry_paths:
+                        raise ValueError("there are no items")
+                    if length is None:
+                        length = len(entry_paths)
+                    elif len(entry_paths) != length:
+                        raise ValueError(
+                            f"band has {len(entry_paths)} paths, expected {length} to match other bands"
+                        )
+                    normalized[name] = entry_paths
+            band_map = {
+                name: Band(name, missing=missing, scale=scale, offset=offset, dtype=dtype)
+                for name in normalized
+            }
+            return pa.table(normalized), band_map
+
+        raise TypeError(
+            "expected a path, sequence of paths, band mapping, pyarrow.Table, or ImageSource, "
+            f"not {source!r}"
+        )
+
+
+def _file_bands(
+    bands: Mapping[str, int | str | Band] | Sequence[str] | None,
+    *,
+    image: str,
+    missing: Number | None,
+    scale: float,
+    offset: float,
+    dtype: str | None,
+) -> dict[str, Band]:
+    """Resolve ``bands=`` for single-file or multi-file GeoTIFF paths."""
+    if bands is None:
+        return {
+            "value": Band(image, sample=1, missing=missing, scale=scale, offset=offset, dtype=dtype)
+        }
+    if isinstance(bands, str | bytes):
+        raise TypeError(f"bands: expected a mapping or sequence of band names, not {bands!r}")
+    if isinstance(bands, Sequence):
+        if not bands:
+            raise ValueError("there are no bands")
+        _must_be_names(bands)
+        _refuse_twice(list(bands))
+        return {
+            name: Band(image, sample=i, missing=missing, scale=scale, offset=offset, dtype=dtype)
+            for i, name in enumerate(bands, 1)
+        }
+    if isinstance(bands, Mapping):
+        if not bands:
+            raise ValueError("there are no bands")
+        _must_be_names([*bands])
+        resolved: dict[str, Band] = {}
+        for name, spec in bands.items():
+            with _naming(name):
+                if isinstance(spec, Band):
+                    resolved[name] = (
+                        dataclasses.replace(spec, dtype=dtype)
+                        if spec.dtype is None and dtype is not None
+                        else spec
+                    )
+                elif type(spec) is int:
+                    resolved[name] = Band(
+                        image, sample=spec, missing=missing, scale=scale, offset=offset, dtype=dtype
+                    )
+                else:
+                    raise TypeError(
+                        f"expected a 1-based band index (int) or nautilus.Band, not {spec!r}"
+                    )
+        return resolved
+    raise TypeError(f"bands: expected a mapping or sequence of band names, not {bands!r}")
+
+
+def _table_bands(
+    bands: Mapping[str, int | str | Band] | Sequence[str],
+    *,
+    missing: Number | None,
+    scale: float,
+    offset: float,
+    dtype: str | None,
+) -> dict[str, Band]:
+    """Resolve ``bands=`` for a scene table (``pyarrow.Table`` or column dict)."""
+    if isinstance(bands, str | bytes):
+        raise TypeError(f"bands: expected a mapping or sequence of column names, not {bands!r}")
+    if isinstance(bands, Sequence):
+        if not bands:
+            raise ValueError("there are no bands")
+        _must_be_names(bands)
+        _refuse_twice(list(bands))
+        return {
+            name: Band(name, missing=missing, scale=scale, offset=offset, dtype=dtype)
+            for name in bands
+        }
+    if isinstance(bands, Mapping):
+        if not bands:
+            raise ValueError("there are no bands")
+        _must_be_names([*bands])
+        resolved: dict[str, Band] = {}
+        for name, spec in bands.items():
+            with _naming(name):
+                if isinstance(spec, Band):
+                    resolved[name] = (
+                        dataclasses.replace(spec, dtype=dtype)
+                        if spec.dtype is None and dtype is not None
+                        else spec
+                    )
+                elif isinstance(spec, str):
+                    resolved[name] = Band(
+                        spec, missing=missing, scale=scale, offset=offset, dtype=dtype
+                    )
+                else:
+                    raise TypeError(
+                        f"expected a table column name (str) or nautilus.Band, not {spec!r}"
+                    )
+        return resolved
+    raise TypeError(f"bands: expected a mapping or sequence of column names, not {bands!r}")
 
 
 def _of_band(band: Band, items: pa.Table) -> dict[str, Any]:
@@ -582,15 +818,10 @@ def _of_band(band: Band, items: pa.Table) -> dict[str, Any]:
 
 
 def raster(array: Any, *, missing: int | None = None) -> _native.Raster:
-    """Labels for ``Dataset.select``, from an array of integers with two dimensions.
+    """Build a run-length-encoded 2-D integer label raster for zonal ``group_by`` via ``select`` / ``with_column``.
 
-    ``array`` is a numpy array or anything else with the buffer protocol, of any integer type but uint64; another type
-    raises ``TypeError``. It must be stored row by row, or ``ValueError`` is raised; ``numpy.ascontiguousarray`` makes such
-    an array from a slice. ``missing`` is the label of the cells that belong to no group. Those that a numpy masked array
-    masks, such as what rasterio returns for ``read(1, masked=True)``, belong to none either.
-
-    The labels are turned into runs of equal ones at once and the array is not kept, so pass it without a name of your
-    own if its memory is to be free during the run.
+    Accepts any C-contiguous 2-D integer buffer except ``uint64`` (including NumPy masked arrays). Cells equal to
+    ``missing`` or masked are treated as null keys.
     """
     # numpy is no dependency, but whoever passes one of its arrays has imported it.
     numpy = sys.modules.get("numpy")
@@ -634,55 +865,37 @@ def _is_big_endian(array: Any) -> bool:
 
 
 def run(
-    outputs: Sequence[Output],
+    outputs: Output | Sequence[Output],
     *,
     threads: int | None = None,
     memory: int | str | None = None,
     telemetry: TelemetryConfig | None = None,
     registry: RecorderRegistry | None = None,
-    daemons: list[tuple[str, int]] | None = None,
+    daemons: Sequence[DaemonSpec] | None = None,
 ) -> RunResult:
-    """Compute all outputs in one run and return its result when they are complete.
+    """Execute one or more outputs sharing the same input in a single pass and return a ``RunResult``.
 
-    The outputs share one scan, so all must come from the same input: from one ``Dataset``, or from calls of
-    ``read_parquet`` or ``read_zarr`` with equal arguments. Two calls of ``read_geotiff`` are two inputs, even with one
-    source, because an ``ImageSource`` makes a new table of items for each.
-
-    ``threads`` is the number of threads that compute in this process; one per core if left out. ``memory`` is a limit
-    on the whole of this process, in bytes or as text such as ``"2GB"``; half of the machine's memory if left out.
-
-    ``daemons`` divides the run among this process and worker daemons, which ``nautilus worker`` starts: a list of the
-    ``(host, port)`` that each listens on. The plan goes to them with the tables and rasters in it, and every process
-    reads its part of the input itself. So each must find the inputs under the paths and URLs that the plan names, and
-    a relative path is a file in the working folder of each. Only this process writes the outputs. A daemon keeps the
-    threads and the memory limit that it was started with. The connections are protected by the secret in
-    ``NAUTILUS_CLUSTER_SECRET`` and by the certificates in ``NAUTILUS_CLUSTER_TLS_CERT``, ``_KEY`` and ``_CA``, if they
-    are set; the daemons must have the same settings.
-
-    An error or Ctrl-C ends the run in every process, and then there is no output. The end of a run is the exception,
-    when the outputs are made visible one after the other: Ctrl-C raises after all of them are there, and an error
-    leaves those that are. What goes wrong in a daemon raises here as the exception that it would be in this process,
-    with the name of the worker in front of its message.
-
-    The result has the report about the run as ``.telemetry``, and so has the exception of a run that failed.
-    ``telemetry`` says how much is recorded; see ``TelemetryConfig``. With ``registry`` another thread can ask for the
-    report while the run is under way.
+    Args:
+        outputs: Single ``Output`` or sequence of ``Output`` targets to compute in one shared scan.
+        threads: Coordinator compute threads (defaults to CPU count).
+        memory: Process memory budget in bytes or size string such as ``"2GB"`` (defaults to 50% of host/cgroup RAM).
+        telemetry: Optional ``TelemetryConfig`` controlling metric/event verbosity.
+        registry: Optional ``RecorderRegistry`` for live mid-run telemetry inspection or cancellation.
+        daemons: Optional sequence of worker addresses as ``"host:port"`` strings or ``(host, port)`` tuples. Workers
+            use their own configured thread/memory limits and upload ``s3://`` Zarr v3 chunks directly to S3 in
+            parallel.
 
     Raises:
-        TypeError: An argument is of the wrong kind.
-        ValueError: The plan is wrong, such as a column that the files do not have; an output exists already; a file
-            is damaged; a sum or a count does not fit its type; ``daemons`` is empty; or a daemon has another secret,
-            or finds inputs of another layout than this process.
-        NotImplementedError: The engine cannot do this yet, outputs from different inputs included.
-        MemoryError: The plan cannot stay inside ``memory``, or the part of a daemon inside the limit of that daemon.
-            Raised before any data is read, with a list of what it needs.
-        OSError: A file or an address cannot be read or written, or a daemon does not answer.
-        nautilus.cluster.WorkerCrashed: A daemon, or the connection to it, was lost during the run; a daemon did not
-            answer in time; or a daemon is busy: it takes part in one run at a time. It is a ``RuntimeError``.
-        nautilus.security.secret.SecretError: ``NAUTILUS_CLUSTER_SECRET`` cannot be read or is too short. It is a
-            ``RuntimeError``.
+        TypeError: Invalid argument type.
+        ValueError: Invalid plan, unknown column, existing output path, overflow, empty ``daemons``, or schema/layout
+            mismatch across nodes.
+        NotImplementedError: Unsupported feature or outputs reading different inputs.
+        MemoryError: Plan exceeds the coordinator or worker memory budget (raised before reading data).
+        OSError: Storage I/O failure or unreachable worker daemon.
+        nautilus.cluster.WorkerCrashed: Worker lost, timed out, or busy serving another run.
+        nautilus.security.secret.SecretError: Missing, unreadable, or too-short ``NAUTILUS_CLUSTER_SECRET``.
     """
-    document, constants = _plan(outputs)
+    document, constants = _plan(_normalize_outputs(outputs))
     limit = _bytes(memory)
     roster, secret, tls = _cluster(daemons)
     config = telemetry or DEFAULT_CONFIG
@@ -702,18 +915,17 @@ def run(
 
 
 async def run_async(
-    outputs: Sequence[Output],
+    outputs: Output | Sequence[Output],
     *,
     threads: int | None = None,
     memory: int | str | None = None,
     telemetry: TelemetryConfig | None = None,
     registry: RecorderRegistry | None = None,
-    daemons: list[tuple[str, int]] | None = None,
+    daemons: Sequence[DaemonSpec] | None = None,
 ) -> RunResult:
-    """:func:`run` on a thread of its own, so that the event loop stays free. Takes and raises the same.
+    """Async wrapper around :func:`run` executing in a worker thread so the event loop stays responsive.
 
-    Cancelling the task that waits for it ends the run, as Ctrl-C does with ``run``, and waits until it has ended. The
-    ``registry`` cannot be used for another run after that.
+    Cancelling the awaiting task cancels the native run and waits for clean teardown.
     """
     # Here, because a program without an event loop need not load it.
     import asyncio
@@ -743,35 +955,29 @@ async def run_async(
 
 
 def explain(
-    outputs: Sequence[Output],
+    outputs: Output | Sequence[Output],
     *,
     threads: int | None = None,
     memory: int | str | None = None,
-    daemons: list[tuple[str, int]] | None = None,
+    daemons: Sequence[DaemonSpec] | None = None,
 ) -> str:
-    """What the engine would do for ``run`` with the same arguments, as text for a person to read.
+    """Return the compiled physical plan, split counts, and memory budget as formatted text without reading data.
 
-    It names what is read, the stages, how each key is found and its state held, and the memory that this needs. It
-    reads headers but no data and writes nothing, so for a plan that you ``collect`` any path will do:
-    ``explain([totals.write_parquet("any")])``. A ``memory`` that is too small is no error here. Otherwise a plan that
-    cannot run raises what ``run`` raises.
-
-    With ``daemons`` the text also names the processes and the part of the input that each would read. The daemons are
-    asked for their threads and their memory limits, so they must be running; they read nothing and start nothing.
+    Reads file headers/footers only (does not fail if the plan exceeds ``memory``). When ``daemons`` is set, queries
+    live workers for their configured thread and memory limits to show per-node split shares.
     """
-    document, constants = _plan(outputs)
+    document, constants = _plan(_normalize_outputs(outputs))
     return _native.explain(document, constants, threads, _bytes(memory), *_cluster(daemons))
 
 
-def plan(outputs: Sequence[Output]) -> dict[str, Any]:
-    """The plan that ``run`` hands to the engine, as data for a program to inspect, store or compare. Opens no file.
-
-    ``nodes`` holds the verbs in order, each with its arguments and the place of its input in the list, and ``outputs``
-    what is written or collected. ``drop``, ``rename`` and ``with_column`` appear as the ``select`` that they are for the
-    engine. The items of images and a raster appear as a number, so plans that differ only in their contents are equal.
-    """
-    document: dict[str, Any] = json.loads(_plan(outputs)[0])
+def plan(outputs: Output | Sequence[Output]) -> dict[str, Any]:
+    """Return the logical plan document for ``outputs`` as a JSON-compatible dict without opening any files."""
+    document: dict[str, Any] = json.loads(_plan(_normalize_outputs(outputs))[0])
     return document
+
+
+def _normalize_outputs(outputs: Output | Sequence[Output]) -> Sequence[Output]:
+    return [outputs] if isinstance(outputs, Output) else outputs
 
 
 def _plan(outputs: Sequence[Output]) -> tuple[str, list[pa.Table | _native.Raster]]:
@@ -918,19 +1124,34 @@ def _cluster(
     """
     if daemons is None:
         return None, None, None
+    if isinstance(daemons, str | bytes):
+        raise TypeError(f"daemons: expected a sequence such as ['worker-0:9000'], not {daemons!r}")
     if not daemons:
         raise ValueError("daemons roster is empty")
     roster: list[tuple[str, int]] = []
     for daemon in daemons:
-        # A list counts as a pair, because that is what a roster read from JSON holds. A bool is no port.
-        if not (
+        if isinstance(daemon, str):
+            host, sep, port_str = daemon.rpartition(":")
+            if not sep or not host or not port_str:
+                raise ValueError(f"daemons: expected 'host:port', not {daemon!r}")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            try:
+                port = int(port_str)
+            except ValueError as exc:
+                raise ValueError(f"daemons: invalid port in {daemon!r}") from exc
+        elif (
             isinstance(daemon, tuple | list)
             and len(daemon) == 2
             and isinstance(daemon[0], str)
             and type(daemon[1]) is int
         ):
-            raise TypeError(f"daemons: expected pairs such as ('worker-0', 9000), not {daemon!r}")
-        host, port = daemon
+            host, port = daemon
+        else:
+            raise TypeError(
+                "daemons: expected 'host:port' strings or (host, port) pairs such as "
+                f"'worker-0:9000', not {daemon!r}"
+            )
         if not 0 < port < 65536:
             raise ValueError(f"daemons: {port} is no port; a port is between 1 and 65535")
         if (host, port) in roster:

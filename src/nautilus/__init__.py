@@ -1,13 +1,10 @@
-"""Describe a computation over arrays and tables; a compiled engine runs it.
+"""Lazy Python API for the Nautilus Rust streaming compute engine.
 
-Nothing here computes. A verb returns a new ``Dataset`` that remembers what was asked for, ``run`` and
-``collect`` hand the whole plan to the engine once, and no Python code runs until the result exists.
+import nautilus as nt
+from nautilus import col
 
-    import nautilus as nt
-    from nautilus import col
-
-    totals = nt.read_parquet("input").group_by("key").agg(total=col("value").sum())
-    table = totals.collect()
+totals = nt.read_parquet("input").group_by("key").agg(total=col("value").sum())
+table = totals.collect()
 """
 
 from nautilus._dataset import (

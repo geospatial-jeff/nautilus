@@ -45,28 +45,26 @@ def run_daemon(
     cache: int | str | None = None,
     on_bound: Callable[[int], object] | None = None,
 ) -> None:
-    """Make this process a worker daemon, which takes part in the runs that name it in ``daemons``, one run at a time.
-    It returns only by raising: ``SIGINT`` (Ctrl-C) and ``SIGTERM`` end the daemon's part of a run that is under way
-    and raise ``KeyboardInterrupt``. Call it on the main thread, because no signal reaches it on another.
+    """Start a blocking worker daemon serving one distributed run at a time until ``SIGINT`` or ``SIGTERM``.
 
-    The process that starts a run dials ``listen_host`` and ``listen_port``; port 0 is any free one. The other daemons
-    of a run dial a second port, which is opened on the interface ``bind_host`` at ``data_port`` (0 for any free port)
-    and announced to them under ``advertise_host``, so that must be a name by which the other machines reach this one.
-    ``threads`` and ``memory`` are those of :func:`nautilus.run`, and they hold for every run that this daemon takes
-    part in. ``cache`` is how much of ``memory`` keeps what was read from distant stores, an eighth if it is not given;
-    0 keeps nothing. ``on_bound`` is called once with the port that the daemon listens on, before the first run; what
-    it raises ends the daemon.
+    Must be called on the main thread for signal handling. Reads ``NAUTILUS_CLUSTER_SECRET`` and optional
+    ``NAUTILUS_CLUSTER_TLS_*`` env vars once at startup.
 
-    The settings of :mod:`nautilus.security` are read once, here: the cluster secret, which every process that
-    connects must prove, and the certificate files, with which every connection is encrypted.
+    Args:
+        listen_host: Control interface dialed by coordinators (non-loopback requires ``NAUTILUS_CLUSTER_SECRET``).
+        listen_port: Control port (``0`` assigns an ephemeral port).
+        bind_host: Interface for peer-to-peer merger data connections.
+        advertise_host: Routable hostname or IP advertised to peer workers.
+        data_port: Fixed peer-to-peer data port (``0`` assigns an ephemeral port).
+        threads: Compute threads for runs served by this worker (defaults to CPU count).
+        memory: Process memory budget in bytes or size string (defaults to 50% of host/cgroup RAM).
+        cache: Remote store cache budget retained across runs (defaults to 12.5% of ``memory``; ``0`` disables).
+        on_bound: Optional callback invoked once with the bound control port before serving.
 
     Raises:
-        nautilus.security.secret.SecretError: An address is not on this machine alone and there is no secret, or the
-            secret cannot be read or is too short.
-        ValueError: Only some of the certificate files are set, or one of them cannot be read or used;
-            ``advertise_host`` names no machine, as ``0.0.0.0`` does; ``data_port`` is outside 0..65535;
-            ``threads`` or ``memory`` is not what :func:`nautilus.run` takes; or ``cache`` is no size.
-        OSError: An address cannot be listened on.
+        nautilus.security.secret.SecretError: Missing, unreadable, or too-short cluster secret on non-loopback bind.
+        ValueError: Invalid TLS config, non-routable ``advertise_host``, or invalid port/size arguments.
+        OSError: Failed to bind a listener socket.
     """
     if not isinstance(data_port, int) or isinstance(data_port, bool) or not 0 <= data_port <= 65535:
         raise ValueError(f"data_port: must be between 0 and 65535, got {data_port!r}")
@@ -105,11 +103,7 @@ def run_daemon(
 
 
 def healthcheck(host: str, port: int, timeout: float = 2.0) -> bool:
-    """Whether a daemon listens at ``host`` and ``port``: the probe behind ``nautilus worker --healthcheck``.
-
-    It only connects, within ``timeout`` seconds, and needs no secret. So it says that the name resolves and that the
-    daemon accepts connections, and not that a run with the secret of this process would be let in.
-    """
+    """Return ``True`` if a TCP connection to ``host:port`` succeeds within ``timeout`` seconds (no secret sent)."""
     return _native.healthcheck(host, port, timeout)
 
 

@@ -235,33 +235,35 @@ class RunSummary:
 
 @dataclass(frozen=True, slots=True)
 class RunReport:
+    """Immutable telemetry report for a single run (local or distributed)."""
+
     schema_version: int
     nautilus_version: str
     run_id: str
-    #: ``completed``, ``failed`` or ``cancelled``; of a run under way ``waiting``, ``planning`` or ``running``.
+    #: Run state: ``waiting``, ``planning``, ``running``, ``completed``, ``failed``, or ``cancelled``.
     status: str
     meta: RunMeta
-    #: The names of the outputs. The label ``output`` of a metric is a place in this tuple.
+    #: Output names; the ``output`` metric label indexes into this tuple.
     outputs: tuple[str, ...]
-    #: What :func:`nautilus.explain` prints for this run.
+    #: Formatted physical plan (same output as :func:`nautilus.explain`).
     plan: str
     topology: Topology | None
     operators: tuple[OperatorStats, ...]
     edges: tuple[EdgeStats, ...]
     events: tuple[EventRecord, ...]
-    #: Events discarded because the bounded event log overflowed (0 = the log is complete).
+    #: Count of events dropped because the bounded event log reached capacity (0 = complete).
     events_dropped: int
     errors: tuple[ErrorRecord, ...]
     summary: RunSummary
 
     def to_dict(self) -> dict[str, object]:
-        """The report as plain values."""
+        """Serialize the report to plain JSON-compatible dicts and lists."""
         from nautilus.telemetry.report.serialize import report_to_dict
 
         return report_to_dict(self)
 
     def to_json(self, *, indent: int | None = None) -> str:
-        """:meth:`to_dict` as text, with sorted keys."""
+        """Serialize the report to JSON with sorted keys."""
         from nautilus.telemetry.report.serialize import report_to_json
 
         return report_to_json(self, indent=indent)
@@ -270,17 +272,15 @@ class RunReport:
 
     @property
     def nodes(self) -> tuple[str, ...]:
-        """The processes that the report has rows of, the calling process first: ``local``, then the worker daemons
-        of the run as ``worker-<i>@<host>``."""
+        """Participating process identifiers, coordinator first (``local``, then ``worker-<i>@<host>``)."""
         return tuple(dict.fromkeys(o.node for o in self.operators))
 
     def operator(
         self, operator_id: str, subtask_index: int = 0, node: str | None = None
     ) -> OperatorStats | None:
-        """One instance of a stage, or the row ``run``, ``store``, ``transport`` or ``process``.
+        """Return metrics for one stage instance or synthetic row (``run``, ``store``, ``transport``, ``process``).
 
-        ``node`` names the process, as :attr:`nodes` lists them. Without it the first process that has such a row
-        is taken, which is the calling process if it has one.
+        Defaults to the first matching node (usually ``local``) when ``node`` is omitted.
         """
         return next(
             (
@@ -294,46 +294,44 @@ class RunReport:
         )
 
     def edge(self, src: str, dst: str) -> EdgeStats | None:
+        """Return queue and transfer metrics between two pipeline stages."""
         return next(
             (e for e in self.edges if e.src_operator_id == src and e.dst_operator_id == dst), None
         )
 
     def total(self, name: str) -> int:
-        """A counter of the catalog, summed over all instances of all processes and all labels. 0 if nothing recorded
-        it."""
+        """Sum a counter across all instances, nodes, and labels (returns ``0`` if unrecorded)."""
         return sum(_point_total(o.counters, name) for o in self.operators)
 
     def peak(self, name: str) -> float | None:
-        """The largest value that a gauge of the catalog had in any instance of any process. ``None`` if nothing
-        recorded it."""
+        """Return the maximum observed value of a gauge across all instances and nodes, or ``None``."""
         return max(
             (g.max for o in self.operators for g in o.gauges if g.name == name), default=None
         )
 
     def progress(self) -> float:
-        """The part of the splits that is done, from 0 to 1. All splits can be done a moment before the outputs
-        are visible; ``status`` then still says ``running``."""
+        """Fraction of splits completed, in ``[0.0, 1.0]``."""
         s = self.summary
         if self.status == "completed":
             return 1.0
         return s.splits_done / s.splits_total if s.splits_total else 0.0
 
     def ranked_by(self, field: str) -> list[OperatorSummary]:
-        """Instances sorted descending by one named raw field of :class:`OperatorSummary`."""
+        """Return operator summaries sorted descending by a numeric field name in :data:`RANKABLE_FIELDS`."""
         if field not in RANKABLE_FIELDS:
             raise KeyError(f"unknown rank axis {field!r}; choose one of {sorted(RANKABLE_FIELDS)}")
         return sorted(self.summary.per_operator, key=lambda s: getattr(s, field), reverse=True)
 
     def by_self_time(self) -> list[OperatorSummary]:
+        """Return operator summaries sorted descending by busy time."""
         return self.ranked_by("busy_micros_total")
 
     def by_io_wait(self) -> list[OperatorSummary]:
-        """By the time an instance read local files. Nothing else in the engine waits inside a stage."""
+        """Return operator summaries sorted descending by blocking local-file I/O wait time."""
         return self.ranked_by("io_wait_micros_total")
 
     def throughput_rows_per_sec(self) -> float:
-        """End-to-end throughput: cells of the input per wall-clock second (derived on demand, never
-        persisted)."""
+        """Input rows/cells processed per wall-clock second."""
         return (
             self.summary.total_rows_in / (self.meta.wall_micros / 1_000_000)
             if self.meta.wall_micros

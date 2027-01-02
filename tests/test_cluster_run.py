@@ -194,19 +194,24 @@ def test_a_roster_that_cannot_be_one_is_refused_before_the_run(rows: nt.Dataset)
         rows.run(daemons=[], registry=registry)
     with pytest.raises(ValueError, match="^daemons roster is empty$"):
         nt.explain([nt.Output(rows, "collect")], daemons=[])
-    pair = r"expected pairs such as \('worker-0', 9000\), not"
+    pair = r"expected 'host:port' strings or \(host, port\) pairs"
     wrong: list[tuple[type[Exception], str, Any]] = [
-        (TypeError, f"{pair} 'worker-0:9000'", "worker-0:9000"),
-        (TypeError, f"{pair} .'worker-0', '9000'.", ("worker-0", "9000")),
-        (TypeError, f"{pair} .'worker-0', True.", ("worker-0", True)),
+        (ValueError, "expected 'host:port', not 'worker-0'", "worker-0"),
+        (ValueError, "invalid port in 'worker-0:abc'", "worker-0:abc"),
+        (ValueError, "0 is no port; a port is between 1 and 65535", "worker-0:0"),
+        (TypeError, f"{pair}.*123", 123),
+        (TypeError, f"{pair}.*.'worker-0', '9000'.", ("worker-0", "9000")),
+        (TypeError, f"{pair}.*.'worker-0', True.", ("worker-0", True)),
         (ValueError, "0 is no port; a port is between 1 and 65535", ("worker-0", 0)),
         (ValueError, "65536 is no port", ("worker-0", 65536)),
     ]
     for kind, message, daemon in wrong:
         with pytest.raises(kind, match=f"^daemons: {message}"):
             rows.run(daemons=[("127.0.0.1", 9000), daemon], registry=registry)
+    with pytest.raises(TypeError, match="^daemons: expected a sequence"):
+        rows.run(daemons="worker-0:9000", registry=registry)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="^daemons: worker-0:9000 is there twice$"):
-        rows.run(daemons=[("worker-0", 9000), ("worker-0", 9000)], registry=registry)
+        rows.run(daemons=["worker-0:9000", ("worker-0", 9000)], registry=registry)
     # Nothing was dialled and no run began: the registry is still there for one.
     assert registry.report().status == "waiting"
 

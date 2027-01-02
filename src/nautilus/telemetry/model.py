@@ -17,7 +17,7 @@ Labels = tuple[tuple[str, str], ...]
 
 
 class Tier(IntEnum):
-    """How much a run records."""
+    """Telemetry recording detail level."""
 
     OFF = 0
     COUNTERS = 1

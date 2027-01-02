@@ -19,12 +19,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class TelemetryConfig:
-    """Run-level telemetry settings, for the argument ``telemetry`` of :func:`nautilus.run`."""
+    """Telemetry settings passed as ``telemetry=`` to :func:`nautilus.run`."""
 
     tier: Tier = Tier.COUNTERS
-    #: The most events that are kept. Beyond it the oldest go, and ``RunReport.events_dropped`` counts them.
+    #: Maximum events retained in the bounded ring buffer before older entries are dropped.
     event_log_capacity: int = 1024
-    #: Names the report. ``run-`` and the time of the start if left out.
+    #: Optional custom run ID (auto-generated as ``run-<timestamp>`` when omitted).
     run_id: str | None = None
 
 
@@ -32,13 +32,10 @@ DEFAULT_CONFIG = TelemetryConfig()
 
 
 class RecorderRegistry:
-    """Pass one as ``registry`` to :func:`nautilus.run`, and ask it from another thread how far the run is.
+    """Thread-safe handle for live telemetry inspection and cooperative cancellation of a run.
 
-    ``report()`` may be called at any time, also before the run, when it says ``waiting``, and after it. Each run needs
-    a registry of its own.
-
-    Of a run with worker daemons it has what all processes recorded. Asking still waits for nobody: the figures of a
-    daemon are those it sent last, up to half a second before.
+    Pass a fresh instance as ``registry=`` to :func:`nautilus.run`. Calling :meth:`report` from another thread is
+    lock-free and returns the latest metrics (worker daemon counters update roughly every 500 ms).
     """
 
     def __init__(self) -> None:
@@ -48,13 +45,13 @@ class RecorderRegistry:
         self._cancelled = False
 
     def snapshot(self) -> Snapshot:
-        """Everything recorded up to this moment, unprocessed."""
+        """Return the raw point-in-time :class:`Snapshot` recorded so far."""
         if self._native is None:
             return Snapshot()
         return read_snapshot(self._native.snapshot())
 
     def report(self) -> RunReport:
-        """The report of this moment. Its ``status`` and :meth:`RunReport.progress` say how far the run is."""
+        """Build a point-in-time :class:`RunReport` (check ``.status`` and :meth:`RunReport.progress`)."""
         from nautilus.telemetry.report import build_report, make_run_meta
 
         snapshot = self.snapshot()
@@ -62,10 +59,10 @@ class RecorderRegistry:
         return build_report(snapshot, meta=meta)
 
     def cancel(self) -> None:
-        """End the run from another thread. :func:`nautilus.run` then raises ``RuntimeError`` and leaves no output.
+        """Request cancellation of the associated run from another thread.
 
-        It takes effect within a fraction of a second. A run that has not begun ends as soon as it does. One that is
-        over, or is making its outputs visible already, is not affected.
+        Causes :func:`nautilus.run` to abort without committing outputs and raise ``RuntimeError``. Safe to call
+        before a run starts or after it finishes.
         """
         self._cancelled = True
         if self._native is not None:

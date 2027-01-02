@@ -19,10 +19,7 @@ if TYPE_CHECKING:
 
 
 class RunResult:
-    """The emitted batches (iterable / indexable) plus the run's ``.telemetry`` report.
-
-    :meth:`nautilus.Dataset.run` emits its rows. Outputs that :func:`nautilus.run` writes to files emit nothing.
-    """
+    """Result returned by ``Dataset.run()`` and ``nautilus.run()``: iterable record batches plus ``.telemetry``."""
 
     def __init__(self, tables: Sequence[pa.Table], telemetry: RunReport) -> None:
         self._tables = list(tables)
@@ -50,8 +47,7 @@ class RunResult:
         return len(self.batches)
 
     def to_table(self) -> pa.Table:
-        """All emitted rows as one :class:`pyarrow.Table`. A collected dataset without rows has its columns; a run
-        that emitted nothing gives an empty schemaless table."""
+        """Return all collected rows as a single :class:`pyarrow.Table` (empty table for file-writing runs)."""
         # From the tables and not the batches: Arrow drops empty batches, and the columns with them.
         return pa.concat_tables(self._tables) if self._tables else pa.table({})
 

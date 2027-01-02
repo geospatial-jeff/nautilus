@@ -32,14 +32,12 @@ _ARITHMETIC = ("add", "subtract", "multiply", "divide", "remainder", "power")
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Expr:
-    """A value per cell. ``col`` or ``lit`` makes one; operators and methods make others from it.
+    """Composable column expression built from ``col()`` or ``lit()``.
 
-    ``+ - * / % **``, unary ``-``, ``abs``, ``sqrt``, ``log``, comparisons, ``&``, ``|``, ``~``,
-    ``is_null``, ``is_not_null``, ``fill_null``, ``between``, ``is_in``, and ``when(...).then(...).otherwise(...)``
-    compute cell by cell with safe numeric promotion (compatible integer and float types promote automatically;
-    ``bool`` never auto-promotes to numbers).
-
-    Write ``&``, ``|`` and ``~`` and not ``and``, ``or`` and ``not``, with each comparison in parentheses.
+    Supports ``+ - * / % **``, unary ``-``, ``abs``, ``sqrt``, ``log``, comparisons, ``between``, ``& | ~``,
+    ``is_null``, ``is_not_null``, ``fill_null``, ``is_in``, ``cast``, and ``when(...).then(...).otherwise(...)``
+    with automatic lossless numeric promotion. Use ``&``, ``|``, ``~`` (with parenthesized comparisons) rather than
+    Python ``and``, ``or``, ``not``.
     """
 
     document: Document
@@ -158,40 +156,35 @@ class Expr:
         return (self >= low) & (self <= high)
 
     def is_in(self, values: Iterable[Number]) -> Expr:
-        """Whether the value is one of these numbers; missing if the value is."""
+        """Boolean membership test against ``values`` (null propagates)."""
         return Expr(
             {"is_in": {"value": self.document, "values": [literal(value) for value in values]}}
         )
 
     def cast(self, type: str) -> Expr:
-        """The value in another type, named as in numpy: ``"float32"``.
-
-        It converts as ``numpy.ndarray.astype``, so a value that does not fit is no error.
-        """
+        """Cast to a NumPy-named dtype (e.g. ``"float32"``) using NumPy ``astype`` semantics."""
         return Expr({"cast": {"value": self.document, "to": _value_type(type)}})
 
     def sum(self) -> Aggregate:
-        """The sum of the values that are not missing.
-
-        It is int64 for integers, uint64 for unsigned ones and bools, and float64 for floats. A sum that does not fit is
-        an error.
+        """Sum of non-null values (``int64`` for signed ints, ``uint64`` for unsigned/bool, ``float64`` for floats).
+        Integer overflow raises an error.
         """
         return Aggregate("sum", self)
 
     def count(self) -> Aggregate:
-        """The number of values that are not missing, as int64. ``nautilus.count()`` counts rows."""
+        """Count of non-null values (``int64``). Use ``nautilus.count()`` for ``COUNT(*)``."""
         return Aggregate("count", self)
 
     def min(self) -> Aggregate:
-        """The smallest value that is not missing; NaN if there is one, as in numpy."""
+        """Minimum non-null value (propagates ``NaN``)."""
         return Aggregate("min", self)
 
     def max(self) -> Aggregate:
-        """The largest value that is not missing; NaN if there is one, as in numpy."""
+        """Maximum non-null value (propagates ``NaN``)."""
         return Aggregate("max", self)
 
     def mean(self) -> Aggregate:
-        """The mean of the values that are not missing, as float64."""
+        """Arithmetic mean of non-null values (``float64``)."""
         return Aggregate("mean", self)
 
     def var(self, *, ddof: int = 1) -> Aggregate:
@@ -260,7 +253,7 @@ def lit(value: Number) -> Expr:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Aggregate:
-    """A value per group, for ``Grouped.agg``. ``count`` and the methods of ``Expr`` make one."""
+    """Group aggregation expression passed to ``Grouped.agg(...)``."""
 
     function: Function
     #: ``None`` only for a count of rows.
@@ -268,11 +261,7 @@ class Aggregate:
     type: str | None = None
 
     def cast(self, type: str) -> Aggregate:
-        """The aggregate in another type, named as in numpy: ``"uint16"``.
-
-        A count keeps its state in this type, so a narrow one saves memory. Every other aggregate is converted when it
-        is finished, which cuts off fractions. A result that does not fit is an error.
-        """
+        """Cast the aggregate result to a NumPy-named dtype (e.g. ``"uint16"``). Overflow raises an error."""
         return dataclasses.replace(self, type=_value_type(type))
 
     @property
@@ -287,14 +276,14 @@ class Aggregate:
 
 
 def col(name: str) -> Expr:
-    """The column of this name."""
+    """Reference column ``name`` in an expression."""
     if not isinstance(name, str):
         raise TypeError(f"col takes the name of a column, not {name!r}")
     return Expr({"column": name})
 
 
 def count() -> Aggregate:
-    """The number of rows of a group, as int64. Rows in which other columns are missing count too."""
+    """Row count per group (``COUNT(*)``, ``int64``), including rows with nulls in other columns."""
     return Aggregate("count", None)
 
 
