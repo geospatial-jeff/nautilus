@@ -19,12 +19,12 @@ ROOT     := $(abspath ../..)
 # The outputs are read in the recipes and not by make, which would read them before `apply` has written them.
 output = $$(tofu output -raw $(1))
 
-.PHONY: cycle up down destroy expected ship test compare
+.PHONY: cycle up down destroy expected ship test compare ship-baselines test-dask test-single
 cycle: ship test
 
 up:
 	tofu init -input=false
-	tofu apply -input=false -auto-approve
+	tofu apply -input=false -auto-approve $(if $(NODES),-var nodes=$(NODES))
 	aws eks update-kubeconfig --name $(call output,cluster) --region $(call output,region) \
 	  --profile $(call output,aws_profile) --alias $(CONTEXT)
 
@@ -66,3 +66,31 @@ test:
 # The names of the files are times, so the last two in the order of their names are the two newest.
 compare:
 	@python3 $(ROOT)/benchmarks/compare.py $$(ls results/*.jsonl | tail -2)
+
+# Build and push the open-source baseline comparison image (Dask, Xarray, DuckDB, Polars, Rasterio).
+ship-baselines:
+	docker build --platform linux/amd64 --tag nautilus:eks-baselines \
+	  --file $(ROOT)/benchmarks/baselines/Dockerfile $(ROOT)/benchmarks
+	@set -e; \
+	repository=$(call output,baselines_repository); \
+	image=$$repository:$$(docker image inspect --format '{{.Id}}' nautilus:eks-baselines | cut -c8-19); \
+	aws ecr get-login-password --region $(call output,region) --profile $(call output,aws_profile) \
+	  | docker login --username AWS --password-stdin $${repository%%/*}; \
+	docker tag nautilus:eks-baselines $$image; \
+	docker push $$image; \
+	echo $$image > .image-baselines; \
+	echo "shipped $$image"
+
+# Run the distributed Dask + Xarray + Rasterio sweep across pods on EKS.
+test-dask:
+	@mkdir -p $(dir $(RESULTS))
+	python3 $(ROOT)/benchmarks/baselines/run.py --mode dask --context $(CONTEXT) \
+	  --image $$(cat .image-baselines) --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
+	@echo "results: $(RESULTS)"
+
+# Run single-node standard-tool baselines (DuckDB, Polars, Rasterio, Zarr+NumPy) in a 1-CPU / 2-GiB pod.
+test-single:
+	@mkdir -p $(dir $(RESULTS))
+	python3 $(ROOT)/benchmarks/baselines/run.py --mode single --context $(CONTEXT) \
+	  --image $$(cat .image-baselines) --store s3://$(call output,bucket) $(ARGS) > $(RESULTS)
+	@echo "results: $(RESULTS)"

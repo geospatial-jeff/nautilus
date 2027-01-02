@@ -69,3 +69,11 @@ resource "aws_eks_pod_identity_association" "tests" {
   service_account = "default"
   role_arn        = aws_iam_role.tests.arn
 }
+
+# Same S3 role for the baseline comparison namespace (Dask + Xarray + single-node baselines).
+resource "aws_eks_pod_identity_association" "baselines" {
+  cluster_name    = aws_eks_cluster.tests.name
+  namespace       = "dask-tests"
+  service_account = "default"
+  role_arn        = aws_iam_role.tests.arn
+}

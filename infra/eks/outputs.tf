@@ -18,6 +18,11 @@ output "repository" {
   value       = aws_ecr_repository.nautilus.repository_url
 }
 
+output "baselines_repository" {
+  description = "Where the baseline comparison image (Dask/Xarray/DuckDB/Polars/Rasterio) is pushed."
+  value       = aws_ecr_repository.baselines.repository_url
+}
+
 output "bucket" {
   description = "The bucket of the benchmarks."
   value       = aws_s3_bucket.tests.bucket

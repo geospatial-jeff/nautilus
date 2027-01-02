@@ -6,4 +6,5 @@
 terraform.tfvars
 # What `make ship` and `make test` write.
 .image
+.image-baselines
 results/
