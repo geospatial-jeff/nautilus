@@ -40,8 +40,9 @@ use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names, OutputSpec, SourceNode};
 use crate::order::{self, Leader};
 
-/// The largest range of a key for which the state is an array indexed by it. Beyond, an array would be mostly empty.
-const WIDEST_RANGE: i64 = 1 << 22;
+/// The largest range of a key for which the state is an array indexed by it. Fits `Int16`/`UInt16` (65,536 slots,
+/// ~1–2 MiB L2/L3-resident); wider integer spans route to [`HashFold`]'s flat open-addressed `u64` table.
+const WIDEST_RANGE: i64 = 1 << 16;
 
 /// A plan that can run, and what `explain` has to know beside it.
 #[derive(Debug)]

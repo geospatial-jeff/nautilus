@@ -207,44 +207,52 @@ def test_sparse_peer_mesh_on_eight_workers(tmp_path: pathlib.Path) -> None:
 
 
 def test_sparse_wide_range_key_compacts_wire_state(tmp_path: pathlib.Path) -> None:
-    """A sparse 1M-span integer Range key compacts its wire state to active slots only instead of shipping ~48 MB/worker."""
+    """Wide sparse integer keys (both 50k Range and 1M HashFold) ship compact wire state instead of empty slots."""
     rng = np.random.default_rng(7)
-    # 500 distinct keys spanning 0..1_000_000 (hits KeyLayout::Range since span < 2^22).
-    distinct_keys = np.linspace(0, 1_000_000, 500, dtype=np.int32)
-    files: list[str] = []
-    for i in range(4):
-        p = tmp_path / f"net_{i}.parquet"
-        keys = rng.choice(distinct_keys, size=5_000)
-        vals = rng.uniform(1.0, 100.0, size=5_000)
-        pq.write_table(pa.table({"net_id": keys, "val": vals}), p)
-        files.append(str(p))
+    for label, max_key in (("range_50k", 50_000), ("hash_1m", 1_000_000)):
+        sub = tmp_path / label
+        sub.mkdir()
+        distinct_keys = np.linspace(0, max_key, 500, dtype=np.int32)
+        files: list[str] = []
+        for i in range(4):
+            p = sub / f"net_{i}.parquet"
+            keys = rng.choice(distinct_keys, size=5_000)
+            vals = rng.uniform(1.0, 100.0, size=5_000)
+            pq.write_table(pa.table({"net_id": keys, "val": vals}), p)
+            files.append(str(p))
 
-    query = (
-        nt.read_parquet(files)
-        .group_by("net_id")
-        .agg(n=count(), total=col("val").sum(), avg=col("val").mean(), sd=col("val").std(ddof=1))
-    )
-    single = query.collect(threads=2, memory="512MB").sort_by("net_id")
-
-    with _workers(3, memory="512MB") as (daemons, _, _):
-        reg = nt.RecorderRegistry()
-        dist = query.collect(daemons=daemons, threads=1, memory="512MB", registry=reg).sort_by(
-            "net_id"
+        query = (
+            nt.read_parquet(files)
+            .group_by("net_id")
+            .agg(
+                n=count(),
+                total=col("val").sum(),
+                avg=col("val").mean(),
+                sd=col("val").std(ddof=1),
+            )
         )
+        single = query.collect(threads=2, memory="512MB").sort_by("net_id")
 
-    assert dist.num_rows == single.num_rows == 500
-    assert dist["net_id"].to_pylist() == single["net_id"].to_pylist()
-    assert dist["n"].to_pylist() == single["n"].to_pylist()
-    for name in ("total", "avg", "sd"):
-        assert np.allclose(
-            dist[name].to_numpy(), single[name].to_numpy(), rtol=1e-9, atol=1e-9, equal_nan=True
+        with _workers(3, memory="512MB") as (daemons, _, _):
+            reg = nt.RecorderRegistry()
+            dist = query.collect(daemons=daemons, threads=1, memory="512MB", registry=reg).sort_by(
+                "net_id"
+            )
+
+        assert dist.num_rows == single.num_rows == 500
+        assert dist["net_id"].to_pylist() == single["net_id"].to_pylist()
+        assert dist["n"].to_pylist() == single["n"].to_pylist()
+        for name in ("total", "avg", "sd"):
+            assert np.allclose(
+                dist[name].to_numpy(), single[name].to_numpy(), rtol=1e-9, atol=1e-9, equal_nan=True
+            )
+
+        tx_bytes = sum(
+            c["value"]
+            for op in reg.report().to_dict()["operators"]
+            for c in op["counters"]
+            if c["name"] == "transport.bytes_sent"
         )
-
-    tx_bytes = sum(
-        c["value"]
-        for op in reg.report().to_dict()["operators"]
-        for c in op["counters"]
-        if c["name"] == "transport.bytes_sent"
-    )
-    # Without sparse compaction, 3 workers x 1M slots x 48 bytes would exceed 144 MB on the wire.
-    assert 0 < tx_bytes < 500_000, f"expected < 500 KB sparse wire state, got {tx_bytes} bytes"
+        assert (
+            0 < tx_bytes < 500_000
+        ), f"{label}: expected < 500 KB wire state, got {tx_bytes} bytes"

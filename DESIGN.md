@@ -51,14 +51,18 @@ engine does follows from where the key varies:
 The planner makes this choice, and it is the largest one it makes: an array indexed by key counted 1,776M rows/s where
 a hash table reached 1,279M. A key that is constant within a split may have any type, because the planner turns it
 into an index before the run. There can be any number of those. For keys that vary within a split, a single narrow
-integer key (with `drop_nulls=True`) uses the flat array, all cell dimensions together use a per-block dense array,
-and arbitrary-range integers, strings, dates/timestamps, multi-column composite keys, or `drop_nulls=False` use a
-hash table. When a flat-array table reduction closes and fewer than half of its slots are occupied (for example, a
-4-million-span integer key with 100k active values, or an `int16` zone key with 265 zones), `Fold` compacts the
-emitted `State` to only its active slot indices (`State::slots`) so cross-thread and cross-process merges transfer and
-scatter-merge only occupied entries rather than shipping empty slots over TCP. Ungrouped outputs (`filter` / `select`
-without `group_by`) bypass state and stream directly from `scan` to `encode`; post-aggregation `filter` / `select` run
-inside `encode` right before compression.
+integer key (span up to `65,536`, fitting `int16`/`uint16` in L2/L3 cache, with `drop_nulls=True`) uses the flat array,
+all cell dimensions together use a per-block dense array, and wider integer spans, strings, dates/timestamps,
+multi-column composite keys, or `drop_nulls=False` use `HashFold`. `HashFold` selects among three flat open-addressed
+tables at construction time: a 64-bit packed table (`FlatU64Table`) for single wide integers, fixed-width integer
+composites, and range-bounded integers combined with per-column dictionary-interned strings (`StringDict`); a 128-bit
+inline table (`FlatU128Table`) for 65–128-bit composites; and a contiguous arena-backed byte table (`FlatBytesTable`)
+for single-column strings, wider composites, and grid keys. When a flat-array table reduction closes and fewer than
+half of its slots are occupied (for example, an `int16` zone key with 265 zones), `Fold` compacts the emitted `State`
+to only its active slot indices (`State::slots`) so cross-thread and cross-process merges transfer and scatter-merge
+only occupied entries rather than shipping empty slots over TCP. Ungrouped outputs (`filter` / `select` without
+`group_by`) bypass state and stream directly from `scan` to `encode`; post-aggregation `filter` / `select` run inside
+`encode` right before compression.
 
 **Missing is one concept.** A column carries a mask of missing cells. Sources set it only from what the file
 declares to be missing: the nodata value of a GeoTIFF, an Arrow null, the `_FillValue` or `missing_value` attribute
