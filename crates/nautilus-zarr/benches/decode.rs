@@ -57,7 +57,7 @@ fn write(folder: &Path) {
 fn main() {
     let folder = tempfile::tempdir().unwrap();
     write(folder.path());
-    let wanted = Wanted { columns: vec!["t".into()], extra: vec![] };
+    let wanted = Wanted { columns: vec!["t".into()], ..Wanted::default() };
     let group = Group::open(&Disk, &folder.path().display().to_string(), &wanted.columns).unwrap();
     let (splits, mut decoder) =
         (group.splits(&wanted, &group.outline(&wanted).unwrap()).unwrap(), group.decoder(&wanted).unwrap());

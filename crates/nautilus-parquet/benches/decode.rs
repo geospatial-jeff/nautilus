@@ -69,7 +69,7 @@ fn main() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("input.parquet");
     write(&path);
-    let wanted = Wanted { columns: vec!["key".into(), "value".into()], extra: vec![] };
+    let wanted = Wanted { columns: vec!["key".into(), "value".into()], ..Wanted::default() };
     let mut files = Files::open(&Disk, &path.display().to_string()).unwrap();
     files.load(&Disk, &[0]).unwrap();
     let splits = files.splits(&wanted, &files.outline(&wanted).unwrap()).unwrap();

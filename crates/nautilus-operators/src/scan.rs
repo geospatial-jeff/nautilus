@@ -28,6 +28,7 @@ pub(crate) enum Use {
 
 /// Decodes a block, evaluates the expressions of all outputs, and folds, passes on, or streams their cells.
 pub(crate) struct Scan {
+    pub(crate) grid: Arc<BlockGrid>,
     pub(crate) decoder: Box<dyn Decoder>,
     pub(crate) program: Box<dyn Program>,
     pub(crate) uses: Vec<Use>,
@@ -38,7 +39,7 @@ pub(crate) struct Scan {
 impl Operator for Scan {
     fn on_data(&mut self, _: usize, payload: Payload, out: &dyn Out) -> Result<()> {
         let Payload::Block(fetched) = payload else { return Err(unexpected("scan")) };
-        let Scan { decoder, program, uses, kept } = self;
+        let Scan { grid, decoder, program, uses, kept } = self;
         let recorder = out.recorder();
         kept.clear();
         kept.resize(uses.len(), 0);
@@ -65,7 +66,12 @@ impl Operator for Scan {
         });
         // Also after an error: the record of a failed run says how far it came.
         if let Some(recorder) = recorder {
-            recorder.rows_in.add(cells);
+            let scanned = if decoded.is_ok() {
+                grid.shape(fetched.split.item, fetched.split.blocks[fetched.index]).cells() as u64
+            } else {
+                cells
+            };
+            recorder.rows_in.add(scanned);
             recorder.outputs.iter().zip(kept).for_each(|(output, kept)| output.rows_kept.add(*kept));
             recorder.holds_state(self.state_bytes());
         }

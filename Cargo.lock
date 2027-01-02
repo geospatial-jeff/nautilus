@@ -1524,6 +1524,7 @@ dependencies = [
  "bytes",
  "libc",
  "nautilus-core",
+ "nautilus-expr",
  "parquet",
  "serde",
  "serde_json",

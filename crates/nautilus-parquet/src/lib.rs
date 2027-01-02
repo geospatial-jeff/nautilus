@@ -17,6 +17,8 @@
 //! It reads flat columns of numbers and bools, uncompressed or with snappy or zstd, from files that all have the same
 //! columns.
 
+mod fast;
+mod filter;
 mod read;
 mod write;
 

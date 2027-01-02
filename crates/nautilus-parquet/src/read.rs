@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, new_null_array};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::{Buf, Bytes};
 use nautilus_core::{
@@ -23,6 +23,14 @@ use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMe
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use serde::{Deserialize, Serialize};
+
+use crate::fast::{
+    FastFilterResult, compact_values, eval_single_column_mask, try_dict_filter_column, try_gather_column,
+};
+use crate::filter::{
+    LateFilter, MAX_BUFFERED_FILTER_ROWS, compact_batch, concat_filter_batches, row_group_may_match,
+    selection_from_kept_rows,
+};
 
 /// Read from the end of every file at first. A footer is rarely larger; then the rest is read as well.
 const FOOTER_BYTES: u64 = 65_536;
@@ -546,12 +554,23 @@ impl Source for Files {
         self.check_wanted(wanted)?;
         let per_file: Vec<Vec<usize>> =
             (0..self.files.len()).map(|f| self.file_leaves(f, wanted)).collect::<Result<_>>()?;
-        let part = |(item, &(file, group)): (usize, &(usize, usize))| {
-            let rg = self.files[file].row_group(group)?;
-            let bytes = per_file[file].iter().map(|&leaf| rg.column(leaf).byte_range().1).sum();
-            Ok(Split { item: item as u32, blocks: vec![0], reads: vec![], decoded_bytes: bytes })
+        let per_file_map: Vec<Vec<(String, Option<usize>)>> = if wanted.filter.is_some() {
+            (0..self.files.len()).map(|f| Ok(leaves_by_name(self.files[f].metadata()?))).collect::<Result<_>>()?
+        } else {
+            vec![]
         };
-        self.items.iter().enumerate().map(part).collect()
+        let mut out = Vec::with_capacity(self.items.len());
+        for (item, &(file, group)) in self.items.iter().enumerate() {
+            let rg = self.files[file].row_group(group)?;
+            if let Some(filter) = &wanted.filter
+                && !row_group_may_match(rg, &per_file_map[file], &self.schema, filter)
+            {
+                continue;
+            }
+            let bytes = per_file[file].iter().map(|&leaf| rg.column(leaf).byte_range().1).sum();
+            out.push(Split { item: item as u32, blocks: vec![0], reads: vec![], decoded_bytes: bytes });
+        }
+        Ok(out)
     }
 
     fn load(&mut self, fetch: &dyn Fetch, items: &[u32]) -> Result<()> {
@@ -629,7 +648,17 @@ impl Source for Files {
                 (name.clone(), col.data_type.clone())
             })
             .collect();
-        Ok(Box::new(RowGroups { files: self.files.clone(), items: self.items.clone(), col_specs, extra_specs }))
+        let late_filter = match &wanted.filter {
+            Some(expr) => LateFilter::try_new(&col_specs, extra_specs.len(), expr)?,
+            None => None,
+        };
+        Ok(Box::new(RowGroups {
+            files: self.files.clone(),
+            items: self.items.clone(),
+            col_specs,
+            extra_specs,
+            late_filter,
+        }))
     }
 
     fn decoder_bytes(&self, wanted: &Wanted) -> u64 {
@@ -643,6 +672,477 @@ struct RowGroups {
     items: Arc<Vec<(usize, usize)>>,
     col_specs: Vec<(String, DataType)>,
     extra_specs: Vec<(String, DataType)>,
+    late_filter: Option<LateFilter>,
+}
+
+impl RowGroups {
+    /// Two-pass late-materialization decode:
+    ///
+    /// - **Fast path**: when the first single-column conjunct is a flat non-null dictionary-encoded
+    ///   column, evaluates the predicate once against its dictionary, prunes empty row groups before
+    ///   decompressing any data pages, runs subsequent conjunct stages only on surviving rows, and
+    ///   gathers numeric payload columns directly via O(1) RLE bit-offset skipping.
+    /// - **Fallback path**: for nullable, non-dictionary, or multi-column filters (and any non-numeric
+    ///   or nullable payload columns such as `Utf8`/`Timestamp`), falls back cleanly to `parquet-rs`
+    ///   with `RowSelection`.
+    ///
+    /// Returns `Ok(true)` if the row group was fully handled, or `Ok(false)` to fall back to single-pass decode.
+    fn try_decode_filtered(
+        &mut self,
+        item: u32,
+        group: usize,
+        file: &File,
+        fetched: &Fetched,
+        map: &[(String, Option<usize>)],
+        each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(late) = self.late_filter.as_mut() else {
+            return Ok(false);
+        };
+        let metadata = file.metadata()?;
+        let failed = |e: String| Error::data(e).at(&file.object);
+        let resolve_name = |name: &str| map.iter().find(|(n, _)| n == name).and_then(|(_, l)| *l);
+        let resolve = |(name, _): &(String, DataType)| resolve_name(name);
+
+        let rg = metadata.metadata().row_group(group);
+        let total_rows = rg.num_rows().max(0) as usize;
+        if total_rows == 0 {
+            return Ok(true);
+        }
+
+        let col_leaves: Vec<Option<usize>> = self.col_specs.iter().map(resolve).collect();
+        let extra_leaves: Vec<Option<usize>> = self.extra_specs.iter().map(resolve).collect();
+        let fetched_arc = Arc::new(fetched.clone());
+
+        // Attempt direct dictionary-pushed / sequential-conjunct Pass 1.
+        let mut decoded_cols: Vec<Option<Values<'static>>> = vec![None; self.col_specs.len()];
+        let mut kept_rows_opt: Option<Vec<u32>> = None;
+
+        if let Some((first_stage, rest_stages)) = late.stages.split_first_mut()
+            && let Some(first_leaf) = resolve_name(&first_stage.col_name)
+        {
+            let first_col_idx = self.col_specs.iter().position(|(n, _)| n == &first_stage.col_name);
+            match try_dict_filter_column(
+                fetched_arc.clone(),
+                rg,
+                first_leaf,
+                &first_stage.data_type,
+                item,
+                &mut *first_stage.program,
+                total_rows,
+                BATCH_ROWS,
+                first_col_idx.is_some(),
+            )
+            .map_err(|e| e.at(&file.object))?
+            {
+                FastFilterResult::TooMany => return Ok(false),
+                FastFilterResult::Matched { mut kept_rows, values } => {
+                    if kept_rows.is_empty() {
+                        return Ok(true);
+                    }
+                    if let (Some(idx), Some(vals)) = (first_col_idx, values) {
+                        decoded_cols[idx] = Some(vals);
+                    }
+                    // Evaluate any remaining single-column stages only on surviving rows.
+                    let mut fast_ok = true;
+                    for stage in rest_stages {
+                        let Some(leaf) = resolve_name(&stage.col_name) else {
+                            fast_ok = false;
+                            break;
+                        };
+                        let Some(vals) =
+                            try_gather_column(fetched_arc.clone(), rg, leaf, &stage.data_type, total_rows, &kept_rows)
+                                .map_err(|e| e.at(&file.object))?
+                        else {
+                            fast_ok = false;
+                            break;
+                        };
+                        let mask = eval_single_column_mask(item, &vals, &mut *stage.program)?;
+                        let next_kept = compact_rows_and_decoded(&mut kept_rows, &mut decoded_cols, &mask);
+                        if next_kept == 0 {
+                            return Ok(true);
+                        }
+                        if let Some(idx) = self.col_specs.iter().position(|(n, _)| n == &stage.col_name) {
+                            decoded_cols[idx] = Some(compact_values(&vals, &mask, next_kept));
+                        }
+                    }
+                    // Evaluate optional multi-column residual predicate only on surviving rows.
+                    if fast_ok && let Some(res) = late.residual.as_mut() {
+                        let mut res_vals: Vec<Values<'static>> = Vec::with_capacity(res.specs.len());
+                        for (name, dt) in &res.specs {
+                            if let Some(idx) = self.col_specs.iter().position(|(n, _)| n == name)
+                                && let Some(existing) = &decoded_cols[idx]
+                            {
+                                res_vals.push(existing.clone());
+                            } else if let Some(leaf) = resolve_name(name)
+                                && let Some(vals) =
+                                    try_gather_column(fetched_arc.clone(), rg, leaf, dt, total_rows, &kept_rows)
+                                        .map_err(|e| e.at(&file.object))?
+                            {
+                                if let Some(idx) = self.col_specs.iter().position(|(n, _)| n == name) {
+                                    decoded_cols[idx] = Some(vals.clone());
+                                }
+                                res_vals.push(vals);
+                            } else {
+                                fast_ok = false;
+                                break;
+                            }
+                        }
+                        if fast_ok {
+                            let len = kept_rows.len();
+                            let cols: Vec<Column<'_>> =
+                                res_vals.iter().map(|v| Column::dense(v.slice(0..len), 1)).collect();
+                            let chunk = Chunk {
+                                item,
+                                block: 0,
+                                offset: Shape::zeros(1),
+                                shape: Shape::new(&[len as u32]),
+                                selected: None,
+                                columns: cols,
+                                extra: vec![],
+                            };
+                            let mut mask = vec![0u8; len];
+                            res.program.run(&chunk, &mut |_, strip| {
+                                match strip.selected {
+                                    Some(sel) => mask[strip.cells.clone()].copy_from_slice(sel),
+                                    None => mask[strip.cells.clone()].fill(1),
+                                }
+                                Ok(())
+                            })?;
+                            if compact_rows_and_decoded(&mut kept_rows, &mut decoded_cols, &mask) == 0 {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    if fast_ok {
+                        kept_rows_opt = Some(kept_rows);
+                    } else {
+                        decoded_cols.fill(None);
+                    }
+                }
+                FastFilterResult::Unsupported => {}
+            }
+        }
+
+        // Fallback Pass 1 using parquet-rs Arrow reader when direct dictionary filtering did not apply.
+        let mut arrow_filter_batch: Option<RecordBatch> = None;
+        let mut arrow_filter_leaves: Vec<usize> = Vec::new();
+        let kept_rows = match kept_rows_opt {
+            Some(rows) => rows,
+            None => {
+                let filter_col_leaves: Vec<Option<usize>> = late.specs.iter().map(resolve).collect();
+                arrow_filter_leaves = filter_col_leaves.iter().flatten().copied().collect();
+                arrow_filter_leaves.sort_unstable();
+                arrow_filter_leaves.dedup();
+                if arrow_filter_leaves.is_empty() {
+                    return Ok(false);
+                }
+                let has_payload =
+                    col_leaves.iter().chain(&extra_leaves).flatten().any(|leaf| !arrow_filter_leaves.contains(leaf));
+                if !has_payload {
+                    return Ok(false);
+                }
+                let filter_places: Vec<Option<usize>> = filter_col_leaves
+                    .iter()
+                    .map(|leaf| leaf.map(|l| arrow_filter_leaves.iter().position(|&other| other == l).unwrap()))
+                    .collect();
+
+                let schema_descr = metadata.metadata().file_metadata().schema_descr();
+                let filter_mask = ProjectionMask::leaves(schema_descr, arrow_filter_leaves.clone());
+                let filter_reader =
+                    ParquetRecordBatchReaderBuilder::new_with_metadata(fetched.clone(), metadata.clone())
+                        .with_row_groups(vec![group])
+                        .with_projection(filter_mask)
+                        .with_batch_size(BATCH_ROWS)
+                        .build()
+                        .map_err(|e| failed(e.to_string()))?;
+
+                let mut rows: Vec<u32> = Vec::new();
+                let mut kept_filter_batches = Vec::new();
+                let mut row_base = 0u32;
+
+                for (batch_idx, batch) in filter_reader.enumerate() {
+                    let batch = batch.map_err(|e| failed(e.to_string()))?;
+                    let nrows = batch.num_rows();
+                    let shape = Shape::new(&[nrows as u32]);
+                    let f_cols: Vec<Column<'_>> = filter_places
+                        .iter()
+                        .zip(&late.specs)
+                        .map(|(at, (_, dt))| match at {
+                            Some(at) => cells(batch.column(*at)),
+                            None => null_column(dt, nrows),
+                        })
+                        .collect::<Result<_>>()?;
+                    let chunk = Chunk {
+                        item,
+                        block: 0,
+                        offset: Shape::zeros(1),
+                        shape,
+                        selected: None,
+                        columns: f_cols,
+                        extra: vec![],
+                    };
+                    let mut mask = vec![0u8; nrows];
+                    late.program.run(&chunk, &mut |_, strip| {
+                        match strip.selected {
+                            Some(sel) => mask[strip.cells.clone()].copy_from_slice(sel),
+                            None => mask[strip.cells.clone()].fill(1),
+                        }
+                        Ok(())
+                    })?;
+                    let prev_len = rows.len();
+                    for (i, &k) in mask.iter().enumerate() {
+                        if k != 0 {
+                            rows.push(row_base + i as u32);
+                        }
+                    }
+                    let batch_kept = rows.len() - prev_len;
+                    row_base += nrows as u32;
+
+                    if batch_idx == 0 && total_rows > BATCH_ROWS && batch_kept * 10 > nrows * 7 {
+                        return Ok(false);
+                    }
+                    if rows.len() > MAX_BUFFERED_FILTER_ROWS || (total_rows > BATCH_ROWS && rows.len() * 2 > total_rows)
+                    {
+                        return Ok(false);
+                    }
+                    if batch_kept > 0 {
+                        kept_filter_batches.push(compact_batch(&batch, &mask)?);
+                    }
+                }
+                if rows.is_empty() {
+                    return Ok(true);
+                }
+                arrow_filter_batch = concat_filter_batches(&kept_filter_batches)?;
+                rows
+            }
+        };
+
+        // Pass 2: gather remaining numeric columns directly via FastRle::skip / PLAIN,
+        // and collect any nullable/exotic/extra columns for parquet-rs RowSelection fallback.
+        let mut arrow_payload_leaves: Vec<usize> = Vec::new();
+        for (i, (leaf, (_, dt))) in col_leaves.iter().zip(&self.col_specs).enumerate() {
+            if decoded_cols[i].is_some() {
+                continue;
+            }
+            let Some(leaf) = *leaf else { continue };
+            if arrow_filter_batch.is_some() && arrow_filter_leaves.contains(&leaf) {
+                continue;
+            }
+            if let Some(vals) = try_gather_column(fetched_arc.clone(), rg, leaf, dt, total_rows, &kept_rows)
+                .map_err(|e| e.at(&file.object))?
+            {
+                decoded_cols[i] = Some(vals);
+            } else {
+                arrow_payload_leaves.push(leaf);
+            }
+        }
+        for leaf in extra_leaves.iter().flatten() {
+            if !(arrow_filter_batch.is_some() && arrow_filter_leaves.contains(leaf)) {
+                arrow_payload_leaves.push(*leaf);
+            }
+        }
+        arrow_payload_leaves.sort_unstable();
+        arrow_payload_leaves.dedup();
+
+        // Fast emit path: every requested column was decoded directly with zero Arrow overhead.
+        if arrow_payload_leaves.is_empty() && arrow_filter_batch.is_none() {
+            let total_kept = kept_rows.len();
+            let mut cursor = 0usize;
+            while cursor < total_kept {
+                let nrows = (total_kept - cursor).min(BATCH_ROWS);
+                let range = cursor..cursor + nrows;
+                let shape = Shape::new(&[nrows as u32]);
+                let columns: Vec<Column<'_>> = decoded_cols
+                    .iter()
+                    .zip(&self.col_specs)
+                    .map(|(vals, (_, dt))| match vals {
+                        Some(v) => Ok(Column::dense(v.slice(range.clone()), 1)),
+                        None => null_column(dt, nrows),
+                    })
+                    .collect::<Result<_>>()?;
+                let extra: Vec<ArrayRef> = self.extra_specs.iter().map(|(_, dt)| new_null_array(dt, nrows)).collect();
+                each(&Chunk {
+                    item,
+                    block: 0,
+                    offset: Shape::new(&[cursor as u32]),
+                    shape,
+                    selected: None,
+                    columns,
+                    extra,
+                })?;
+                cursor += nrows;
+            }
+            return Ok(true);
+        }
+
+        // Mixed emit path: zip direct-decoded numeric columns with Arrow fallback / extra columns.
+        enum Origin {
+            Direct(usize),
+            ArrowFilter(usize),
+            ArrowPayload(usize),
+            Missing,
+        }
+        let col_origins: Vec<Origin> = col_leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                if decoded_cols[i].is_some() {
+                    return Origin::Direct(i);
+                }
+                match leaf {
+                    Some(l) => {
+                        if arrow_filter_batch.is_some()
+                            && let Some(pos) = arrow_filter_leaves.iter().position(|&f| f == *l)
+                        {
+                            Origin::ArrowFilter(pos)
+                        } else if let Some(pos) = arrow_payload_leaves.iter().position(|&p| p == *l) {
+                            Origin::ArrowPayload(pos)
+                        } else {
+                            Origin::Missing
+                        }
+                    }
+                    None => Origin::Missing,
+                }
+            })
+            .collect();
+        enum ExtraOrigin {
+            ArrowFilter(usize),
+            ArrowPayload(usize),
+            Missing,
+        }
+        let extra_origins: Vec<ExtraOrigin> = extra_leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Some(l) => {
+                    if arrow_filter_batch.is_some()
+                        && let Some(pos) = arrow_filter_leaves.iter().position(|&f| f == *l)
+                    {
+                        ExtraOrigin::ArrowFilter(pos)
+                    } else if let Some(pos) = arrow_payload_leaves.iter().position(|&p| p == *l) {
+                        ExtraOrigin::ArrowPayload(pos)
+                    } else {
+                        ExtraOrigin::Missing
+                    }
+                }
+                None => ExtraOrigin::Missing,
+            })
+            .collect();
+
+        if arrow_payload_leaves.is_empty() {
+            let filter_batch = arrow_filter_batch.as_ref().expect("checked above");
+            let total_kept = kept_rows.len();
+            let mut cursor = 0usize;
+            while cursor < total_kept {
+                let nrows = (total_kept - cursor).min(BATCH_ROWS);
+                let range = cursor..cursor + nrows;
+                let filter_slice = filter_batch.slice(cursor, nrows);
+                let shape = Shape::new(&[nrows as u32]);
+                let columns: Vec<Column<'_>> = col_origins
+                    .iter()
+                    .zip(&self.col_specs)
+                    .map(|(origin, (_, dt))| match origin {
+                        Origin::Direct(i) => {
+                            Ok(Column::dense(decoded_cols[*i].as_ref().unwrap().slice(range.clone()), 1))
+                        }
+                        Origin::ArrowFilter(at) => cells(filter_slice.column(*at)),
+                        Origin::ArrowPayload(_) | Origin::Missing => null_column(dt, nrows),
+                    })
+                    .collect::<Result<_>>()?;
+                let extra: Vec<ArrayRef> = extra_origins
+                    .iter()
+                    .zip(&self.extra_specs)
+                    .map(|(origin, (_, dt))| match origin {
+                        ExtraOrigin::ArrowFilter(at) => filter_slice.column(*at).clone(),
+                        ExtraOrigin::ArrowPayload(_) | ExtraOrigin::Missing => new_null_array(dt, nrows),
+                    })
+                    .collect();
+                each(&Chunk {
+                    item,
+                    block: 0,
+                    offset: Shape::new(&[cursor as u32]),
+                    shape,
+                    selected: None,
+                    columns,
+                    extra,
+                })?;
+                cursor += nrows;
+            }
+            return Ok(true);
+        }
+
+        let schema_descr = metadata.metadata().file_metadata().schema_descr();
+        let payload_mask = ProjectionMask::leaves(schema_descr, arrow_payload_leaves);
+        let payload_reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched.clone(), metadata.clone())
+            .with_row_groups(vec![group])
+            .with_projection(payload_mask)
+            .with_row_selection(selection_from_kept_rows(&kept_rows, total_rows))
+            .with_batch_size(BATCH_ROWS)
+            .build()
+            .map_err(|e| failed(e.to_string()))?;
+
+        let mut cursor = 0usize;
+        let mut offset = Shape::zeros(1);
+        for payload_batch in payload_reader {
+            let payload_batch = payload_batch.map_err(|e| failed(e.to_string()))?;
+            let nrows = payload_batch.num_rows();
+            if nrows == 0 {
+                continue;
+            }
+            let range = cursor..cursor + nrows;
+            let filter_slice = arrow_filter_batch.as_ref().map(|b| b.slice(cursor, nrows));
+            cursor += nrows;
+            let shape = Shape::new(&[nrows as u32]);
+            let columns: Vec<Column<'_>> = col_origins
+                .iter()
+                .zip(&self.col_specs)
+                .map(|(origin, (_, dt))| match origin {
+                    Origin::Direct(i) => Ok(Column::dense(decoded_cols[*i].as_ref().unwrap().slice(range.clone()), 1)),
+                    Origin::ArrowFilter(at) => cells(filter_slice.as_ref().unwrap().column(*at)),
+                    Origin::ArrowPayload(at) => cells(payload_batch.column(*at)),
+                    Origin::Missing => null_column(dt, nrows),
+                })
+                .collect::<Result<_>>()?;
+            let extra: Vec<ArrayRef> = extra_origins
+                .iter()
+                .zip(&self.extra_specs)
+                .map(|(origin, (_, dt))| match origin {
+                    ExtraOrigin::ArrowFilter(at) => filter_slice.as_ref().unwrap().column(*at).clone(),
+                    ExtraOrigin::ArrowPayload(at) => payload_batch.column(*at).clone(),
+                    ExtraOrigin::Missing => new_null_array(dt, nrows),
+                })
+                .collect();
+            each(&Chunk { item, block: 0, offset, shape, selected: None, columns, extra })?;
+            offset = offset.plus(&shape);
+        }
+        Ok(true)
+    }
+}
+
+/// Compacts `kept_rows` and any already-decoded columns according to a `0`/`1` `mask`, returning the
+/// new count of surviving rows.
+fn compact_rows_and_decoded(
+    kept_rows: &mut Vec<u32>,
+    decoded_cols: &mut [Option<Values<'static>>],
+    mask: &[u8],
+) -> usize {
+    let mut write = 0usize;
+    for i in 0..kept_rows.len() {
+        if mask[i] != 0 {
+            kept_rows[write] = kept_rows[i];
+            write += 1;
+        }
+    }
+    kept_rows.truncate(write);
+    if write == 0 {
+        return 0;
+    }
+    for slot in decoded_cols.iter_mut() {
+        if let Some(vals) = slot.as_ref() {
+            *slot = Some(compact_values(vals, mask, write));
+        }
+    }
+    write
 }
 
 impl Decoder for RowGroups {
@@ -653,13 +1153,20 @@ impl Decoder for RowGroups {
         bytes: &[Bytes],
         each: &mut dyn FnMut(&Chunk<'_>) -> Result<()>,
     ) -> Result<()> {
-        let (file, group) = self.items[split.item as usize];
-        let file = &self.files[file];
+        let (file_idx, group) = self.items[split.item as usize];
+        let files = self.files.clone();
+        let file = &files[file_idx];
         let failed = |e: String| Error::data(e).at(&file.object);
         let parts = split.reads[split.reads_of(index)].iter().zip(bytes);
         let parts = parts.filter_map(|(read, bytes)| Some((read.range.as_ref()?.start, bytes.clone()))).collect();
         let metadata = file.metadata()?;
         let map = leaves_by_name(metadata);
+        let fetched = Fetched { size: file.size, parts };
+
+        if self.try_decode_filtered(split.item, group, file, &fetched, &map, each)? {
+            return Ok(());
+        }
+
         let resolve = |(name, _): &(String, DataType)| map.iter().find(|(n, _)| n == name).and_then(|(_, l)| *l);
         let col_leaves: Vec<Option<usize>> = self.col_specs.iter().map(resolve).collect();
         let extra_leaves: Vec<Option<usize>> = self.extra_specs.iter().map(resolve).collect();
@@ -671,7 +1178,6 @@ impl Decoder for RowGroups {
         let extra_places: Vec<Option<usize>> = extra_leaves.into_iter().map(place).collect();
 
         let mask = ProjectionMask::leaves(metadata.metadata().file_metadata().schema_descr(), all_leaves);
-        let fetched = Fetched { size: file.size, parts };
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, metadata.clone())
             .with_row_groups(vec![group])
             .with_projection(mask)
@@ -742,6 +1248,7 @@ fn cells(array: &ArrayRef) -> Result<Column<'_>> {
 }
 
 /// The bytes of a file that were fetched, which the Parquet reader takes for the whole file.
+#[derive(Clone)]
 struct Fetched {
     size: u64,
     /// Where each part begins in the file.

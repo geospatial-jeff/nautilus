@@ -120,7 +120,7 @@ impl Outline {
         // In the order of the source, which is that of the bytes in a file.
         let stored: Vec<_> =
             source.schema().columns.iter().filter(|column| matches!(column.varies, Varies::Cells)).collect();
-        let wanted = Wanted {
+        let mut wanted = Wanted {
             columns: stored
                 .iter()
                 .filter(|column| read.contains(&column.name.as_str()))
@@ -131,11 +131,13 @@ impl Outline {
                 .filter(|column| read_extra.iter().any(|name| name == &column.name))
                 .map(|column| column.name.clone())
                 .collect(),
+            filter: None,
         };
         let sent_bytes = drafts.iter().map(Draft::sent_bytes).sum();
         let outputs =
             plan.outputs.iter().zip(drafts).map(|(output, draft)| planner.output(output, draft, &wanted.extra));
         let outputs = outputs.collect::<Result<Vec<_>>>()?;
+        wanted.filter = shared_pushdown_filter(&outputs, &wanted.columns);
         drop(planner);
         Ok(Outline { source, verb, wanted, outputs, grid, sent_bytes, files })
     }
@@ -263,6 +265,49 @@ fn open(
             Opened { source: Box::new(stack), verb, unused: vec![], files: None }
         }
     })
+}
+
+/// Returns a shared filter expression safe to push down into a row-oriented source (like Parquet).
+///
+/// Only pushes down when every output shares the exact same filter, no output depends on per-row position
+/// (`Axis`, `Dimension`, or `Raster`), and every column referenced by the filter is in `wanted_columns`.
+fn shared_pushdown_filter(outputs: &[PhysicalOutput], wanted_columns: &[String]) -> Option<Expr> {
+    let first = outputs.first()?.columns.filter.as_ref()?;
+    if !outputs.iter().all(|o| o.columns.filter.as_ref() == Some(first)) {
+        return None;
+    }
+    if outputs.iter().any(output_uses_position) {
+        return None;
+    }
+    let mut filter_cols = vec![];
+    names::columns(first, &mut filter_cols);
+    if filter_cols.is_empty() || !filter_cols.iter().all(|c| wanted_columns.iter().any(|w| w == c)) {
+        return None;
+    }
+    Some(first.clone())
+}
+
+fn output_uses_position(output: &PhysicalOutput) -> bool {
+    match &output.held {
+        HeldBy::Stream(StreamOutput::Block { .. }) => return true,
+        HeldBy::Stream(StreamOutput::Table { columns, .. })
+            if columns.iter().any(|c| {
+                matches!(c, StreamColumn::Axis { .. } | StreamColumn::Dimension { .. } | StreamColumn::Raster(_))
+            }) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    output.reduction.keys.iter().any(|(_, layout)| key_uses_position(layout))
+}
+
+fn key_uses_position(layout: &KeyLayout) -> bool {
+    match layout {
+        KeyLayout::Range { .. } => false,
+        KeyLayout::Hash(part) => matches!(part, HashKeyPart::Axis { .. } | HashKeyPart::Raster(_)),
+        _ => true,
+    }
 }
 
 /// Refuses two outputs to one place. The second would replace the first, or fail at the end of the run.

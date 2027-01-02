@@ -124,7 +124,7 @@ pub fn samples(count: usize) -> Vec<ImageBand> {
 
 /// All of these bands.
 pub fn wanted(bands: &[ImageBand]) -> Wanted {
-    Wanted { columns: bands.iter().map(|band| band.name.clone()).collect(), extra: vec![] }
+    Wanted { columns: bands.iter().map(|band| band.name.clone()).collect(), ..Wanted::default() }
 }
 
 /// The pixels of a band, and which of them are there.

@@ -154,13 +154,17 @@ impl Split {
 }
 
 /// Which columns of a source a plan uses. Their order is the order of the columns in every chunk.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
     /// Numeric/bool cell columns from the source's schema, each once, fed into `nautilus-expr`.
     pub columns: Vec<String>,
     /// Non-numeric per-row Arrow columns (`Utf8`, `LargeUtf8`, `Date32`, `Date64`, `Timestamp`, etc.) passed through
     /// as zero-copy [`ArrayRef`]s in [`Chunk::extra`].
     pub extra: Vec<String>,
+    /// Optional cell-level filter shared by every output of the plan (in source column names). Sources that support
+    /// predicate pushdown (such as Parquet) may prune row groups via metadata statistics and skip decoding non-filter
+    /// columns for dropped rows.
+    pub filter: Option<crate::plan::Expr>,
 }
 
 /// Cells of one block, or of a part of it.

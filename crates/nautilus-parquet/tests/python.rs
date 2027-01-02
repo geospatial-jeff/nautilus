@@ -52,7 +52,7 @@ fn reads_only_what_is_used(folder: &Path) {
     let footers: u64 = disk.reads.lock().unwrap().drain(..).map(|read| read.size).sum();
     assert!(footers <= 2 * 65_536, "{footers} bytes to open two files");
 
-    let wanted = Wanted { columns: vec!["float64".into(), "int32".into()], extra: vec![] };
+    let wanted = Wanted { columns: vec!["float64".into(), "int32".into()], ..Wanted::default() };
     let of_two = splits(&files, &wanted).unwrap();
     // What pyarrow says of the places of the column chunks, by way of the footers.
     let mut expected = vec![];
@@ -90,7 +90,7 @@ fn reads_only_what_is_used(folder: &Path) {
 
 fn refuses(folder: &Path) {
     let disk = Disk::default();
-    let used = |name: &str| Wanted { columns: vec![name.into()], extra: vec![] };
+    let used = |name: &str| Wanted { columns: vec![name.into()], ..Wanted::default() };
     let refused = |error: nautilus_core::Error, kind, parts: &[&str]| {
         assert_eq!(error.kind, kind, "{error}");
         parts.iter().for_each(|part| assert!(error.message.contains(part), "{error}: no {part}"));

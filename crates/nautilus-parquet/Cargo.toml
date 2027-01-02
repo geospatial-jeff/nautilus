@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 nautilus-core.workspace = true
+nautilus-expr.workspace = true
 arrow.workspace = true
 bytes.workspace = true
 parquet.workspace = true

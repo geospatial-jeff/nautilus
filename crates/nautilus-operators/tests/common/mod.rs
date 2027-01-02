@@ -659,8 +659,10 @@ pub struct Part {
 /// Builds the stages of every process. One part is a run on one process; of several, the first has the sinks, which
 /// are opened here. `records` says whether the instances record what they do.
 pub fn processes(source: &Memory, parts: Vec<Part>, records: bool) -> Vec<Process> {
-    let wanted =
-        Wanted { columns: source.schema.columns.iter().map(|column| column.name.clone()).collect(), extra: vec![] };
+    let wanted = Wanted {
+        columns: source.schema.columns.iter().map(|column| column.name.clone()).collect(),
+        ..Wanted::default()
+    };
     let source: Arc<dyn Source> = Arc::new(source.clone());
     let outputs: Vec<&[PhysicalOutput]> = parts.iter().map(|part| &part.outputs[..]).collect();
     let shares: Vec<Option<Share>> =

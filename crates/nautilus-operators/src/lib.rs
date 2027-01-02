@@ -152,6 +152,7 @@ pub fn stages(
             keepers.push(operator);
         }
     }
+    let grid = Arc::new(source.grid().clone());
     let scan = |_| -> Result<Box<dyn Operator>> {
         let uses = outputs.iter().zip(&first).map(|(output, &first)| match &output.held {
             HeldBy::Scan { closes } => Ok(Use::Fold(Shares::new(output, Place::Whole, closes)?, first)),
@@ -159,6 +160,7 @@ pub fn stages(
             HeldBy::Stream(stream) => Ok(Use::Stream(StreamEmitter::new(stream.clone()), encode)),
         });
         Ok(Box::new(Scan {
+            grid: grid.clone(),
             decoder: source.decoder(wanted)?,
             program: nautilus_expr::compile(&columns, &expressions)?,
             uses: uses.collect::<Result<_>>()?,
