@@ -186,7 +186,7 @@ fn stored(column: &Column<'_>) -> Pixels {
 
 /// Opens all items, as the only process of a run does.
 pub fn open(fetch: &dyn Fetch, items: &RecordBatch, bands: &[ImageBand], window: Window) -> Result<Stack> {
-    let mut stack = Stack::open(fetch, items, bands, window)?;
+    let mut stack = Stack::open(fetch, items, bands, Some(window))?;
     stack.load(fetch, &(0..items.num_rows() as u32).collect::<Vec<_>>())?;
     Ok(stack)
 }

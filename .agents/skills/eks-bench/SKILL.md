@@ -79,7 +79,7 @@ Choose run scope based on where you are in the loop:
   make -C infra/eks test RESULTS=results/<label>.jsonl
   ```
 
-Available jobs: `zone-revenue`, `trip-minutes`, `airport-pickups`, `congestion-surcharge`, `network-traffic`, `zonal-temperature`, `temperature-extremes`, `satellite-images`, `crop-moisture`, `monthly-means`, `provider-zones`, `high-fare-trips`.
+Available jobs: `zone-revenue`, `trip-minutes`, `airport-pickups`, `congestion-surcharge`, `network-traffic`, `zonal-temperature`, `temperature-extremes`, `satellite-images`, `crop-moisture`, `monthly-means`, `provider-zones`, `high-fare-trips`, `ndvi-cog`.
 
 ## Step 4: Validate & Compare Results
 

@@ -161,6 +161,55 @@ def consolidated(folder: pathlib.Path, cases: Cases) -> None:
     zarr.consolidate_metadata(folder / "consolidated", zarr_format=3)
 
 
+def sharded(folder: pathlib.Path, cases: Cases) -> None:
+    """Sharded Zarr v3 arrays: index at end & start, with & without CRC32C, partial & missing shards."""
+    rng = np.random.default_rng(7)
+    shape = (10, 14)
+    cells = rng.normal(size=shape).astype("f4")
+    # Default sharding (index at end + crc32c), partially written so one shard is absent.
+    group = zarr.open_group(folder / "sharded_end", mode="w")
+    group.create_array("y", data=np.arange(shape[0], dtype="f8") * 0.5, dimension_names=("y",))
+    group.create_array("x", data=np.arange(shape[1], dtype="f8") * 2.0, dimension_names=("x",))
+    arr = group.create_array(
+        "t",
+        shape=shape,
+        dtype="f4",
+        chunks=(3, 4),
+        shards=(6, 8),
+        dimension_names=("y", "x"),
+        compressors=zarr.codecs.ZstdCodec(level=1),
+        fill_value=np.nan,
+    )
+    arr.attrs["_FillValue"] = "NaN"
+    arr[:7, :10] = cells[:7, :10]
+    cases.add("sharded_end", ["t"], ["y", "x"], hidden={"t": [np.nan]})
+
+    # Index at start without crc32c, plus consolidated metadata for remote mode.
+    group = zarr.open_group(folder / "sharded_start", mode="w")
+    group.create_array("y", data=np.arange(shape[0], dtype="f8"), dimension_names=("y",))
+    group.create_array("x", data=np.arange(shape[1], dtype="f8"), dimension_names=("x",))
+    codec = zarr.codecs.ShardingCodec(
+        chunk_shape=(3, 4),
+        codecs=[zarr.codecs.BytesCodec(), zarr.codecs.ZstdCodec(level=1)],
+        index_codecs=[zarr.codecs.BytesCodec()],
+        index_location="start",
+    )
+    arr = group.create_array(
+        "t",
+        shape=shape,
+        dtype="f4",
+        chunks=(6, 8),
+        serializer=codec,
+        compressors=None,
+        dimension_names=("y", "x"),
+        fill_value=-999.0,
+    )
+    arr.attrs["_FillValue"] = -999.0
+    arr[2:9, 3:14] = cells[2:9, 3:14]
+    cases.add("sharded_start", ["t"], ["y", "x"], hidden={"t": [-999.0]})
+    zarr.consolidate_metadata(folder / "sharded_start", zarr_format=3)
+
+
 def refused(folder: pathlib.Path, _: Cases) -> None:
     """What cannot be read, beside an array that can."""
     group = zarr.open_group(folder / "refused", mode="w")
@@ -220,7 +269,7 @@ def main() -> None:
     if command == "check":
         return check(folder)
     cases = Cases(folder)
-    for write in (defaults, declared, random, consolidated, refused):
+    for write in (defaults, declared, random, consolidated, sharded, refused):
         if write.__name__ in (sys.argv[3:] or [write.__name__]):
             write(folder, cases)
     (folder / "cases.json").write_text(json.dumps(cases.cases))

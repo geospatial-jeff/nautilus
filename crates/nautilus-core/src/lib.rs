@@ -22,7 +22,7 @@ pub use blob::{BlobUpload, BlobWriter, LocalBlobWriter};
 pub use data::{BlockId, Chunk, MAX_DIMENSIONS, Rank, ReadRange, STRIP_CELLS, Shape, Split, Strip, Wanted};
 pub use error::{Error, ErrorKind, Result};
 pub use operator::{Encoder, FetchedBlock, Operator, Out, Payload, Program, Reduction, Sink, Stage, To};
-pub use source::{Axis, BlockGrid, DatasetSchema, Decoder, Fetch, SchemaColumn, Source, Varies};
+pub use source::{Axis, BlockGrid, DatasetSchema, Decoder, Fetch, SchemaColumn, Source, SpatialRef, Varies};
 pub use state::{Account, Encoded, Lease, ResultData, ResultPart, State};
 pub use values::{Column, Native, Scalar, ValueType, Values};
 

@@ -28,6 +28,7 @@
 
 mod header;
 mod image;
+mod write;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,12 +42,13 @@ use bytes::Bytes;
 use nautilus_core::plan::{ImageBand, Window};
 use nautilus_core::{
     Axis, BlockGrid, BlockId, Chunk, Column, DatasetSchema, Decoder, Error, Fetch, ReadRange, Result, SchemaColumn,
-    Shape, Source, Split, ValueType, Values, Varies, Wanted,
+    Shape, Source, SpatialRef, Split, ValueType, Values, Varies, Wanted,
 };
 
 use image::{Decoders, Image, Place};
 
 pub use header::FIRST_BYTES;
+pub use write::GeoTiffWriter;
 
 /// The fewest cells of a block of images in strips, if the images have as many.
 const STRIPED_CELLS: u64 = 1 << 18;
@@ -218,9 +220,9 @@ impl std::fmt::Debug for Stack {
 
 impl Stack {
     /// Reads the headers of the first item. `items` has a row per item. Its columns that no band takes its images from
-    /// become columns that vary by item. `window` counts pixels of the finest band from the corner of the images; the
-    /// pixels of the others are repeated onto its grid.
-    pub fn open(fetch: &dyn Fetch, items: &RecordBatch, bands: &[ImageBand], window: Window) -> Result<Stack> {
+    /// become columns that vary by item. `window` counts pixels of the finest band from the corner of the images;
+    /// `None` reads the full extent of the finest band.
+    pub fn open(fetch: &dyn Fetch, items: &RecordBatch, bands: &[ImageBand], window: Option<Window>) -> Result<Stack> {
         if items.num_rows() == 0 || bands.is_empty() {
             return Err(Error::invalid("there are no images"));
         }
@@ -231,6 +233,7 @@ impl Stack {
         let finest = all().rev().max_by_key(|image| image.size[0] * image.size[1]);
         let finest = finest.ok_or_else(|| Error::invalid("there are no images"))?;
         let size = finest.size;
+        let window = window.unwrap_or(Window { row: 0, column: 0, height: size[0], width: size[1] });
         check_window(&window, size).map_err(|e| e.at(&finest.object))?;
 
         let mut block = [1, 1];
@@ -348,6 +351,11 @@ impl Stack {
     pub fn block(&self) -> [u64; 2] {
         self.ground.block
     }
+
+    /// The resolved pixel window on the finest band's grid.
+    pub fn window(&self) -> Window {
+        self.ground.window
+    }
 }
 
 /// The addresses of the images that the bands name, by the column of the items that has them.
@@ -439,6 +447,17 @@ impl Source for Stack {
         &self.ground.grid
     }
 
+    fn spatial_ref(&self) -> Option<SpatialRef> {
+        let (_, place, repeat) = self.known.as_ref()?;
+        let window = self.ground.window;
+        let [c, f] = place.at([window.row as f64, window.column as f64], *repeat);
+        let a = place.steps[0][0] / repeat[1] as f64;
+        let d = place.steps[0][1] / repeat[1] as f64;
+        let b = place.steps[1][0] / repeat[0] as f64;
+        let e = place.steps[1][1] / repeat[0] as f64;
+        Some(SpatialRef { epsg: place.system, transform: [a, b, c, d, e, f] })
+    }
+
     /// The estimate is the size of the pixels: how well they are compressed is not known before the headers are read,
     /// and is about the same for all images of a band.
     fn outline(&self, wanted: &Wanted) -> Result<Vec<Split>> {
@@ -510,6 +529,12 @@ impl Source for Stack {
         let opened = bands().flat_map(|band| band.opened.iter().flatten());
         let tile = opened.map(|opened| 2 * opened.image.tile_bytes()).max();
         bands().map(of_block).sum::<u64>() + tile.unwrap_or(0)
+    }
+
+    fn preferred_chunk_shape(&self) -> Option<Vec<u64>> {
+        let win = self.ground.window;
+        let block = self.ground.block;
+        (!win.row.is_multiple_of(block[0]) || !win.column.is_multiple_of(block[1])).then(|| vec![block[0], block[1]])
     }
 }
 

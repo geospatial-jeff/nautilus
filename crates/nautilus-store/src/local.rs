@@ -20,6 +20,10 @@ pub(crate) fn read_local(reads: &[ReadRange], recorder: Option<&StoreRecorder>) 
     let mut open: Option<(&str, File)> = None;
     let mut answers = Vec::with_capacity(reads.len());
     for read in reads {
+        if read.range.as_ref().is_some_and(|r| r.start >= r.end) {
+            answers.push(Bytes::new());
+            continue;
+        }
         let path = read.object.strip_prefix("file://").unwrap_or(&read.object);
         let failed = |e: std::io::Error| Error::io(format!("{path}: {e}"));
         let file = match &open {

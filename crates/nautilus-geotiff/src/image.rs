@@ -68,7 +68,7 @@ pub(crate) struct Place {
     /// x and y of the outer corner of the first pixel.
     pub corner: [f64; 2],
     /// What a step to the next column adds to x and y, and what one to the next row adds.
-    steps: [[f64; 2]; 2],
+    pub(crate) steps: [[f64; 2]; 2],
 }
 
 impl Place {
@@ -95,7 +95,7 @@ impl Place {
     }
 
     /// The coordinates of a point, given in pixels of which `repeat` are as long as one of the image.
-    fn at(&self, [row, column]: [f64; 2], repeat: [u64; 2]) -> [f64; 2] {
+    pub(crate) fn at(&self, [row, column]: [f64; 2], repeat: [u64; 2]) -> [f64; 2] {
         let (row, column) = (row / repeat[0] as f64, column / repeat[1] as f64);
         [0, 1].map(|axis| self.corner[axis] + column * self.steps[0][axis] + row * self.steps[1][axis])
     }

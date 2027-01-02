@@ -225,21 +225,22 @@ class Dataset:
         """
         return Output(self, {"write_parquet": {"path": os.fspath(path)}})
 
-    def write_zarr(self, path: str | os.PathLike[str]) -> Output:
+    def write_zarr(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        shard_shape: Sequence[int] | None = None,
+    ) -> Output:
         """Write a Zarr v3 group (``s3://bucket/prefix.zarr`` or a local path), which must not exist yet, with one
-        array per aggregate and inline consolidated metadata.
+        array per output column, 1-D coordinate arrays, CF/GeoZarr spatial metadata, and inline consolidated metadata.
 
-        Nothing happens before ``run``. For ``s3://`` targets in a multi-process run, every worker writes its finished
-        chunks directly to the bucket and the calling process commits the metadata last.
+        Nothing happens before ``run``. Pass ``shard_shape`` (one positive multiple of the output chunk size per
+        dimension) to write Zarr v3 ``sharding_indexed`` shards with CRC32C indices. For unsharded, block-aligned
+        ``s3://`` targets in a multi-process run, every worker writes its finished chunks directly to the bucket and
+        the calling process commits metadata last.
 
-        The keys must hold every dimension of the source except the one along which it is read, such as the time of a
-        Zarr array. Further keys, as month in ``group_by("month", "y", "x")``, make one more dimension in front, with a
-        place per group in rising order. Their values are attributes of the Zarr group: ``{"month": ["2023-05"]}``.
-        The coordinates of the other dimensions are not written.
-
-        A missing value is written as NaN, and is an error in an array of integers: cast the column to a float before
-        its ``max``, for example. A window of images must begin at the corner of a block, the smallest ground that is made
-        of whole tiles in every image; if it does not, ``run`` raises ``NotImplementedError`` and names the nearest one.
+        Arbitrary GeoTIFF windows (including windows not aligned to a tile boundary) are re-chunked automatically onto
+        a uniform output chunk grid.
         """
         with _naming("write_zarr"):
             if self._verb == "group_by" and self._columns is not None and self._shape is not None:
@@ -250,7 +251,38 @@ class Dataset:
                         f"the keys {keys} leave out {len(missing)} of the {len(self._shape)} dimensions of the"
                         " cells; use write_parquet for a table"
                     )
-        return Output(self, {"write_zarr": {"path": os.fspath(path)}})
+            args: dict[str, Any] = {"path": os.fspath(path)}
+            if shard_shape is not None:
+                if isinstance(shard_shape, str | bytes) or not isinstance(shard_shape, Sequence):
+                    raise TypeError(
+                        f"shard_shape must be a sequence of positive integers, not {shard_shape!r}"
+                    )
+                parsed_shards = [operator.index(s) for s in shard_shape]
+                if not parsed_shards or any(s <= 0 for s in parsed_shards):
+                    raise ValueError(
+                        f"shard_shape entries must be positive integers, got {parsed_shards!r}"
+                    )
+                args["shard_shape"] = parsed_shards
+        return Output(self, {"write_zarr": args})
+
+    def write_geotiff(self, path: str | os.PathLike[str]) -> Output:
+        """Write a 2-D single- or multi-band Cloud-Optimized GeoTIFF (``s3://bucket/key.tif`` or a local path),
+        which must not exist yet.
+
+        Tiles are Deflate-compressed in planar layout with the IFD placed at the front of the file, preserving the
+        source CRS (EPSG) and window-adjusted affine geotransform when available. All bands must share one numeric
+        data type (``float32``/``float64`` write NaN as ``GDAL_NODATA``).
+        """
+        with _naming("write_geotiff"):
+            if self._verb == "group_by" and self._columns is not None and self._shape is not None:
+                found = {column.dimension for column in self._columns.values()}
+                if missing := set(range(len(self._shape))) - found:
+                    keys = ", ".join(self._arguments["keys"])
+                    raise ValueError(
+                        f"the keys {keys} leave out {len(missing)} of the {len(self._shape)} dimensions of the"
+                        " cells; use write_parquet for a table"
+                    )
+        return Output(self, {"write_geotiff": {"path": os.fspath(path)}})
 
     def run(
         self,
@@ -461,14 +493,15 @@ def read_zarr(path: str | os.PathLike[str], *, missing: Number | None = None) ->
     return Dataset("read_zarr", arguments)
 
 
-def read_geotiff(source: ImageSource, *, window: Window) -> Dataset:
+def read_geotiff(source: ImageSource, *, window: Window | None = None) -> Dataset:
     """The pixels of GeoTIFFs that show the same ground: a row per item of ``source`` and pixel of ``window``.
 
     ``source`` says which images there are and which bands to take from them. ``Sentinel2`` is one; for other images
     write a class with the two methods of ``ImageSource``. They are called once, here.
 
-    ``window`` counts pixels of the finest band. A coarser band is repeated onto that grid; its pixels must be a whole
-    number of times as large. The dimensions are ``y`` and ``x``.
+    ``window`` counts pixels of the finest band. Omit ``window`` (or pass ``None``) to read the full extent of the
+    finest band. A coarser band is repeated onto that grid; its pixels must be a whole number of times as large.
+    The dimensions are ``y`` and ``x``.
 
     All images must show the same ground, because the window is counted from the corner of each. Those that say in their
     headers that they lie elsewhere, or in another coordinate system, are refused: give the items of each place a
@@ -509,16 +542,22 @@ def read_geotiff(source: ImageSource, *, window: Window) -> Dataset:
         images = {band.image for band in bands.values()}
         of_items = [name for name in items.column_names if name not in images]
         _refuse_twice([*of_items, *bands, "y", "x"])
-        if not isinstance(window, Window):
-            raise TypeError(f"window: expected a nautilus.Window, not {window!r}")
-        place = {side: operator.index(n) for side, n in dataclasses.asdict(window).items()}
-        if min(place["row"], place["column"]) < 0 or min(place["height"], place["width"]) < 1:
-            raise ValueError(f"{window} is no part of an image")
+        place: dict[str, int] | None = None
+        shape: tuple[int, int] | None = None
+        if window is not None:
+            if not isinstance(window, Window):
+                raise TypeError(f"window: expected a nautilus.Window, not {window!r}")
+            place = {side: operator.index(n) for side, n in dataclasses.asdict(window).items()}
+            if min(place["row"], place["column"]) < 0 or min(place["height"], place["width"]) < 1:
+                raise ValueError(f"{window} is no part of an image")
+            shape = (place["height"], place["width"])
     columns = {name: _Column(_type_name(items[name].type), None, True) for name in of_items}
     columns |= {name: _Column() for name in bands}
     columns |= {name: _Column(dimension=at) for at, name in enumerate(("y", "x"))}
-    arguments = {"items": items, "bands": written, "window": place}
-    pixels = Dataset("read_geotiff", arguments, None, columns, (place["height"], place["width"]))
+    arguments: dict[str, Any] = {"items": items, "bands": written}
+    if place is not None:
+        arguments["window"] = place
+    pixels = Dataset("read_geotiff", arguments, None, columns, shape)
     return pixels._change("with_column", scaled) if scaled else pixels
 
 

@@ -257,11 +257,11 @@ fn every_refusal_names_what_is_wrong() {
             &["read_geotiff: ", "300", "256 x 256"],
         ),
         (
-            "an array from a window that begins inside a block",
-            vec![images(&["red"], [TILE, 70, TILE, 2 * TILE]), mean(0, &["year", "y", "x"], red())],
-            vec![inputs.zarr(1)],
-            Unsupported,
-            &["write_zarr: ", "row 64, column 70", "64 x 64", "nearest corner", "row 64, column 64"],
+            "a table to a GeoTIFF",
+            vec![images(&["red"], ONE), mean(0, &["year"], red())],
+            vec![json!({"input": 1, "sink": {"write_geotiff": {"path": inputs.at("out/a.tif")}}})],
+            Invalid,
+            &["write_geotiff: ", "y, x", "write_parquet"],
         ),
         // Results.
         (
@@ -343,9 +343,9 @@ fn a_limit_that_is_too_small_is_refused_with_the_sizes() {
     assert_eq!(fs::read_dir(inputs.at("out")).unwrap().count(), 0);
 }
 
-/// Whether an array can be written depends on the window's first cell alone, and the message names one from which it can.
+/// Arbitrary (non-block-aligned) windows plan cleanly for tables, Zarr arrays, and GeoTIFFs.
 #[test]
-fn a_window_inside_a_block_is_refused_only_for_arrays() {
+fn a_window_inside_a_block_plans_for_arrays_and_geotiffs() {
     let mut inputs = Inputs::new();
     inputs.constants.truncate(1);
     let explained = |window, keys: &[&str], output: Value| {
@@ -354,16 +354,11 @@ fn a_window_inside_a_block_is_refused_only_for_arrays() {
         explain(&document, &inputs.constants, Options { threads: Some(2), ..Options::default() })
     };
     assert!(explained([30, 70, TILE, TILE], &["year"], collect(1)).is_ok());
-    for ([row, column, height, width], [near_row, near_column]) in [
-        ([30, 70, TILE, TILE], [0, 64]),
-        ([40, 100, TILE, TILE], [64, 128]),
-        ([128, 1, 1, 1], [128, 0]),
-        ([64, 250, 100, 6], [64, 192]),
-    ] {
-        let array = |from: [usize; 2]| explained([from[0], from[1], height, width], &["y", "x"], inputs.zarr(1));
-        let error = array([row, column]).unwrap_err();
-        assert!(error.message.contains(&format!("is row {near_row}, column {near_column}.")), "{}", error.message);
-        assert!(array([near_row, near_column]).is_ok());
+    let geotiff = |node: usize| json!({"input": node, "sink": {"write_geotiff": {"path": inputs.at("out/image.tif")}}});
+    for [row, column, height, width] in [[30, 70, TILE, TILE], [40, 100, TILE, TILE], [128, 1, 1, 1], [64, 250, 100, 6]]
+    {
+        assert!(explained([row, column, height, width], &["y", "x"], inputs.zarr(1)).is_ok());
+        assert!(explained([row, column, height, width], &["y", "x"], geotiff(1)).is_ok());
     }
 }
 

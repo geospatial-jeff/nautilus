@@ -404,9 +404,9 @@ a file beside the image, because that would be one more request per image. An im
 taken to lie where the others do. A scale or an offset that an image declares is not applied, and the user gives it with
 the band; for a Zarr array it is refused.
 
-An array cannot be written for a window that does not begin at the corner of a block, and the message names the nearest
-one that does. The chunks of an array begin at its first cell, so each would be glued from up to four blocks; reading
-such a window into a table is no problem.
+Arbitrary GeoTIFF windows (including windows that begin inside a tile) are supported for tables, Zarr v3, and
+Cloud-Optimized GeoTIFF outputs: when a window does not start on a block corner, the Zarr and GeoTIFF sinks re-chunk
+incoming blocks onto uniform output chunks/tiles while preserving CRS and window-adjusted affine geotransform metadata.
 
 ## What the engine knows of an archive of images
 
@@ -428,6 +428,9 @@ visible at the target until commit, and an output that exists already is refused
   `consolidated_metadata`) last at commit, and removes the marker. On a failed run the prefix is cleaned up; if the
   process is killed, the next run recognizes the `.nautilus-writing` marker without a root `zarr.json` and removes the
   leftover objects, while refusing prefixes that contain unrelated objects.
+- **GeoTIFF (COG) on a blob store** buffers compressed planar Deflate tiles, builds a front-loaded IFD (Classic TIFF
+  LE or BigTIFF LE) with GeoTIFF CRS/transform tags and `GDAL_NODATA`, and streams the complete COG through a single
+  upload that becomes visible only on finish.
 - **Local outputs** write under a `.partial` name beside the target and rename atomically at commit.
 
 Each output commits on its own, so the outputs of one run do not appear together. A request to stop that comes when
@@ -540,9 +543,4 @@ now.
 - One thread writes a Parquet output, its compression included. That is enough for tables of groups, not for large ones.
 - All outputs of a run read the same input. One rank order would serve two inputs as well, but if their speeds differed
   much they would hold each other up.
-- Only the result of a `group_by` can be written or collected, and nothing but a `cast` can be applied to an aggregate.
-- What has one value per scene, per place along an axis or per label can be a key and cannot stand in an expression.
-- An array is written with the values of its groups, such as the months, as attributes, and without coordinates for its
-  other dimensions.
-- Text keys that vary by row, joins, sorts, windows that overlap, and inputs whose chunks must be cut are not
-  supported, and the planner says so.
+- Joins, sorts, and windows that overlap are not supported, and the planner says so.

@@ -15,4 +15,5 @@ TESTS = {
     "monthly-means": "monthly",
     "provider-zones": "queries",
     "high-fare-trips": "queries",
+    "ndvi-cog": "rasters",
 }

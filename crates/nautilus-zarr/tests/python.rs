@@ -68,7 +68,7 @@ fn reads_what_zarr_python_writes() {
     for case in &cases {
         // `missing` is the text "NaN", of which the lines above take nothing.
         check(folder.path(), case, &Disk::default());
-        if case["group"] == "consolidated" {
+        if matches!(case["group"].as_str(), Some("consolidated" | "sharded_start")) {
             check(folder.path(), case, &Disk { is_remote: true, ..Disk::default() });
         }
     }
@@ -92,7 +92,9 @@ fn refuses(folder: &Path) {
     use ErrorKind::{Invalid, Unsupported};
     refused("refused", &["good", "gzip"], Unsupported, &["gzip"]);
     refused("refused", &["blosc"], Unsupported, &["blosc"]);
-    refused("refused", &["sharded"], Unsupported, &["sharding_indexed"]);
+    // Sharded Zarr v3 arrays are supported!
+    let sharded = open("refused", &["sharded"], false).unwrap();
+    assert_eq!(sharded.schema().columns.len(), 1);
     refused("refused", &["big"], Unsupported, &["big-endian"]);
     refused("refused", &["time"], Unsupported, &["numpy.datetime64"]);
     refused("refused", &["packed"], Unsupported, &["scale_factor"]);
@@ -271,10 +273,15 @@ fn what_cannot_be_written_is_refused() {
         let grid = Arc::new(BlockGrid { axes, item_axis: None });
         GroupWriter::new(target, LocalBlobWriter::arc(), &[], 1, &grid, &names, &arrays()).map(|writer| (writer, grid))
     };
-    // A window that begins inside a block.
+    // A window that begins inside a block is rechunked cleanly instead of refused.
     let shifted = Axis { starts: vec![0, 3, 11] };
-    let error = new(&folder.path().join("a").display().to_string(), vec![axis(8, 4), shifted]).err().unwrap();
-    assert!(error.message.contains("along x"), "{error}");
+    assert!(new(&folder.path().join("a").display().to_string(), vec![axis(8, 4), shifted]).is_ok());
+
+    // A shard shape that is not a multiple of the chunk shape is refused.
+    let (writer, _) =
+        new(&folder.path().join("bad_shard").display().to_string(), vec![axis(8, 4), axis(8, 4)]).unwrap();
+    let error = writer.with_shard_shape(Some(vec![6, 8])).err().unwrap();
+    assert!(error.message.contains("multiple"), "{error}");
 
     let (mut writer, _) = new("http://example.com/a.zarr", vec![axis(8, 4), axis(8, 4)]).unwrap();
     assert!(writer.open().unwrap_err().message.contains("only local files"));
@@ -295,4 +302,51 @@ fn what_cannot_be_written_is_refused() {
     // A sink that is dropped leaves nothing.
     drop(writer);
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn coordinates_are_fetched_in_one_parallel_read_call() {
+    use std::sync::Mutex;
+
+    struct CountingDisk {
+        inner: Disk,
+        batches: Mutex<Vec<Vec<String>>>,
+    }
+    impl nautilus_core::Fetch for CountingDisk {
+        fn read(&self, reads: &[nautilus_core::ReadRange]) -> nautilus_core::Result<Vec<bytes::Bytes>> {
+            self.batches.lock().unwrap().push(reads.iter().map(|r| r.object.to_string()).collect());
+            self.inner.read(reads)
+        }
+        fn list(&self, address: &str) -> nautilus_core::Result<Vec<(String, u64)>> {
+            self.inner.list(address)
+        }
+        fn list_recursive(&self, address: &str) -> nautilus_core::Result<Vec<(String, u64)>> {
+            self.inner.list_recursive(address)
+        }
+        fn folders(&self, address: &str) -> nautilus_core::Result<Vec<String>> {
+            self.inner.folders(address)
+        }
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    python("store.py", &["write".as_ref(), folder.path(), "declared".as_ref()]);
+    let path = folder.path().join("declared").display().to_string();
+    let disk = CountingDisk { inner: Disk::default(), batches: Mutex::new(vec![]) };
+    let used = ["time".to_string(), "latitude".to_string(), "longitude".to_string(), "neither".to_string()];
+    let _group = Group::open_for(&disk, &path, &used, None).unwrap();
+
+    // Every 1-D coordinate chunk across all 3 axes (`time`, `latitude`, `longitude`) must arrive in a single batched `read`.
+    let batches = disk.batches.lock().unwrap();
+    let coord_batches: Vec<&Vec<String>> = batches
+        .iter()
+        .filter(|b| {
+            b.iter()
+                .any(|obj| obj.contains("/time/c/") || obj.contains("/latitude/c/") || obj.contains("/longitude/c/"))
+        })
+        .collect();
+    assert_eq!(coord_batches.len(), 1, "expected 1 batched read for all 3 coordinates, got: {coord_batches:?}");
+    let batch = coord_batches[0];
+    assert!(batch.iter().any(|o| o.contains("/time/c/")), "{batch:?}");
+    assert!(batch.iter().any(|o| o.contains("/latitude/c/")), "{batch:?}");
+    assert!(batch.iter().any(|o| o.contains("/longitude/c/")), "{batch:?}");
 }

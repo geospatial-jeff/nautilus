@@ -37,7 +37,7 @@ fn what_the_first_read_lacks_is_read_in_one_more_round_for_all_images_of_the_ite
         calls.iter_mut().for_each(|call| call.sort());
         calls
     };
-    let mut stack = Stack::open(&files, &items, &["fine", "coarse"].map(band), all_of(fine)).unwrap();
+    let mut stack = Stack::open(&files, &items, &["fine", "coarse"].map(band), Some(all_of(fine))).unwrap();
     assert_eq!(rounds(), [vec!["long", "short"], vec!["long"]], "the first item says what the images are like");
     stack.load(&files, &[1]).unwrap();
     assert_eq!(rounds(), [["far"], ["far"]], "an image that another item has too is not read again");
@@ -129,7 +129,7 @@ fn images_of_other_places_are_refused() {
         let coarse = tiff(&placed(half, side, corner, 32631), 0);
         let files = Memory::new([("fine", tiff(&first, 0)), ("coarse", coarse)]);
         let items = table(&[("fine", vec!["fine".into()]), ("coarse", vec!["coarse".into()])]);
-        let stack = Stack::open(&files, &items, &["fine", "coarse"].map(band), all_of(size));
+        let stack = Stack::open(&files, &items, &["fine", "coarse"].map(band), Some(all_of(size)));
         assert_eq!(stack.is_ok(), fits, "{side} at {corner:?}: {stack:?}");
     }
 }
@@ -170,7 +170,7 @@ fn what_cannot_be_decoded_is_refused_by_name() {
     }
 
     let items = table(&[("image", vec![address("mask")])]);
-    let error = Stack::open(&Files, &items, &samples(1), all_of([16; 2])).unwrap_err();
+    let error = Stack::open(&Files, &items, &samples(1), Some(all_of([16; 2]))).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(error.message.contains("mask.tif: a mask stored beside the image"), "{error}");
 }
@@ -198,6 +198,6 @@ fn a_file_that_cannot_be_read_is_an_error_of_the_store() {
         }
     }
     let items = table(&[("image", vec!["a.tif".into()])]);
-    let error = Stack::open(&Broken, &items, &samples(1), all_of([1; 2])).unwrap_err();
+    let error = Stack::open(&Broken, &items, &samples(1), Some(all_of([1; 2]))).unwrap_err();
     assert_eq!((error.kind, &error.message[..]), (ErrorKind::Io, "the server is gone"));
 }

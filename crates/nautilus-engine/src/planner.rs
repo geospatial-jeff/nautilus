@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, UInt32Array};
+use arrow::array::{ArrayRef, Float64Array, UInt32Array};
 use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, Schema};
 use nautilus_core::physical::{
@@ -31,10 +31,10 @@ use nautilus_core::plan::{AggregateCall, BinaryOp, Constant, Expr, Node, Output,
 use nautilus_core::{
     BlobWriter, BlockGrid, Chunk, Error, Fetch, Result, Sink, Source, Split, ValueType, Varies, Wanted,
 };
-use nautilus_geotiff::Stack;
+use nautilus_geotiff::{GeoTiffWriter, Stack};
 use nautilus_operators::Collect;
 use nautilus_parquet::{FileWriter, Files, Summary};
-use nautilus_zarr::{Group, GroupWriter};
+use nautilus_zarr::{Coordinate, Group, GroupWriter};
 
 use crate::deal::{self, Deal, Part};
 use crate::names::{self, Grouping, Meaning, Names, OutputSpec, SourceNode};
@@ -99,10 +99,11 @@ impl Outline {
             return Err(Error::unsupported("one run with outputs from different inputs; run them one after the other"));
         }
         let (used_names, needs_all) = names::used(plan);
-        let Opened { source, verb, window, unused, files } =
-            open(&node, &used_names, needs_all, constants, fetch, files)?;
+        let has_zarr_sink = plan.outputs.iter().any(|o| matches!(o.sink, SinkCall::WriteZarr { .. }));
+        let Opened { source, verb, unused, files } =
+            open(&node, &used_names, needs_all, has_zarr_sink, constants, fetch, files)?;
         let names = Names::new(plan, constants, &*source, unused);
-        let planner = Planner { names, source: &*source, window, writer: fetch.writer() };
+        let planner = Planner { names, source: &*source, writer: fetch.writer() };
         let grid = Arc::new(source.grid().clone());
 
         let drafts = plan.outputs.iter().map(|output| planner.draft(output, &grid)).collect::<Result<Vec<_>>>()?;
@@ -203,8 +204,6 @@ impl Outline {
 struct Opened {
     source: Box<dyn Source>,
     verb: &'static str,
-    /// The first cell of the window in the images, and the cells of a block that nothing cuts.
-    window: Option<([u64; 2], [u64; 2])>,
     /// The names that the source has and its schema leaves out, because the plan does not use them.
     unused: Vec<String>,
     /// What the footers of Parquet files say.
@@ -216,6 +215,7 @@ fn open(
     node: &SourceNode<'_>,
     used: &[String],
     needs_all: bool,
+    has_zarr_sink: bool,
     constants: &[Constant],
     fetch: &dyn Fetch,
     files: Option<Summary>,
@@ -230,12 +230,14 @@ fn open(
             };
             let opened = opened.map_err(|e| e.at(verb))?;
             let files = Some(opened.summary().clone());
-            Opened { source: Box::new(opened), verb, window: None, unused: vec![], files }
+            Opened { source: Box::new(opened), verb, unused: vec![], files }
         }
         SourceNode::Zarr { path, missing } => {
             let verb = "read_zarr";
             let group = if needs_all {
                 Group::open_all(fetch, path, *missing)
+            } else if has_zarr_sink {
+                Group::open_for_with_coords(fetch, path, used, *missing)
             } else {
                 Group::open_for(fetch, path, used, *missing)
             }
@@ -245,7 +247,7 @@ fn open(
             } else {
                 group.names().iter().filter(|name| !used.contains(name)).cloned().collect()
             };
-            Opened { source: Box::new(group), verb, window: None, unused, files: None }
+            Opened { source: Box::new(group), verb, unused, files: None }
         }
         SourceNode::Geotiff { items, bands, window } => {
             let verb = "read_geotiff";
@@ -253,8 +255,7 @@ fn open(
                 return Err(Error::invalid(format!("read_geotiff: the constant {items} is no table")));
             };
             let stack = Stack::open(fetch, items, bands, *window).map_err(|e| e.at(verb))?;
-            let window = Some(([window.row, window.column], stack.block()));
-            Opened { source: Box::new(stack), verb, window, unused: vec![], files: None }
+            Opened { source: Box::new(stack), verb, unused: vec![], files: None }
         }
     })
 }
@@ -263,7 +264,7 @@ fn open(
 fn check_targets(plan: &Plan) -> Result<()> {
     let target = |output: &Output| match &output.sink {
         SinkCall::Collect => None,
-        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path } => {
+        SinkCall::WriteParquet { path } | SinkCall::WriteZarr { path, .. } | SinkCall::WriteGeotiff { path } => {
             if path.contains("://") {
                 Some(Ok(path.trim_end_matches('/').to_string()))
             } else {
@@ -377,7 +378,6 @@ enum Key {
 struct Planner<'a> {
     names: Names<'a>,
     source: &'a dyn Source,
-    window: Option<([u64; 2], [u64; 2])>,
     writer: Arc<dyn BlobWriter>,
 }
 
@@ -471,7 +471,7 @@ impl<'a> Planner<'a> {
     ) -> Result<Draft<'a>> {
         let mut exprs = OutputColumns { filter, columns: vec![] };
         let mut kept = Vec::with_capacity(selected.len());
-        let is_zarr = matches!(output.sink, SinkCall::WriteZarr { .. });
+        let is_array_sink = matches!(output.sink, SinkCall::WriteZarr { .. } | SinkCall::WriteGeotiff { .. });
         for (name, meaning) in selected {
             match &meaning {
                 Meaning::Cells(_) => {
@@ -480,7 +480,7 @@ impl<'a> Planner<'a> {
                     kept.push((name, meaning));
                 }
                 Meaning::Extra { .. } => {
-                    if is_zarr {
+                    if is_array_sink {
                         return Err(Error::unsupported(format!(
                             "write_zarr: {name} is not a numeric per-cell array; use write_parquet"
                         )));
@@ -488,8 +488,8 @@ impl<'a> Planner<'a> {
                     kept.push((name, meaning));
                 }
                 Meaning::Item(_) | Meaning::Axis { .. } | Meaning::Dimension(_) | Meaning::Raster(_) => {
-                    // For ungrouped Zarr outputs, skip implicit dimension/coordinate columns from `of_source`.
-                    if !is_zarr {
+                    // For ungrouped array outputs, skip implicit dimension/coordinate columns from `of_source`.
+                    if !is_array_sink {
                         kept.push((name, meaning));
                     }
                 }
@@ -662,7 +662,7 @@ impl<'a> Planner<'a> {
             SinkCall::WriteParquet { .. } if has_cells => return per_cell("write_parquet"),
             SinkCall::Collect => ("collect".to_string(), Box::new(Collect::default())),
             SinkCall::WriteParquet { path } => (path.clone(), Box::new(FileWriter::new(path, self.writer.clone()))),
-            SinkCall::WriteZarr { path } => {
+            SinkCall::WriteZarr { path, shard_shape } => {
                 let mut dimensions = self.source.schema().dimensions.clone();
                 if !has_cells {
                     return Err(Error::invalid(format!(
@@ -674,12 +674,12 @@ impl<'a> Planner<'a> {
                 if zarr_arrays.is_empty() {
                     return Err(Error::invalid("write_zarr: no array columns remain after select"));
                 }
-                self.check_corner().map_err(|e| e.at("write_zarr"))?;
                 for (name, layout) in &reduction.keys {
                     if let KeyLayout::Cell { dimension } = layout {
                         dimensions[*dimension].clone_from(name);
                     }
                 }
+                let coords = self.zarr_coordinates(&reduction.grid, &dimensions, false);
                 let writer = GroupWriter::new(
                     path,
                     self.writer.clone(),
@@ -688,8 +688,42 @@ impl<'a> Planner<'a> {
                     &reduction.grid,
                     &dimensions,
                     &zarr_arrays,
-                );
-                (path.clone(), Box::new(writer.map_err(|e| e.at("write_zarr"))?))
+                )
+                .map_err(|e| e.at("write_zarr"))?
+                .with_coordinates(coords)
+                .with_spatial_ref(self.source.spatial_ref())
+                .with_chunk_shape(self.source.preferred_chunk_shape())
+                .with_shard_shape(shard_shape.clone())
+                .map_err(|e| e.at("write_zarr"))?;
+                (path.clone(), Box::new(writer))
+            }
+            SinkCall::WriteGeotiff { path } => {
+                let dimensions = &self.source.schema().dimensions;
+                if !has_cells {
+                    return Err(Error::invalid(format!(
+                        "write_geotiff: the result is a table and no 2-D array, because it is not grouped by {}; use \
+                         write_parquet",
+                        dimensions.join(", ")
+                    )));
+                }
+                if reduction.groups > 1 {
+                    return Err(Error::unsupported(format!(
+                        "write_geotiff: the result has {} groups (3-D array); filter to one group or use write_zarr",
+                        reduction.groups
+                    )));
+                }
+                if zarr_arrays.is_empty() {
+                    return Err(Error::invalid("write_geotiff: no band columns remain after select"));
+                }
+                let writer = GeoTiffWriter::new(
+                    path,
+                    self.writer.clone(),
+                    &reduction.grid,
+                    &zarr_arrays,
+                    self.source.spatial_ref(),
+                )
+                .map_err(|e| e.at("write_geotiff"))?;
+                (path.clone(), Box::new(writer))
             }
         };
         Ok(PhysicalOutput { name, columns, reduction: Arc::new(reduction), held, post, sink })
@@ -762,19 +796,16 @@ impl<'a> Planner<'a> {
                     SinkCall::WriteParquet { path } => {
                         (path.clone(), Box::new(FileWriter::new(path, self.writer.clone())))
                     }
-                    SinkCall::WriteZarr { .. } => unreachable!(),
+                    SinkCall::WriteZarr { .. } | SinkCall::WriteGeotiff { .. } => unreachable!(),
                 };
                 Ok(PhysicalOutput { name, columns, reduction: empty_reduction, held, post: None, sink })
             }
-            SinkCall::WriteZarr { path } => {
+            SinkCall::WriteZarr { path, shard_shape } => {
                 if self.source.schema().dimensions.len() < 2 {
                     return Err(Error::invalid(
                         "write_zarr: the input is a 1D table and no multi-dimensional array; use write_parquet",
                     ));
                 }
-                self.check_corner().map_err(|e| e.at("write_zarr"))?;
-                // Build a flat BlockGrid (`item_axis: None`) so every dimension (including items/time) is written as an
-                // array axis with its native chunk sizes.
                 let flat_grid = Arc::new(BlockGrid { axes: grid.axes.clone(), item_axis: None });
                 let dimensions = self.source.schema().dimensions.clone();
                 let mut arrays = Vec::with_capacity(selected.len());
@@ -795,8 +826,58 @@ impl<'a> Planner<'a> {
                     out_types.push(types[idx]);
                     out_exprs.push(expr);
                 }
+                let coords = self.zarr_coordinates(&flat_grid, &dimensions, true);
                 let writer = GroupWriter::new(path, self.writer.clone(), &[], 1, &flat_grid, &dimensions, &arrays)
+                    .map_err(|e| e.at("write_zarr"))?
+                    .with_coordinates(coords)
+                    .with_spatial_ref(self.source.spatial_ref())
+                    .with_chunk_shape(self.source.preferred_chunk_shape())
+                    .with_shard_shape(shard_shape.clone())
                     .map_err(|e| e.at("write_zarr"))?;
+                let out_columns = OutputColumns { filter: columns.filter, columns: out_exprs };
+                let held = HeldBy::Stream(StreamOutput::Block { grid, types: out_types });
+                Ok(PhysicalOutput {
+                    name: path.clone(),
+                    columns: out_columns,
+                    reduction: empty_reduction,
+                    held,
+                    post: None,
+                    sink: Box::new(writer),
+                })
+            }
+            SinkCall::WriteGeotiff { path } => {
+                if self.source.schema().dimensions.len() < 2 {
+                    return Err(Error::invalid(
+                        "write_geotiff: the input is a 1D table and no 2-D image; use write_parquet",
+                    ));
+                }
+                if self.source.schema().items > 1 {
+                    return Err(Error::unsupported(format!(
+                        "write_geotiff: the input has {} items; aggregate with group_by('y', 'x') or use write_zarr",
+                        self.source.schema().items
+                    )));
+                }
+                let mut arrays = Vec::with_capacity(selected.len());
+                let mut out_types = Vec::with_capacity(selected.len());
+                let mut out_exprs = Vec::with_capacity(selected.len());
+                for (name, meaning) in selected {
+                    let Meaning::Cells(expr) = meaning else {
+                        return Err(Error::unsupported(format!(
+                            "write_geotiff: {name} is not a per-cell band; only per-cell columns can be written to \
+                             GeoTIFF"
+                        )));
+                    };
+                    let idx = columns
+                        .columns
+                        .iter()
+                        .position(|e| e == &expr)
+                        .ok_or_else(|| Error::internal(format!("missing expression for {name}")))?;
+                    arrays.push((name, types[idx]));
+                    out_types.push(types[idx]);
+                    out_exprs.push(expr);
+                }
+                let writer = GeoTiffWriter::new(path, self.writer.clone(), &grid, &arrays, self.source.spatial_ref())
+                    .map_err(|e| e.at("write_geotiff"))?;
                 let out_columns = OutputColumns { filter: columns.filter, columns: out_exprs };
                 let held = HeldBy::Stream(StreamOutput::Block { grid, types: out_types });
                 Ok(PhysicalOutput {
@@ -811,27 +892,58 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Refuses a window that does not begin at the corner of a block. The chunks of an array begin at its first cell, so
-    /// each would have to be glued from up to four blocks.
-    fn check_corner(&self) -> Result<()> {
-        // Only images have a window. The blocks of a Zarr array are its chunks, from its first cell on.
-        let Some((first, block)) = self.window else { return Ok(()) };
-        if first.iter().zip(block).all(|(first, block)| first % block == 0) {
-            return Ok(());
+    /// Builds 1-D coordinate arrays to write alongside a Zarr output: preserves source `Varies::Axis` coordinates,
+    /// and derives pixel-center `y`/`x` coordinates from north-up `SpatialRef` when no axis coordinates exist.
+    fn zarr_coordinates(&self, grid: &BlockGrid, dimensions: &[String], include_item_axis: bool) -> Vec<Coordinate> {
+        let mut coords = vec![];
+        let mut covered = vec![false; dimensions.len()];
+        for col in &self.source.schema().columns {
+            if let Varies::Axis { dimension, values } = &col.varies {
+                if !include_item_axis && grid.item_axis == Some(*dimension) {
+                    continue;
+                }
+                if *dimension < dimensions.len() && !covered[*dimension] {
+                    covered[*dimension] = true;
+                    coords.push(Coordinate {
+                        name: dimensions[*dimension].clone(),
+                        values: values.clone(),
+                        attributes: serde_json::Map::new(),
+                    });
+                }
+            }
         }
-        let cells = self.source.grid().window();
-        let nearest = |axis: usize| {
-            let (at, size) = (first[axis], block[axis]);
-            let near = (at + size / 2) / size * size;
-            // A corner that the window does not reach may lie outside the image.
-            if near < at + cells[axis] { near } else { at / size * size }
-        };
-        let ([row, column], [height, width], corner) = (first, block, [nearest(0), nearest(1)]);
-        Err(Error::unsupported(format!(
-            "the window begins at row {row}, column {column}, inside a block of {height} x {width} cells; the nearest \
-             corner from which an array can be written is row {}, column {}. A table can be made from any window",
-            corner[0], corner[1]
-        )))
+        if let Some(sp) = self.source.spatial_ref() {
+            let [a, b, c, d, e, f] = sp.transform;
+            let result_dims: Vec<usize> =
+                (0..dimensions.len()).filter(|&at| include_item_axis || grid.item_axis != Some(at)).collect();
+            if b == 0.0 && d == 0.0 && result_dims.len() >= 2 {
+                let y_dim = result_dims[result_dims.len() - 2];
+                let x_dim = result_dims[result_dims.len() - 1];
+                if !covered[y_dim] {
+                    let h = *grid.axes[y_dim].starts.last().unwrap_or(&0);
+                    let ys: Vec<f64> = (0..h).map(|r| f + (r as f64 + 0.5) * e).collect();
+                    let mut attrs = serde_json::Map::new();
+                    attrs.insert("axis".into(), serde_json::json!("Y"));
+                    coords.push(Coordinate {
+                        name: dimensions[y_dim].clone(),
+                        values: Arc::new(Float64Array::from(ys)),
+                        attributes: attrs,
+                    });
+                }
+                if !covered[x_dim] {
+                    let w = *grid.axes[x_dim].starts.last().unwrap_or(&0);
+                    let xs: Vec<f64> = (0..w).map(|col| c + (col as f64 + 0.5) * a).collect();
+                    let mut attrs = serde_json::Map::new();
+                    attrs.insert("axis".into(), serde_json::json!("X"));
+                    coords.push(Coordinate {
+                        name: dimensions[x_dim].clone(),
+                        values: Arc::new(Float64Array::from(xs)),
+                        attributes: attrs,
+                    });
+                }
+            }
+        }
+        coords
     }
 }
 

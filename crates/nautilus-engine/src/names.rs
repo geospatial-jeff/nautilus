@@ -19,7 +19,7 @@ use nautilus_expr::ResultColumn;
 pub enum SourceNode<'a> {
     Parquet { path: &'a str, paths: &'a [String] },
     Zarr { path: &'a str, missing: Option<Literal> },
-    Geotiff { items: usize, bands: &'a [ImageBand], window: Window },
+    Geotiff { items: usize, bands: &'a [ImageBand], window: Option<Window> },
 }
 
 /// What a name stands for.

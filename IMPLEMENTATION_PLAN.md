@@ -15,9 +15,9 @@ machine or across worker daemons, inside a hard memory limit with no Python on t
   inline `consolidated_metadata` and `.nautilus-writing` killed-run recovery), peer header cache, mutual-TLS /
   shared-secret cluster transport, and multi-process execution (`nautilus worker` + `daemons=`).
 - **Python package (`src/nautilus/`):** lazy `Dataset` DSL (`read_parquet`, `read_zarr`, `read_geotiff`, `filter`,
-  `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `collect`, `run`,
-  `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI (`worker`, `run`,
-  `explain`, `version`) with `pyarrow` as the only runtime dependency.
+  `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `write_geotiff`,
+  `collect`, `run`, `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI
+  (`worker`, `run`, `explain`, `version`) with `pyarrow` as the only runtime dependency.
 - **Verification (2027-01-01):** 296 Rust workspace tests, 382 Python tests (including runnable docs), 120
   distributed benchmark runs on EKS (10 real-data jobs across 1–4 `c7i-flex.large` pods), and live 4-pod AWS S3
   output verification (`satellite-images` & `temperature-extremes` direct worker-to-S3 Zarr + chained S3 Zarr
@@ -65,22 +65,27 @@ Lift the expression and grouping restrictions that block common real-world pipel
 
 ---
 
-## Phase 3: Array and geospatial completeness
+## Phase 3: Array and geospatial completeness *(complete)*
 
-Make Zarr and GeoTIFF outputs self-describing and remove manual geometry workarounds.
+Make Zarr v3 and GeoTIFF outputs self-describing and remove manual geometry workarounds. (Zarr v2 is explicitly out of
+scope; Nautilus supports Zarr v3 only.)
 
-1. **Zarr coordinates and sharding.**
-   - Write non-group coordinate arrays (`latitude`, `longitude`, `y`, `x`) in `GroupWriter` instead of dropping them.
-   - Support Zarr v3 sharding on read and write.
-   - Read 1-D coordinate arrays in parallel when opening a Zarr group (`nautilus-zarr` currently fetches them
-     serially).
-2. **GeoTIFF ergonomics and spatial metadata.**
-   - Make `window` optional on `read_geotiff` (defaulting to the full image extent).
-   - Support writing Zarr arrays for windows that do not start on a block boundary (by re-chunking between `state` and
-     `encode`).
-   - Preserve CRS and affine geotransform metadata from GeoTIFF inputs into Zarr attributes (CF/GeoZarr conventions)
-     and add COG output support (`write_geotiff`).
-3. **Zarr v2 read compatibility.** Evaluate reading Zarr v2 groups directly if real user datasets require it.
+1. **Zarr v3 coordinates and sharding** *(done)*:
+   - `GroupWriter` preserves 1-D coordinate arrays (`latitude`, `longitude`, `time`, or pixel-center `y`/`x` derived
+     from GeoTIFF spatial transforms) alongside data arrays and includes them in inline `consolidated_metadata`.
+   - Full Zarr v3 `sharding_indexed` codec support on both read (parallel shard index loading from start or end with
+     CRC32C verification, sparse shard/chunk skipping, and exact byte-range inner-chunk reads) and write
+     (`write_zarr(path, shard_shape=...)` with CRC32C index footers).
+   - Opening a Zarr v3 group fetches all 1-D coordinate array chunks in a single parallel batch.
+2. **GeoTIFF ergonomics, spatial metadata, and COG outputs** *(done)*:
+   - `window` is optional on `read_geotiff(source, window=None)`, defaulting to the full extent of the finest band.
+   - Arbitrary non-block-aligned GeoTIFF windows work in both `write_zarr` (re-chunked cleanly onto the source's natural
+     tile size) and `write_geotiff`.
+   - CRS (EPSG) and window-adjusted 6-parameter affine geotransforms are preserved from GeoTIFF inputs into Zarr v3
+     root attributes (`geo:transform`, `proj:code`, plus 1-D pixel-center `y`/`x` coordinates) and GeoTIFF output tags.
+   - Native Cloud-Optimized GeoTIFF sink (`write_geotiff(path)`) streaming directly to S3 or local paths with
+     front-loaded IFD (Classic TIFF LE or BigTIFF LE), planar Deflate-compressed tiles, GeoTIFF CRS/transform tags, and
+     `GDAL_NODATA`, supporting single- and multi-band 2-D outputs.
 
 ---
 

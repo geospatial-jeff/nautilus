@@ -71,8 +71,9 @@ pub enum Node {
         items: usize,
         /// The columns of pixels.
         bands: Vec<ImageBand>,
-        /// The part of the ground to read, in pixels of the finest band. Coarser ones are repeated onto its grid.
-        window: Window,
+        /// The part of the ground to read, in pixels of the finest band. `None` reads the full image extent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<Window>,
     },
     /// Keeps the rows for which `condition` is true.
     Filter {
@@ -201,8 +202,16 @@ pub enum SinkCall {
         #[allow(missing_docs)]
         path: String,
     },
-    /// A Zarr group with one array per aggregate.
+    /// A Zarr v3 group with one array per output column (and optional Zarr v3 `sharding_indexed` shards).
     WriteZarr {
+        #[allow(missing_docs)]
+        path: String,
+        /// Optional Zarr v3 shard shape (each entry must be a positive multiple of the output chunk size).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_shape: Option<Vec<u64>>,
+    },
+    /// A single tiled Cloud-Optimized GeoTIFF (one band per output column).
+    WriteGeotiff {
         #[allow(missing_docs)]
         path: String,
     },

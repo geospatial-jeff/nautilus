@@ -23,19 +23,27 @@ pub struct Disk {
 impl Fetch for Disk {
     fn read(&self, reads: &[ReadRange]) -> Result<Vec<Bytes>> {
         self.reads.lock().unwrap().extend_from_slice(reads);
-        let read = |read: &ReadRange| match (std::fs::read(&*read.object), &read.range) {
-            (Ok(all), None) => Ok(Bytes::from(all)),
-            (Ok(all), Some(range)) => {
-                let end = |byte: u64| (byte as usize).min(all.len());
-                Ok(Bytes::copy_from_slice(&all[end(range.start)..end(range.end)]))
+        let read = |read: &ReadRange| {
+            if read.range.as_ref().is_some_and(|r| r.start >= r.end) {
+                return Ok(Bytes::new());
             }
-            (Err(_), None) => Ok(Bytes::new()),
-            (Err(error), _) => Err(Error::io(format!("{}: {error}", read.object))),
+            match (std::fs::read(&*read.object), &read.range) {
+                (Ok(all), None) => Ok(Bytes::from(all)),
+                (Ok(all), Some(range)) => {
+                    let end = |byte: u64| (byte as usize).min(all.len());
+                    Ok(Bytes::copy_from_slice(&all[end(range.start)..end(range.end)]))
+                }
+                (Err(_), None) => Ok(Bytes::new()),
+                (Err(error), _) => Err(Error::io(format!("{}: {error}", read.object))),
+            }
         };
         reads.iter().map(read).collect()
     }
 
     fn list(&self, address: &str) -> Result<Vec<(String, u64)>> {
+        if self.is_remote {
+            return Err(Error::unsupported(format!("{address}: cannot be listed")));
+        }
         let path = Path::new(address);
         if path.is_file() {
             return Ok(vec![(address.to_string(), path.metadata()?.len())]);
@@ -47,6 +55,32 @@ impl Fetch for Disk {
                 found.push((entry.path().display().to_string(), entry.metadata()?.len()));
             }
         }
+        found.sort();
+        Ok(found)
+    }
+
+    fn list_recursive(&self, address: &str) -> Result<Vec<(String, u64)>> {
+        if self.is_remote {
+            return Err(Error::unsupported(format!("{address}: cannot be listed")));
+        }
+        fn walk(dir: &Path, found: &mut Vec<(String, u64)>) -> Result<()> {
+            for entry in dir.read_dir()? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, found)?;
+                } else if p.is_file() {
+                    found.push((p.display().to_string(), entry.metadata()?.len()));
+                }
+            }
+            Ok(())
+        }
+        let path = Path::new(address);
+        if path.is_file() {
+            return Ok(vec![(address.to_string(), path.metadata()?.len())]);
+        }
+        let mut found = vec![];
+        walk(path, &mut found)?;
         found.sort();
         Ok(found)
     }

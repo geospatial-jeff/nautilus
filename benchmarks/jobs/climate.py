@@ -55,12 +55,18 @@ def extremes(folder: pathlib.Path, **options: Any) -> None:
 
 def difference_of_extremes(folder: pathlib.Path, _: None) -> str | None:
     group = zarr.open_group(folder / "extremes.zarr", mode="r")
+    if "latitude" not in group or "longitude" not in group:
+        return "missing latitude/longitude coordinate arrays in extremes.zarr"
+    if group["latitude"].shape != (GRID[0],) or group["longitude"].shape != (GRID[1],):
+        return (
+            f"unexpected coordinate shapes: {group['latitude'].shape}, {group['longitude'].shape}"
+        )
     grids = {name: group[name][:] for name in ("lowest", "highest", "mean")}
     return difference("temperature-extremes", by_point(grids), ["row", "column"])
 
 
 def by_point(grids: dict[str, np.ndarray]) -> pa.Table:
-    """A row per point, which its place in the grids names, because nautilus writes no coordinates."""
+    """A row per point, indexed by row and column for comparison against the saved reference."""
     row, column = np.indices(GRID)
     values = {name: grid.ravel() for name, grid in grids.items()}
     return pa.table({"row": row.ravel(), "column": column.ravel(), **values})

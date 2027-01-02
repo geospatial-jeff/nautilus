@@ -23,8 +23,8 @@ signatures and types, see the [API reference](api.md).
 | Function | What it does |
 |---|---|
 | `read_parquet(path)` | The rows of one or more Parquet files, directories (including nested Hive partitions), or glob patterns (`*`, `**`, `?`, `[abc]`), on this machine or in S3 (`s3://bucket/prefix`). Accepts a single path/glob or a list of paths; differing file schemas are unioned by column name with nulls for missing optional columns. |
-| `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr group (format 3), with its coordinates. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
-| `read_geotiff(source, window=…)` | The pixels of GeoTIFFs that show the same ground, a row per item and pixel. `window` is a `Window(row, column, height, width)` in pixels of the finest band, and a coarser band is repeated onto that grid. |
+| `read_zarr(path, missing=None)` | The cells of the largest arrays of a Zarr v3 group (including `sharding_indexed` arrays), with its 1-D coordinates loaded in parallel. `missing` is a stored number that means a missing cell, beside the one that the file declares. |
+| `read_geotiff(source, window=None)` | The pixels of GeoTIFFs that show the same ground, a row per item and pixel. `window` is an optional `Window(row, column, height, width)` in pixels of the finest band (defaulting to the full image extent), and a coarser band is repeated onto that grid. Arbitrary non-block-aligned windows are supported for tables, Zarr, and GeoTIFF outputs. |
 
 The `source` of `read_geotiff` says which images there are. Write an `ImageSource`, a class with two methods:
 
@@ -111,7 +111,7 @@ fahrenheit.group_by("station").agg(warmest=col("warm").max(), rows=nt.count()).c
 | Arbitrary-range integers, computed integers, strings (`Utf8`/`LargeUtf8`), `Date32`/`Date64`/`Timestamp` | `"city"`, `"acct_id"`, `"day"` | Uses a hash table, alone or in multi-column composite keys (`group_by("city", "day")`), and with `drop_nulls=False` |
 | A column of the items of images, of any type | `"month"` | Constant within a split; any number beside the rows above or below |
 | The coordinate along which a Zarr array is read, if it has one value per chunk | `"time"` | Constant within a split |
-| All other dimensions of the cells | `"y", "x"` | One value per cell, for `.write_zarr` |
+| All other dimensions of the cells | `"y", "x"` | One value per cell, for `.write_zarr` or `.write_geotiff` |
 | Another coordinate of a Zarr group or a raster | `"latitude"`, `field=nt.raster(fields)` | Works alone or combined in multi-column keys |
 
 String, date, and timestamp columns can be used as grouping keys and carried through ungrouped projections,
@@ -165,7 +165,8 @@ all_events = nt.read_parquet("events").group_by("user").agg(n=nt.count()).collec
 | `nt.run([outputs], threads=None, memory=None, telemetry=None, registry=None, daemons=None)` | Synchronous: compute all outputs in one pass over their input and return a `RunResult`, which has the report and no rows. `threads` is one per core if left out. `memory` is a limit on the whole process, such as `"2GB"`, and half of the machine's memory if left out. `daemons` divides the run among this process and [worker daemons](deployment.md#several-machines), such as `[("worker-0", 9000)]`; `threads` and `memory` are then those of this process. |
 | `await .run_async()`, `await nt.run_async([outputs])` | The same in a program with an event loop, which stays free during the run. Cancelling the task ends the run. |
 | `.write_parquet(path)` | An output for `nt.run`: one Parquet file (`s3://bucket/key.parquet` or local path) with a row per group. |
-| `.write_zarr(path)` | An output for `nt.run`: a Zarr v3 group (`s3://bucket/prefix.zarr` or local path) with an array per aggregate and inline consolidated metadata, for a result with one value per cell. |
+| `.write_zarr(path, shard_shape=None)` | An output for `nt.run`: a Zarr v3 group (`s3://bucket/prefix.zarr` or local path) with an array per output column, preserved 1-D coordinate arrays, CF/GeoZarr CRS & affine transform attributes (`proj:code`, `geo:transform`), inline consolidated metadata, and optional Zarr v3 `sharding_indexed` sharding via `shard_shape`. |
+| `.write_geotiff(path)` | An output for `nt.run`: a Cloud-Optimized GeoTIFF (`s3://bucket/out.tif` or local path) with a front-loaded IFD, Deflate-compressed tiles, and preserved CRS/affine geotransform tags, for a single- or multi-band 2-D array of uniform data type. |
 | `nt.explain([outputs])` | What a run would do, as text, without running it. Takes `threads`, `memory` and `daemons` of `nt.run`. |
 | `nt.plan([outputs])` | The plan document as a dict, for a program to inspect, store or compare. It says what you asked for and not how the engine would do it, and opens no file. |
 

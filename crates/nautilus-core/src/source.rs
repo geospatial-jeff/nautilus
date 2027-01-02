@@ -11,6 +11,19 @@ use crate::{
     BlobWriter, BlockId, Chunk, Error, LocalBlobWriter, MAX_DIMENSIONS, ReadRange, Result, Shape, Split, Wanted,
 };
 
+/// Coordinate reference system and 6-parameter GDAL/GeoTIFF affine transform of a 2-D spatial grid.
+///
+/// Maps pixel coordinates `(row, col)` (outer corner of pixel `(0, 0)`) to spatial coordinates:
+/// - `x = transform[2] + col * transform[0] + row * transform[1]`
+/// - `y = transform[5] + col * transform[3] + row * transform[4]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialRef {
+    /// EPSG code when known (e.g. `32632`, `4326`).
+    pub epsg: Option<u16>,
+    /// 6-element affine transform `[a, b, c, d, e, f]` in GDAL/rasterio order.
+    pub transform: [f64; 6],
+}
+
 /// Along what a column changes. The planner chooses the layout of a reduction's state by it.
 #[derive(Clone, Debug)]
 pub enum Varies {
@@ -182,6 +195,14 @@ pub trait Source: Debug + Send + Sync {
     /// The most bytes that such a decoder needs beside the bytes of a block and the cells that the scan sends on. The
     /// planner sets them aside per instance.
     fn decoder_bytes(&self, wanted: &Wanted) -> u64;
+    /// Coordinate reference system and affine geotransform of the dataset's spatial grid, if known.
+    fn spatial_ref(&self) -> Option<SpatialRef> {
+        None
+    }
+    /// Natural spatial chunk shape to re-chunk onto when a window does not start on a tile corner.
+    fn preferred_chunk_shape(&self) -> Option<Vec<u64>> {
+        None
+    }
 }
 
 /// Turns the bytes of blocks into cells. One per instance of the scan, so it may reuse its buffers.
