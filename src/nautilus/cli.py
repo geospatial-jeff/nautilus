@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from nautilus import Dataset, Output, TelemetryConfig, Tier, __version__, explain, run
+from nautilus._native import init_logging
 from nautilus.cluster import healthcheck, run_daemon
 from nautilus.security.secret import SecretError
 
@@ -84,10 +85,18 @@ def _load_target(spec: str) -> list[Output]:
     )
 
 
+def _configure_logging(args: argparse.Namespace, *, default_level: str) -> None:
+    level = args.log_level
+    if level is None and not os.environ.get("NAUTILUS_LOG") and not os.environ.get("RUST_LOG"):
+        level = default_level
+    init_logging(level=level, format=args.log_format)
+
+
 def _cmd_worker(args: argparse.Namespace) -> int:
     if args.healthcheck:
         host, port = _parse_host_port(args.healthcheck, flag="--healthcheck")
         return 0 if healthcheck(host, port) else 1
+    _configure_logging(args, default_level="info")
     listen_host, listen_port = _parse_host_port(args.listen, flag="--listen")
     bind_host = args.bind if args.bind is not None else listen_host
     advertise_host = (
@@ -117,6 +126,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    _configure_logging(args, default_level="warn")
     outputs = _load_target(args.target)
     daemons = _parse_daemons(args.daemons)
     tier = _TIERS[args.tier]
@@ -153,10 +163,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_explain(args: argparse.Namespace) -> int:
+    _configure_logging(args, default_level="warn")
     outputs = _load_target(args.target)
     daemons = _parse_daemons(args.daemons)
     print(explain(outputs, threads=args.threads, memory=args.memory, daemons=daemons))
     return 0
+
+
+def _add_log_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--log-level",
+        default=None,
+        help="Stderr log level or filter (off/error/warn/info/debug/trace; env: NAUTILUS_LOG, RUST_LOG)",
+    )
+    parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default=None,
+        help="Stderr log format: text or json (env: NAUTILUS_LOG_FORMAT)",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -180,6 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--memory", default=None, help="Memory limit (e.g. 2GB)")
     p_worker.add_argument("--cache", default=None, help="Cache budget (e.g. 256MB or 0)")
     p_worker.add_argument("--healthcheck", default=None, help="Probe HOST:PORT and exit 0/1")
+    _add_log_args(p_worker)
     p_worker.set_defaults(func=_cmd_worker)
 
     p_run = sub.add_parser("run", help="Run a pipeline returned by module:function")
@@ -203,6 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="counters",
         help="Telemetry recording tier",
     )
+    _add_log_args(p_run)
     p_run.set_defaults(func=_cmd_run)
 
     p_exp = sub.add_parser("explain", help="Print the physical plan for module:function")
@@ -210,6 +237,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--threads", type=int, default=None, help="Compute threads")
     p_exp.add_argument("--memory", default=None, help="Memory limit (e.g. 2GB)")
     p_exp.add_argument("--daemons", default=None, help="Comma-separated HOST:PORT worker daemons")
+    _add_log_args(p_exp)
     p_exp.set_defaults(func=_cmd_explain)
 
     return parser

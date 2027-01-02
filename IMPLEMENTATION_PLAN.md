@@ -18,14 +18,12 @@ machine or across worker daemons, inside a hard memory limit with no Python on t
   `select`, `drop`, `rename`, `with_column`, `group_by`, `count_by`, `write_parquet`, `write_zarr`, `write_geotiff`,
   `collect`, `run`, `run_async`, `explain`, `plan`), structured `RunReport` telemetry, and stdlib `argparse` CLI
   (`worker`, `run`, `explain`, `version`) with `pyarrow` as the only runtime dependency.
-- **Verification (2027-01-01):** 308 Rust workspace tests, 400 Python tests (including runnable docs), 13
-  distributed benchmark jobs on EKS (`c7i-flex.large` pods, including live 4-pod AWS S3 direct worker-to-S3 Zarr,
-  multipart & single-PUT S3 Parquet, `ndvi-cog`, `provider-zones`, `high-fare-trips`, and 16-pod cgroup + sparse
-  mesh verification).
+- **Verification (2027-01-01):** 308 Rust workspace tests, 401 Python tests (including runnable docs and structured
+  CLI logging), all 4 GitHub Actions workflows green (`CI`, `wheels` on macOS/Linux x86-64/ARM64, `Docs`, `compose`),
+  and a 195-run 1→2→4→8→16 pod EKS scaling sweep across 16 dedicated `c7i-flex.large` nodes (13 workloads × 5 pod
+  counts × 3 rounds, zero diffs, zero S3 retries, verified cgroup `memory.max` detection and sparse peer mesh).
 
-**Immediate release gate before merging `moonshot-native` to `main`:**
-
-- Verify GitHub Actions (`ci.yml`, `wheels.yml`, `docs.yml`, and `compose.yml`) pass on Linux x86-64, ARM64, and macOS.
+**Ready to merge `moonshot-native` to `main`.**
 
 ---
 

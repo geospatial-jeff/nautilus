@@ -19,6 +19,6 @@ soon as its own bytes are there, while the rest of the request still arrives, so
 
 ## Distributed performance
 
-[`benchmarks/README.md`](https://github.com/geospatial-jeff/nautilus/blob/main/benchmarks/README.md) has the thirteen
-jobs on one to four pods of a Kubernetes cluster on AWS. Each pod has one CPU, and the input is in S3. It also says
+[`benchmarks/README.md`](https://github.com/geospatial-jeff/nautilus/blob/main/benchmarks/README.md) has the seventeen
+jobs on one to sixteen pods of a Kubernetes cluster on AWS. Each pod has one CPU, and the input is in S3. It also says
 how to run them and compare two runs with `benchmarks/compare.py`.

@@ -38,6 +38,8 @@ class Test:
     run: Callable[..., pa.Table | None]
     #: The first difference of what ``run`` wrote or returned from the expected result, or ``None``.
     difference: Callable[[pathlib.Path, pa.Table | None], str | None]
+    #: Name under ``expected/`` in S3 if different from the test name.
+    expected_key: str | None = None
 
 
 def collected(name: str, job: Callable[[], nt.Dataset], keys: list[str]) -> Test:

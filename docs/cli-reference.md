@@ -63,6 +63,8 @@ read by `worker` always, and by `run` and `explain` only for a run with daemons:
 | `NAUTILUS_ADVERTISE_HOST` | `worker` | the value of `--advertise`, if the option is not given |
 | `NAUTILUS_CLUSTER_SECRET` | all three | the secret that the two ends of every connection prove to each other: the secret itself, or `@/path/to/file` to read it from a file. At least 16 bytes, and the same on every machine. Without one a daemon listens only on the local machine |
 | `NAUTILUS_CLUSTER_TLS_CERT`, `NAUTILUS_CLUSTER_TLS_KEY`, `NAUTILUS_CLUSTER_TLS_CA` | all three | paths of PEM files: the certificate of this process, its key, and the authority that signed the certificates of all processes. With them every connection is encrypted and both ends show a certificate. Set all three or none, and the same choice on every machine |
+| `NAUTILUS_LOG` (fallback `RUST_LOG`) | all three | stderr log level (`off`, `error`, `warn`, `info`, `debug`, `trace`) or filter directive; `worker` defaults to `info`, `run` and `explain` default to `warn` |
+| `NAUTILUS_LOG_FORMAT` | all three | stderr log format: `text` (default) or `json` (structured NDJSON for log collectors) |
 
 ## Commands
 
@@ -84,6 +86,8 @@ nautilus run TARGET [options]
 | `--threads` | one per core | threads that compute in this process |
 | `--memory` | half of the machine's (or Linux container's cgroup) memory | limit on the whole of this process, in bytes or as `2GB`; a plan that cannot stay inside it is refused before any data is read |
 | `--daemons` | none | `host:port,...` of [worker daemons](#worker-daemons); the run is divided among them and this process (for `s3://` Zarr outputs every worker writes its own chunks directly to S3 and this process commits metadata; local, Parquet, and GeoTIFF outputs are written by this process) |
+| `--log-level` | `$NAUTILUS_LOG`, `$RUST_LOG`, or `warn` | stderr log level (`off` / `error` / `warn` / `info` / `debug` / `trace`) or filter directive |
+| `--log-format` | `$NAUTILUS_LOG_FORMAT` or `text` | stderr log format: `text` or `json` |
 
 Example: `uv run nautilus run jobs:totals --show json --save report.json`
 With limits: `uv run nautilus run jobs:write --threads 4 --memory 2GB`
@@ -131,6 +135,8 @@ nautilus worker [options]
 | `--threads` | one per core | threads that compute in this process, in every run that it takes part in |
 | `--memory` | half of the machine's (or Linux container's cgroup) memory | limit on the whole of this process, in bytes or as `2GB`; a run whose part here cannot stay inside it is refused before any data is read |
 | `--cache` | an eighth of the memory limit | how much of `--memory` keeps what was read from distant stores, mostly for later runs; `0` keeps nothing |
+| `--log-level` | `$NAUTILUS_LOG`, `$RUST_LOG`, or `info` | stderr log level (`off` / `error` / `warn` / `info` / `debug` / `trace`) or filter directive |
+| `--log-format` | `$NAUTILUS_LOG_FORMAT` or `text` | stderr log format: `text` or `json` |
 
 A daemon refuses to listen beyond the local machine without `NAUTILUS_CLUSTER_SECRET`. Daemons that only this machine is
 to reach need no secret: keep `127.0.0.1` as the host of `--listen`, `--advertise`, and `--bind`.

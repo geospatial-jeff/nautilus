@@ -16,4 +16,8 @@ TESTS = {
     "provider-zones": "queries",
     "high-fare-trips": "queries",
     "ndvi-cog": "rasters",
+    "trips-od-matrix": "scale",
+    "clickbench-regions": "scale",
+    "temperature-extremes-s3": "scale",
+    "satellite-s3": "scale",
 }

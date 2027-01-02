@@ -1,6 +1,6 @@
 # Benchmarks
 
-Thirteen jobs on real data, each run on one to four pods of a Kubernetes cluster with one CPU each. They show how close a run
+Seventeen jobs on real data, run on one to sixteen pods of a Kubernetes cluster with one CPU each. They show how close a run
 on N pods comes to taking an Nth of the time on one. Every result is compared with an expected one that pyarrow, numpy or
 rasterio computed, and never nautilus.
 
@@ -22,6 +22,10 @@ keep what they have read, up to `--cache` in `pods.yaml`, so the later runs of a
 | `provider-zones` | Per `(provider, pickup zone)` across Q1: trips, mean & sample std of net fare, any fare > \$100, filtered to ≥ 1,000 trips (hash-table composite string+int64 `group_by`, S3 glob, post-agg `filter`/`select`) | 3 Parquet files of NYC FHVHV 2024 (~60M rows) |
 | `high-fare-trips` | Ungrouped filter & projection of Jan–Feb trips over \$250 with `when`/`sqrt`/`between` and pass-through strings & timestamps, written to Parquet (multi-path list, streaming `Scan -> Encode`) | 2 Parquet files of NYC FHVHV 2024 (~40M rows) |
 | `ndvi-cog` | Non-block-aligned Sentinel-2 window written in one scan as both a Cloud-Optimized GeoTIFF (`write_geotiff`) and a sharded Zarr v3 group (`shard_shape=[2048, 2048]`) with preserved CRS, affine transform, and 1-D pixel-center coordinates | 26 Sentinel-2 GeoTIFFs (red & nir), 4.4 GB |
+| `trips-od-matrix` | Full-year per `(provider, pickup zone, dropoff zone)` hash-table `group_by` (~73k composite keys) with Welford `std`, `any`, and post-agg `filter`/`select` | 12 Parquet files of NYC FHVHV 2024 (239M rows, 5.8 GB) |
+| `clickbench-regions` | All 100 ClickBench files: composite `(RegionID, OS, IsMobile)` hash-table `group_by` with `std`, `max`, `any`, and `HAVING` (100-file S3 footer cache + star relay) | 100 ClickBench Parquet files (100M rows, 14.7 GB) |
+| `temperature-extremes-s3` | Same 1.5B-value ERA5 grid as `temperature-extremes`, written directly from all workers to `s3://` Zarr v3 | ERA5 Zarr v3 array (1.5B values) |
+| `satellite-s3` | Full 10,980×10,980 Sentinel-2 tile (`window=None`, 1.57B pixels) monthly max NDVI written directly from all workers to `s3://` Zarr v3 | 26 Sentinel-2 GeoTIFFs (red & nir), 4.4 GB |
 
 A new test belongs here if it runs a part of the engine that none of these does. What a verb means is tested in `tests/`.
 
@@ -58,22 +62,30 @@ went to is in `per_process`. A result that differs, or a run that fails, makes t
 
 `compare.py BEFORE AFTER` puts two such files side by side and marks the differences that are larger than the noise.
 
-## Times on EKS
+## Times on EKS (1–16 pods)
 
-Seconds, the median of three runs, with the time on one pod divided by it in brackets. Measured on 2026-12-31 on
-the cluster of `infra/eks/`: `c7i-flex.large` nodes (2 vCPUs, 4 GiB, x86) in one zone of us-east-2, every pod on a
-node of its own, and the bucket in that region. Every result was the expected one.
+Seconds, the median of three runs, with the speedup over 1 pod (`T_1 / T_N`) in parentheses. Measured on 2027-01-01 on
+the cluster of `infra/eks/`: 16 dedicated `c7i-flex.large` nodes (2 vCPUs, 4 GiB, x86) in one zone of `us-east-2`,
+every pod (`1 CPU`, `2 GiB`, `--memory 1500MB`, `--data-port 9001`) on a node of its own, reading from the bucket in
+that region. All 195 runs passed with zero correctness differences and zero S3 retries.
 
-What the daemons keep saves requests and not time here: when `satellite-images` is repeated on the same four pods, the
-three daemons read nothing from the bucket, and the run takes as long as before.
+| Test | 1 pod | 2 pods | 4 pods | 8 pods | 16 pods | 16-pod eff. |
+|---|---|---|---|---|---|---|
+| `trips-od-matrix` | 57.19 | 28.70 (2.0×) | 13.92 (4.1×) | 7.17 (8.0×) | 4.08 (14.0×) | 87.6% |
+| `monthly-means` | 18.04 | 9.27 (1.9×) | 4.64 (3.9×) | 2.61 (6.9×) | 1.52 (11.9×) | 74.2% |
+| `airport-pickups` | 8.31 | 4.34 (1.9×) | 2.29 (3.6×) | 1.22 (6.8×) | 0.72 (11.5×) | 72.0% |
+| `zone-revenue` | 8.96 | 4.58 (2.0×) | 2.43 (3.7×) | 1.32 (6.8×) | 0.78 (11.5×) | 71.6% |
+| `zonal-temperature` | 16.65 | 8.36 (2.0×) | 4.51 (3.7×) | 2.51 (6.6×) | 1.51 (11.0×) | 68.8% |
+| `clickbench-regions` | 9.09 | 4.74 (1.9×) | 2.46 (3.7×) | 1.40 (6.5×) | 0.92 (9.9×) | 61.7% |
+| `satellite-s3` | 38.50 | 19.87 (1.9×) | 10.04 (3.8×) | 5.63 (6.8×) | 3.97 (9.7×) | 60.7% |
+| `temperature-extremes` | 21.64 | 11.25 (1.9×) | 5.85 (3.7×) | 3.42 (6.3×) | 2.25 (9.6×) | 60.1% |
+| `temperature-extremes-s3` | 22.02 | 11.28 (2.0×) | 6.19 (3.6×) | 3.71 (5.9×) | 2.58 (8.5×) | 53.4% |
+| `satellite-images` | 8.82 | 5.01 (1.8×) | 2.78 (3.2×) | 1.81 (4.9×) | 1.31 (6.7×) | 42.1% |
+| `high-fare-trips` | 2.08 | 1.23 (1.7×) | 0.70 (3.0×) | 0.48 (4.3×) | 0.37 (5.6×) | 35.2% |
+| `ndvi-cog` | 3.00 | 1.85 (1.6×) | 1.36 (2.2×) | 1.12 (2.7×) | 1.03 (2.9×) | 18.2% |
+| `network-traffic` | 2.78 | 1.81 (1.5×) | 1.83 (1.5×) | 2.45 (1.1×) | 4.31 (0.6×) | 4.0% |
 
-| Test | 1 pod | 2 pods | 3 pods | 4 pods |
-|---|---|---|---|---|
-| `zone-revenue` | 9.07 | 4.67 (1.94) | 3.10 (2.92) | 2.35 (3.85) |
-| `trip-minutes` | 5.94 | 3.18 (1.87) | 2.24 (2.65) | 1.70 (3.49) |
-| `airport-pickups` | 8.64 | 4.27 (2.02) | 2.94 (2.94) | 2.25 (3.84) |
-| `congestion-surcharge` | 5.28 | 2.87 (1.84) | 1.99 (2.66) | 1.61 (3.27) |
-| `network-traffic` | 2.82 | 1.74 (1.62) | 1.52 (1.86) | 1.53 (1.84) |
-| `zonal-temperature` | 16.09 | 8.73 (1.84) | 5.84 (2.75) | 4.56 (3.53) |
-| `temperature-extremes` | 21.66 | 11.19 (1.94) | 7.69 (2.82) | 5.96 (3.64) |
-| `monthly-means` | 17.44 | 9.21 (1.89) | 5.97 (2.92) | 4.67 (3.74) |
+Note on `network-traffic`: `IPNetworkID` spans 4,194,304 slots in a dense `Range` array (~138 MB per worker), so at 16
+pods 15 workers ship 2.08 GB of mostly empty slots into the calling process's single merger thread (3.18 s of wall time
+spent waiting on peer transfer vs. 141 MB of S3 input read). Sparse wire serialization or routing sparse wide-span keys
+to `HashFold` is the clear next optimization exposed by this sweep.

@@ -144,8 +144,11 @@ What has to be in place:
   `--data-port` allows firewalls and Kubernetes `NetworkPolicy` rules to open a single fixed peer port. A name in the
   roster or in `--advertise` is looked up every time a process tries to connect, in every run. An address is not looked
   up. Nothing dials the calling process.
-- **Graceful shutdown.** `nautilus worker` handles `SIGTERM` the same as `SIGINT`: it notifies any active run, flushes
-  final telemetry figures, and exits with status `0`.
+- **Graceful shutdown and structured logs.** `nautilus worker` handles `SIGTERM` the same as `SIGINT`: it notifies any
+  active run, flushes final telemetry figures, and exits with status `0`. Lifecycle logs (startup, run start/finish,
+  refusals, object-store throttling/retries, and shutdown) are written to `stderr` (`info` by default on `worker`,
+  `warn` on `run`); set `NAUTILUS_LOG_FORMAT=json` (or `--log-format json`) for structured JSON logs in Kubernetes log
+  collectors.
 - **Threads and memory belong to a process.** `--threads` and `--memory` of `run` are those of the calling process, and
   each daemon has the ones that `nautilus worker` was given. A daemon whose limit is too small for its share refuses
   the run, with the list of what it needs.

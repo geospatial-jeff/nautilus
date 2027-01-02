@@ -122,3 +122,49 @@ def test_worker_starts_and_passes_healthcheck() -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+    assert proc.stderr is not None
+    err = proc.stderr.read()
+    assert "worker daemon started" in err
+    assert "worker daemon stopped" in err
+
+
+def test_worker_json_logs_on_stderr(tmp_path: pathlib.Path) -> None:
+    data = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"k": [1, 1, 2, 2], "v": [10.0, 20.0, 30.0, 40.0]}), data)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "nautilus",
+            "worker",
+            "--listen",
+            "127.0.0.1:0",
+            "--bind",
+            "127.0.0.1",
+            "--advertise",
+            "127.0.0.1",
+            "--log-format",
+            "json",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line.startswith("listening on 127.0.0.1:"), line
+        host, _, port_str = line.split()[-1].rpartition(":")
+        nt.read_parquet(data).group_by("k").agg(s=nt.col("v").sum()).collect(
+            threads=1, daemons=[(host, int(port_str))]
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert proc.stderr is not None
+    records = [json.loads(raw) for raw in proc.stderr.read().splitlines() if raw.strip()]
+    messages = [rec["fields"]["message"] for rec in records]
+    assert "worker daemon started" in messages
+    assert "run prepared" in messages
+    assert "run finished" in messages
+    assert "worker daemon stopped" in messages

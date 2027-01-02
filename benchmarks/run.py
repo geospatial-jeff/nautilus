@@ -36,9 +36,9 @@ class Cluster:
         done = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, text=True, check=True)
         return done.stdout
 
-    def set_up(self, image: str) -> None:
-        """Makes the namespace, the secret and the pods as far as they are missing, and waits until all pods are ready
-        with this image."""
+    def set_up(self, image: str, daemons: int = DAEMONS) -> None:
+        """Makes the namespace, the secret and the pods as far as they are missing, scales the daemon StatefulSet to
+        ``daemons`` replicas, and waits until all pods are ready with this image."""
         make = ("create", "--dry-run=client", "--output=yaml")
         self.kubectl("apply", "-f-", stdin=self.kubectl(*make, "namespace", self._namespace))
         if not self.kubectl("get", "secret", SECRET, "--ignore-not-found"):
@@ -46,9 +46,11 @@ class Cluster:
             key = "--from-file=secret=/dev/stdin"
             self.kubectl("create", "secret", "generic", SECRET, key, stdin=secrets.token_hex(32))
         pods = (pathlib.Path(__file__).parent / "pods.yaml").read_text()
-        self.kubectl("apply", "-f-", stdin=pods.replace(f"image: {IMAGE}", f"image: {image}"))
+        pods = pods.replace(f"image: {IMAGE}", f"image: {image}")
+        pods = pods.replace(f"  replicas: {DAEMONS}\n", f"  replicas: {daemons}\n", 1)
+        self.kubectl("apply", "-f-", stdin=pods)
         for name in ("statefulset/daemon", CALLER):
-            self.kubectl("rollout", "status", name, "--timeout=300s")
+            self.kubectl("rollout", "status", name, "--timeout=600s")
 
     def jobs(self, *arguments: str) -> str:
         """What ``python -m jobs`` prints in the calling pod."""
@@ -67,18 +69,20 @@ def main() -> None:
     add("--image", required=True, help="what `Dockerfile` builds, where the nodes can pull it")
     add("--store", required=True, help="a bucket, or a folder in one, that the pods may write to")
     add("--tests", nargs="+", choices=TESTS, default=list(TESTS), metavar="TEST")
-    add("--pods", nargs="+", type=int, choices=range(1, DAEMONS + 2), default=[1, 2, 3, 4])
+    add("--pods", nargs="+", type=int, default=[1, 2, 3, 4])
     add("--runs", type=int, default=3, help="of each test on each number of pods")
     add("--context", help="of kubectl; without it the current one")
     add("--namespace", default="nautilus-tests")
     parsed = parser.parse_args()
+    if any(p < 1 for p in parsed.pods):
+        parser.error("--pods values must be >= 1")
 
     cluster = Cluster(parsed.context, parsed.namespace, parsed.store)
     runs: dict[tuple[str, int], list[dict[str, Any]]] = {
         (test, pods): [] for test in parsed.tests for pods in parsed.pods
     }
     failed = False
-    cluster.set_up(parsed.image)
+    cluster.set_up(parsed.image, daemons=max(max(parsed.pods) - 1, DAEMONS))
     cluster.jobs("prepare", *parsed.tests)
     for _ in range(parsed.runs):
         for (test, pods), results in runs.items():

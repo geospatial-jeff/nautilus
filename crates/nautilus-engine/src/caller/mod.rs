@@ -100,9 +100,25 @@ pub fn run_on(
     }
     let limits = options.limits()?;
     registry.begin(limits)?;
+    let started = Instant::now();
+    tracing::info!(
+        daemons = cluster.daemons.len(),
+        threads = limits.threads,
+        memory_mb = limits.memory / 1_000_000,
+        "starting distributed run"
+    );
     let mut cancel = Asked { cancel, is_asked: false };
     let kept = Arc::new(Kept::new(options.cache_bytes(limits)));
     let result = run_with_daemons(document, constants, limits, &kept, cluster, registry, &mut cancel);
+    let wall_ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(_) => {
+            tracing::info!(daemons = cluster.daemons.len(), wall_ms, status = "completed", "distributed run finished")
+        }
+        Err(error) => {
+            tracing::error!(daemons = cluster.daemons.len(), wall_ms, status = "failed", error = %error, "distributed run failed")
+        }
+    }
     // Said already if the run came as far as its connections being in use.
     registry.finish(result.as_ref().err());
     result

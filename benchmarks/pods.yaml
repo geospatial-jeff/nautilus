@@ -76,10 +76,12 @@ spec:
           # On four pods the daemons together can keep in 500MB each what `satellite-images` reads.
           args:
             ["worker", "--listen", "0.0.0.0:9000", "--advertise", "$(POD_IP)", "--bind", "0.0.0.0",
-             "--threads", "$(THREADS)", "--memory", "$(MEMORY)", "--cache", "500MB"]
+             "--data-port", "9001", "--threads", "$(THREADS)", "--memory", "$(MEMORY)", "--cache", "500MB"]
           ports:
             - name: control
               containerPort: 9000
+            - name: peer-data
+              containerPort: 9001
           envFrom:
             - configMapRef:
                 name: limits

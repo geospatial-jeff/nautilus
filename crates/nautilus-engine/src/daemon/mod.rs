@@ -70,7 +70,14 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
     let Daemon { listen: (host, port), bind, data_port, advertise, options, security, on_bound } = daemon;
     must_have_secret(&host, &security)?;
     must_have_secret(&bind, &security)?;
+    let auth = match (security.tls.is_some(), security.secret.is_some()) {
+        (true, true) => "mtls+secret",
+        (true, false) => "mtls",
+        (false, true) => "secret",
+        (false, false) => "none",
+    };
     let limits = options.limits()?;
+    let cache_bytes = options.cache_bytes(limits);
     let net = Arc::new(Net::new(security)?);
     let callers = net.listen(&host, port)?;
     let data = net.listen(&bind, data_port)?;
@@ -79,7 +86,7 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         data,
         advertise,
         limits,
-        kept: Arc::new(Kept::new(options.cache_bytes(limits))),
+        kept: Arc::new(Kept::new(cache_bytes)),
         stopping: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         watches: Mutex::default(),
@@ -89,6 +96,17 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         let shared = shared.clone();
         Builder::new().name("nautilus-watchdog".into()).spawn(move || watchdog(&shared, &end_the_process))?
     };
+    tracing::info!(
+        version = crate::protocol::VERSION,
+        listen = %format!("{host}:{}", callers.port()),
+        advertise = %shared.advertise,
+        data_port = shared.data.port(),
+        threads = limits.threads,
+        memory_mb = limits.memory / 1_000_000,
+        cache_mb = cache_bytes / 1_000_000,
+        auth,
+        "worker daemon started"
+    );
     if let Some(on_bound) = on_bound {
         on_bound(callers.port());
     }
@@ -96,6 +114,7 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
     let mut jobs: Vec<JoinHandle<()>> = vec![];
     let outcome = loop {
         if stop() {
+            tracing::info!(active_jobs = jobs.len(), "shutdown signal received; draining worker daemon");
             break Ok(());
         }
         jobs.retain(|job| !job.is_finished());
@@ -117,7 +136,10 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
                     lock(&shared.watches).push(watch);
                 }
             }
-            Err(error) => break Err(error),
+            Err(error) => {
+                tracing::error!(error = %error, "control listener accept failed");
+                break Err(error);
+            }
         }
     };
     shared.stopping.store(true, SeqCst);
@@ -129,6 +151,7 @@ pub fn serve(daemon: Daemon, stop: &mut dyn FnMut() -> bool) -> Result<()> {
     shared.is_over.store(true, SeqCst);
     watchdog.thread().unpark();
     let _ = watchdog.join();
+    tracing::info!("worker daemon stopped");
     outcome
 }
 

@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
@@ -48,7 +48,57 @@ pyo3::create_exception!(
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Raster, RecorderRegistry, WorkerCrashed, explain, healthcheck, raster, run, serve};
+    use super::{Raster, RecorderRegistry, WorkerCrashed, explain, healthcheck, init_logging, raster, run, serve};
+}
+
+static LOGGING_INIT: OnceLock<()> = OnceLock::new();
+
+/// Initializes structured stderr logging once per process.
+///
+/// Filter precedence: explicit `level` -> `NAUTILUS_LOG` -> `RUST_LOG` -> `"warn"`.
+/// Format precedence: explicit `format` -> `NAUTILUS_LOG_FORMAT` -> `"text"` (`"text"` or `"json"`).
+#[pyfunction]
+#[pyo3(signature = (level = None, format = None))]
+fn init_logging(level: Option<&str>, format: Option<&str>) -> PyResult<()> {
+    use tracing_subscriber::EnvFilter;
+
+    let raw_filter = level
+        .map(str::to_owned)
+        .or_else(|| std::env::var("NAUTILUS_LOG").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("RUST_LOG").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "warn".to_string());
+
+    let expanded = match raw_filter.to_ascii_lowercase().as_str() {
+        "off" => "off".to_string(),
+        lvl @ ("error" | "warn" | "info" | "debug" | "trace") => {
+            format!("nautilus_engine={lvl},nautilus_store={lvl},nautilus_net={lvl},nautilus_runtime={lvl},warn")
+        }
+        _ => raw_filter,
+    };
+    let filter = EnvFilter::try_new(&expanded)
+        .map_err(|err| PyValueError::new_err(format!("invalid log filter {expanded:?}: {err}")))?;
+
+    let raw_format = format
+        .map(str::to_owned)
+        .or_else(|| std::env::var("NAUTILUS_LOG_FORMAT").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "text".to_string());
+    let json = match raw_format.to_ascii_lowercase().as_str() {
+        "text" => false,
+        "json" => true,
+        other => {
+            return Err(PyValueError::new_err(format!("log format: expected 'text' or 'json', got {other:?}")));
+        }
+    };
+
+    LOGGING_INIT.get_or_init(|| {
+        let builder = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_target(true);
+        let _ = if json { builder.json().try_init() } else { builder.compact().try_init() };
+    });
+    Ok(())
 }
 
 /// Runs a plan and returns when its outputs are complete, with the table of each output that is collected.

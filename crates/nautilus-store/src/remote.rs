@@ -121,19 +121,31 @@ impl AdaptiveSlots {
     }
 
     pub(crate) fn on_throttle(&self, debounce: Duration, cooldown: Duration, recorder: Option<&StoreRecorder>) {
-        let new_limit = {
+        let (cut, new_limit) = {
             let mut state = lock(&self.state);
             let now = Instant::now();
             let should_cut = state.last_throttle.is_none_or(|last| now.duration_since(last) >= debounce);
-            if should_cut {
+            let cut = if should_cut {
+                let old_limit = state.limit;
                 state.limit = (state.limit / 2).max(1);
                 state.last_throttle = Some(now);
-            }
+                Some((old_limit, state.limit))
+            } else {
+                None
+            };
             state.success_streak = 0;
             let until = now + cooldown;
             state.cooldown_until = Some(state.cooldown_until.map_or(until, |prev| prev.max(until)));
-            state.limit
+            (cut, state.limit)
         };
+        if let Some((old_limit, limit)) = cut {
+            tracing::warn!(
+                old_limit,
+                new_limit = limit,
+                cooldown_ms = cooldown.as_millis() as u64,
+                "throttled by object store; backing off concurrency"
+            );
+        }
         if let Some(rec) = recorder {
             rec.capacity.set(new_limit as u64);
         }
@@ -564,7 +576,16 @@ impl Attempts<'_> {
         // Between half of the wait and all of it, so that requests that failed together do not come back together.
         // Every `RandomState` has other keys.
         let random = RandomState::new().hash_one(self.made) as u32 as f64 / u32::MAX as f64;
-        sleep(self.wait.mul_f64(0.5 + random / 2.)).await;
+        let delay = self.wait.mul_f64(0.5 + random / 2.);
+        tracing::warn!(
+            object,
+            attempt = self.made + 1,
+            max_attempts = max,
+            wait_ms = delay.as_millis() as u64,
+            reason = %failure.message,
+            "retrying store request"
+        );
+        sleep(delay).await;
         self.wait *= 2;
         if let Some(recorder) = &self.remote.recorder {
             recorder.repeated.add(1);

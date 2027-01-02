@@ -108,8 +108,8 @@ There are no joins, no sorts and no Python functions on the data path. A plan th
 data is read, and `nt.explain(outputs)` shows what the engine would do with one that can. The
 [DSL reference](docs/dsl-reference.md) has every verb and its rules.
 
-[`benchmarks/`](benchmarks/README.md) has thirteen jobs that run on one to four pods of a Kubernetes cluster, with their
-times, and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) records what is built and what is deferred.
+[`benchmarks/`](benchmarks/README.md) has seventeen jobs that run on one to sixteen pods of a Kubernetes cluster, with
+their times, and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) records what is built and what is deferred.
 [`DESIGN.md`](DESIGN.md) says why the engine is built the way it is. The earlier engine, written in Python, is on the
 branch `main`, and the published documentation describes that one until this branch is merged.
 

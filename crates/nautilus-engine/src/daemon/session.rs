@@ -81,6 +81,7 @@ pub(super) fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
     let Ok(Message::Job(job)) = Message::of(&control, caller.peer()) else { return };
     // Another caller may have brought its job since the hello.
     let Some(slot) = Slot::take(&shared.busy) else {
+        tracing::warn!(run_id = %job.run, peer = %caller.peer(), "rejected run: daemon busy");
         let _ = caller.send(&Message::refuse(&busy()).control());
         return;
     };
@@ -92,15 +93,26 @@ pub(super) fn converse(shared: &Shared, caller: Connection, watch: &Watch) {
         Ok(prepared) => prepared,
         Err(halt) => {
             slot.free();
-            if let Halt::Refuse(error) = halt {
-                // A caller that has gone meanwhile needs no answer.
-                let _ = caller.send(&Message::refuse(&error).control());
-                // It may be sending the deal now. Wait briefly for the caller to close rather than indefinitely.
-                let deadline = Instant::now() + SHUTDOWN_PATIENCE;
-                while let Some(left) = deadline.checked_duration_since(Instant::now())
-                    && !left.is_zero()
-                    && next(shared, caller, Some(left)).is_some()
-                {}
+            match halt {
+                Halt::Refuse(error) => {
+                    tracing::warn!(
+                        run_id = %job.run,
+                        worker = %job.names.get(job.process).map(String::as_str).unwrap_or("worker"),
+                        error = %error,
+                        "refused run during preparation"
+                    );
+                    // A caller that has gone meanwhile needs no answer.
+                    let _ = caller.send(&Message::refuse(&error).control());
+                    // It may be sending the deal now. Wait briefly for the caller to close rather than indefinitely.
+                    let deadline = Instant::now() + SHUTDOWN_PATIENCE;
+                    while let Some(left) = deadline.checked_duration_since(Instant::now())
+                        && !left.is_zero()
+                        && next(shared, caller, Some(left)).is_some()
+                    {}
+                }
+                Halt::Gone => {
+                    tracing::warn!(run_id = %job.run, peer = %caller.peer(), "caller disconnected during preparation");
+                }
             }
             return;
         }
@@ -128,6 +140,12 @@ fn busy() -> Error {
 /// is then closed by whoever drops it.
 fn welcome(shared: &Shared, caller: &Connection, version: &str) -> bool {
     if version != VERSION {
+        tracing::warn!(
+            peer = %caller.peer(),
+            daemon_version = VERSION,
+            caller_version = version,
+            "rejected caller: version mismatch"
+        );
         let error = Error::invalid(format!(
             "this daemon runs nautilus {VERSION}, and the calling process {version}: all processes of a run must have \
              the same version"
@@ -137,6 +155,7 @@ fn welcome(shared: &Shared, caller: &Connection, version: &str) -> bool {
     }
     // Only looked at: the caller learns before it plans that there is no place for its run now.
     if shared.busy.load(SeqCst) {
+        tracing::warn!(peer = %caller.peer(), "rejected caller hello: daemon busy");
         let _ = caller.send(&Message::refuse(&busy()).control());
         return false;
     }
@@ -205,16 +224,28 @@ fn prepare(
     };
     let registry = RecorderRegistry::new(tier, job.events);
     registry.begin(shared.limits)?;
+    let plan_began = Instant::now();
     let (prepared, needed_peers) = plan_part(shared, job, constants, registry, connections, watch)?;
+    let plan_ms = plan_began.elapsed().as_millis() as u64;
     let began = Instant::now();
     let caller = connections.get(0)?;
     for (process, connection) in connect(shared, job, &needed_peers, &mut || interrupted(shared, caller, watch))? {
         connections.add(process, connection);
     }
-    prepared.registry.waited_for_others(began.elapsed());
+    let connect_elapsed = began.elapsed();
+    prepared.registry.waited_for_others(connect_elapsed);
     prepared.registry.event(Tier::Counters, "run.connected", || {
-        vec![("connections", needed_peers.len().into()), ("micros", (began.elapsed().as_micros() as u64).into())]
+        vec![("connections", needed_peers.len().into()), ("micros", (connect_elapsed.as_micros() as u64).into())]
     });
+    tracing::info!(
+        run_id = %job.run,
+        worker = %job.names[job.process],
+        processes = job.names.len(),
+        peer_connections = needed_peers.len(),
+        plan_ms,
+        connect_ms = connect_elapsed.as_millis() as u64,
+        "run prepared"
+    );
     Ok(prepared)
 }
 
@@ -284,7 +315,9 @@ fn run_part(shared: &Shared, started: Started<'_>, watch: &Watch) {
     let Prepared { mut graph, room, cache_links: _cache_links, registry } = prepared;
     // The run must get on from here, or end.
     watch.watched();
+    let run_id = job.run.clone();
     let name = job.names[job.process].clone();
+    let run_started = Instant::now();
     let others = connections.others().len();
     let links = Links::start(
         &shared.net,
@@ -327,7 +360,47 @@ fn run_part(shared: &Shared, started: Started<'_>, watch: &Watch) {
     }
     // How the run ended is also in the registry, from which the last figures are taken. The heartbeats have ended,
     // so these figures are the last that the caller gets.
-    let last = Message::Finished { figures: Figures::of(&registry.snapshot(), &name) };
+    let figures = Figures::of(&registry.snapshot(), &name);
+    let (mut rows_in, mut bytes_read, mut peak_rss) = (0u64, 0u64, 0u64);
+    for row in &figures.instances {
+        for (metric, _, val) in &row.counters {
+            if metric == "operator.rows_in" && row.operator_id == "scan" {
+                rows_in = rows_in.saturating_add(*val);
+            } else if metric == "io.bytes_read" {
+                bytes_read = bytes_read.saturating_add(*val);
+            }
+        }
+        for (metric, _, levels) in &row.gauges {
+            if metric == "memory.resident_bytes" {
+                peak_rss = peak_rss.max(levels[2]);
+            }
+        }
+    }
+    let wall_ms = run_started.elapsed().as_millis() as u64;
+    match &ended {
+        Ok(_) => tracing::info!(
+            run_id = %run_id,
+            worker = %name,
+            status = "completed",
+            wall_ms,
+            rows_in,
+            bytes_read,
+            peak_rss_mb = peak_rss / 1_000_000,
+            "run finished"
+        ),
+        Err(error) => tracing::error!(
+            run_id = %run_id,
+            worker = %name,
+            status = "failed",
+            wall_ms,
+            rows_in,
+            bytes_read,
+            peak_rss_mb = peak_rss / 1_000_000,
+            error = %error,
+            "run failed"
+        ),
+    }
+    let last = Message::Finished { figures };
     slot.free();
     let _ = links.control(0, last.control());
     watch.look();

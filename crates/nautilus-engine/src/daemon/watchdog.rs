@@ -147,6 +147,7 @@ pub(super) fn watchdog(shared: &Shared, wedged: &dyn Fn()) {
 /// every later caller.
 pub(super) fn end_the_process() {
     let grace = ABORT_GRACE.as_secs();
+    tracing::error!(grace_secs = grace, "worker job did not end within abort grace; exiting process");
     eprintln!("nautilus worker: a job did not end within {grace}s of being told to stop; the process ends");
     std::process::exit(1);
 }

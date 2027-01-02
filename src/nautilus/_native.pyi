@@ -176,3 +176,11 @@ def healthcheck(host: str, port: int, timeout: float = 2.0) -> bool:
     """Whether something accepts connections at this address, which a daemon does while it serves. Waits ``timeout``
     seconds at most and needs no secret. ``ValueError`` for a ``timeout`` that is negative or no number.
     """
+
+def init_logging(level: str | None = None, format: str | None = None) -> None:
+    """Initialize structured stderr logging once per process.
+
+    ``level`` is a log level (``off``, ``error``, ``warn``, ``info``, ``debug``, ``trace``) or a full
+    ``tracing_subscriber`` filter directive; falls back to ``NAUTILUS_LOG``, ``RUST_LOG``, or ``warn``.
+    ``format`` is ``text`` or ``json``; falls back to ``NAUTILUS_LOG_FORMAT`` or ``text``.
+    """
