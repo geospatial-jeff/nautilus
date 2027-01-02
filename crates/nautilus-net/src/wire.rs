@@ -404,6 +404,7 @@ impl Body {
             Body::State(state, keys) => {
                 state.columns.iter().map(|column| column.bytes()).sum::<u64>()
                     + keys.as_ref().map_or(0, |b| b.len() as u64)
+                    + state.slots.as_ref().map_or(0, |s| (s.len() * size_of::<u32>()) as u64)
             }
             Body::Files(files) => files.iter().map(|file| file.len() as u64).sum(),
         }
@@ -482,6 +483,13 @@ impl Frame {
                         None
                     }
                 };
+                match &state.slots {
+                    Some(slots) => {
+                        head.u8(1);
+                        head.len(slots.len());
+                    }
+                    None => head.u8(0),
+                }
                 Body::State(state, keys_bytes)
             }
             Payload::NoState { group } => {
@@ -529,6 +537,11 @@ impl Frame {
                 if let Some(keys) = keys {
                     parts.push(&keys[..]);
                 }
+                if let Some(slots) = &state.slots {
+                    // SAFETY: u32 has no padding and target platforms are little-endian (matching Values::as_bytes).
+                    let bytes = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), size_of_val(&slots[..])) };
+                    parts.push(bytes);
+                }
             }
             Body::Files(files) => parts.extend(files.iter().map(|file| &file[..])),
         }
@@ -550,12 +563,13 @@ pub(crate) struct Arriving {
 
 /// What the head of a payload says about its body.
 enum What {
-    /// The type and the number of cells of every column, plus optional Arrow stream length of hash keys.
+    /// The type and the number of cells of every column, plus optional Arrow stream length of hash keys and sparse slot count.
     State {
         group: u32,
         block: Option<BlockId>,
         columns: Vec<(ValueType, usize)>,
         keys_len: Option<u64>,
+        slots_len: Option<usize>,
     },
     NoState {
         group: u32,
@@ -606,7 +620,16 @@ impl Arriving {
                     }
                     code => return Err(Error::internal(format!("invalid state keys flag {code}"))),
                 };
-                What::State { group, block: (has_block != 0).then_some(block), columns, keys_len }
+                let slots_len = match head.u8()? {
+                    0 => None,
+                    1 => {
+                        let count = head.len()?;
+                        add((count as u64).checked_mul(size_of::<u32>() as u64));
+                        Some(count)
+                    }
+                    code => return Err(Error::internal(format!("invalid state slots flag {code}"))),
+                };
+                What::State { group, block: (has_block != 0).then_some(block), columns, keys_len, slots_len }
             }
             NO_STATE => What::NoState { group: head.u32()? },
             FILES => {
@@ -638,7 +661,7 @@ impl Arriving {
     /// their only copy on this side.
     pub(crate) async fn read<R: AsyncRead + Unpin>(self, reader: &mut R, body: u64) -> io::Result<Arrived> {
         let body = match self.what {
-            What::State { group, block, columns, keys_len } => {
+            What::State { group, block, columns, keys_len, slots_len } => {
                 let mut cells = Vec::with_capacity(columns.len());
                 for (value_type, len) in columns {
                     let mut column = Values::zeros(value_type, len);
@@ -649,7 +672,19 @@ impl Arriving {
                     Some(len) => Some(read_bytes(reader, len).await?),
                     None => None,
                 };
-                Unchecked::State(State { group, block, columns: cells, keys: None, lease: Lease::none() }, keys_stream)
+                let slots = match slots_len {
+                    Some(count) => {
+                        let mut raw = Values::zeros(ValueType::UInt32, count);
+                        reader.read_exact(raw.as_bytes_mut()).await?;
+                        let Values::UInt32(vec) = raw else { unreachable!() };
+                        Some(vec.into_owned())
+                    }
+                    None => None,
+                };
+                Unchecked::State(
+                    State { group, block, columns: cells, keys: None, slots, lease: Lease::none() },
+                    keys_stream,
+                )
             }
             What::NoState { group } => Unchecked::Whole(Payload::NoState { group }),
             What::Files { name, cells, files } => {
@@ -847,7 +882,7 @@ mod tests {
             f64::values(vec![f64::NAN, 1e-300, f64::MAX]),
         ];
         let sent: Vec<_> = columns.iter().map(|column| (column.value_type(), column.as_bytes().to_vec())).collect();
-        let state = State { group: 9, block: Some(4), columns, keys: None, lease: Lease::none() };
+        let state = State { group: 9, block: Some(4), columns, keys: None, slots: None, lease: Lease::none() };
         let to = To::Instance { stage: 2, instance: 5 };
         let (got_to, output, payload) = cross(to, 3, Payload::State(state));
         assert_eq!((got_to, output), (to, 3));
@@ -860,11 +895,29 @@ mod tests {
 
     #[test]
     fn a_state_of_all_blocks_and_one_without_columns_cross() {
-        let state = State { group: 0, block: None, columns: vec![], keys: None, lease: Lease::none() };
+        let state = State { group: 0, block: None, columns: vec![], keys: None, slots: None, lease: Lease::none() };
         let (to, _, payload) = cross(To::Any { stage: 3 }, 0, Payload::State(state));
         assert_eq!(to, To::Any { stage: 3 });
         let Payload::State(state) = payload else { panic!("{payload:?} is no state") };
-        assert_eq!((state.block, state.columns.len()), (None, 0));
+        assert_eq!((state.block, state.columns.len(), state.slots), (None, 0, None));
+    }
+
+    #[test]
+    fn a_sparse_state_crosses_with_its_slots() {
+        let state = State {
+            group: 3,
+            block: None,
+            columns: vec![i64::values(vec![10, 20, 30]), f64::values(vec![1.5, 2.5, 3.5])],
+            keys: None,
+            slots: Some(vec![7, 42_000, 4_000_000]),
+            lease: Lease::none(),
+        };
+        let (_, _, payload) = cross(To::Instance { stage: 2, instance: 0 }, 0, Payload::State(state));
+        let Payload::State(got) = payload else { panic!("{payload:?} is no state") };
+        assert_eq!(got.group, 3);
+        assert_eq!(got.slots, Some(vec![7, 42_000, 4_000_000]));
+        assert_eq!(i64::slice(&got.columns[0]), Some(&[10, 20, 30][..]));
+        assert_eq!(f64::slice(&got.columns[1]), Some(&[1.5, 2.5, 3.5][..]));
     }
 
     #[test]
@@ -924,8 +977,14 @@ mod tests {
 
     #[test]
     fn a_bool_that_is_neither_0_nor_1_is_refused() {
-        let state =
-            State { group: 0, block: None, columns: vec![u8::values(vec![0, 2])], keys: None, lease: Lease::none() };
+        let state = State {
+            group: 0,
+            block: None,
+            columns: vec![u8::values(vec![0, 2])],
+            keys: None,
+            slots: None,
+            lease: Lease::none(),
+        };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();
         let mut bytes = frame.parts().concat();
         // The code of the column's type follows the receiver, the output, the kind, the group, the block and the
@@ -950,6 +1009,7 @@ mod tests {
             block: None,
             columns: vec![u16::values(vec![1, 2, 3])],
             keys: None,
+            slots: None,
             lease: Lease::none(),
         };
         let frame = Frame::payload(0, To::Any { stage: 2 }, 0, Payload::State(state)).unwrap();

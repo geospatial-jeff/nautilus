@@ -54,7 +54,7 @@ fn a_burst_of_short_frames_loses_none() {
     let sum = Arc::new(AtomicU64::new(0));
     let state = |value: u64| {
         let columns = vec![u64::values(vec![value])];
-        Payload::State(State { group: 0, block: None, keys: None, columns, lease: Lease::none() })
+        Payload::State(State { group: 0, block: None, keys: None, slots: None, columns, lease: Lease::none() })
     };
     let value_of = |payload: Payload| match payload {
         Payload::Block(block) => block.split.item as u64,
@@ -162,7 +162,8 @@ fn a_split_of_several_blocks_is_finished_once_and_after_the_last() {
                 std::thread::sleep(Duration::from_micros(mix(&[rank, index as u64]) % 3000));
                 assert!(handled.lock().unwrap().insert((rank, index)), "block {index} of split {rank} came twice");
                 let columns = vec![u64::values(vec![index as u64])];
-                let state = State { group: split.item, block: None, keys: None, columns, lease: Lease::none() };
+                let state =
+                    State { group: split.item, block: None, keys: None, slots: None, columns, lease: Lease::none() };
                 out.send(To::Instance { stage: 1, instance: 0 }, 0, Payload::State(state))
             };
             operator(on_data, move |mark, _| all_before(&passed, mark))

@@ -158,6 +158,7 @@ fn part(sum: u64, lease: Lease) -> Payload {
         group: 0,
         block: None,
         keys: None,
+        slots: None,
         columns: vec![Values::UInt64(Cow::Owned(vec![sum]))],
         lease,
     })

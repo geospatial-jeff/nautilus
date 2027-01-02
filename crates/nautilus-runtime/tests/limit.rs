@@ -31,7 +31,7 @@ const STATE: usize = 4 << 20;
 const LIMIT: u64 = 600_000_000;
 
 fn state(group: u32, bytes: Vec<u8>, lease: Lease) -> Payload {
-    Payload::State(State { group, block: None, keys: None, columns: vec![u8::values(bytes)], lease })
+    Payload::State(State { group, block: None, keys: None, slots: None, columns: vec![u8::values(bytes)], lease })
 }
 
 /// From 40 KB to 8 MB, so that blocks of every kind come and go: small, counted and mapped ones.

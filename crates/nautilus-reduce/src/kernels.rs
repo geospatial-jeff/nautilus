@@ -333,6 +333,39 @@ pub(crate) fn add(into: &mut Values<'static>, from: &Values<'_>) -> bool {
     })
 }
 
+/// Scatter-adds sparse sums or counts at `slots` into `into`. False if one does not fit.
+#[must_use]
+pub(crate) fn add_indexed(into: &mut Values<'static>, from: &Values<'_>, slots: &[u32]) -> bool {
+    each_type!(into, into => {
+        let into = into.to_mut();
+        sum_cells(Slots::Index(slots), None, of_type(into, from), into, |v| v)
+    })
+}
+
+/// Gathers entries at `slots` into a compact `Values` buffer of length `slots.len()`.
+pub(crate) fn gather(values: &Values<'_>, slots: &[u32]) -> Values<'static> {
+    if let Values::Bool(src) = values {
+        let out: Vec<u8> = slots.iter().map(|&s| src[s as usize]).collect();
+        return Values::Bool(out.into());
+    }
+    each_type!(values, src => {
+        let out: Vec<_> = slots.iter().map(|&s| src[s as usize]).collect();
+        Native::values(out)
+    })
+}
+
+/// Appends indices of all non-zero entries in `state` to `out`.
+pub(crate) fn collect_nonzero(state: &Values<'_>, out: &mut Vec<u32>) {
+    fn collect<S: Total + PartialEq>(state: &[S], out: &mut Vec<u32>) {
+        for (idx, &v) in state.iter().enumerate() {
+            if v != S::ZERO {
+                out.push(idx as u32);
+            }
+        }
+    }
+    each_type!(state, state => collect(state, out));
+}
+
 /// The state of the largest value if `MAX`, else of the smallest, before the first cell.
 pub(crate) fn no_extreme<const MAX: bool>(value_type: ValueType, slots: usize) -> Values<'static> {
     fn start<const MAX: bool, T: Total>(state: &mut [T]) {
@@ -493,6 +526,50 @@ pub(crate) fn welford_merge(
         mean_a[i] += delta * (nbf / totf);
         m2_a[i] += m2_b[i] + delta * delta * (naf * nbf / totf);
         n_a[i] = total;
+    }
+}
+
+/// Indexed Chan's parallel merge for a sparse incoming Welford `(count, mean, m2)` state at `slots`.
+pub(crate) fn welford_merge_indexed(
+    n_a: &mut Values<'static>,
+    mean_a: &mut Values<'static>,
+    m2_a: &mut Values<'static>,
+    n_b: &Values<'_>,
+    mean_b: &Values<'_>,
+    m2_b: &Values<'_>,
+    slots: &[u32],
+) {
+    let (
+        Values::Int64(n_a),
+        Values::Float64(mean_a),
+        Values::Float64(m2_a),
+        Values::Int64(n_b),
+        Values::Float64(mean_b),
+        Values::Float64(m2_b),
+    ) = (n_a, mean_a, m2_a, n_b, mean_b, m2_b)
+    else {
+        unreachable!("welford merge requires (int64, float64, float64)")
+    };
+    let (n_a, mean_a, m2_a) = (n_a.to_mut(), mean_a.to_mut(), m2_a.to_mut());
+    for (src, &slot) in slots.iter().enumerate() {
+        let nb = n_b[src];
+        if nb == 0 {
+            continue;
+        }
+        let dst = slot as usize;
+        let na = n_a[dst];
+        if na == 0 {
+            n_a[dst] = nb;
+            mean_a[dst] = mean_b[src];
+            m2_a[dst] = m2_b[src];
+            continue;
+        }
+        let total = na + nb;
+        let delta = mean_b[src] - mean_a[dst];
+        let (naf, nbf, totf) = (na as f64, nb as f64, total as f64);
+        mean_a[dst] += delta * (nbf / totf);
+        m2_a[dst] += m2_b[src] + delta * delta * (naf * nbf / totf);
+        n_a[dst] = total;
     }
 }
 

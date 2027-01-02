@@ -473,7 +473,7 @@ impl HashGroup {
     fn into_state(self, group: u32, key_schema: &SchemaRef) -> Result<State> {
         let key_arrays: Vec<ArrayRef> = self.keys.into_iter().map(KeyBuilder::finish).collect();
         let batch = RecordBatch::try_new(key_schema.clone(), key_arrays)?;
-        Ok(State { group, block: None, columns: self.parts, keys: Some(batch), lease: Lease::none() })
+        Ok(State { group, block: None, columns: self.parts, keys: Some(batch), slots: None, lease: Lease::none() })
     }
 }
 

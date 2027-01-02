@@ -65,6 +65,9 @@ pub struct State {
     /// Distinct within-split keys for hash-table reductions (`None` for fixed-slot reductions). Row `i` corresponds to
     /// slot `i` of every array in `columns`.
     pub keys: Option<RecordBatch>,
+    /// Active slot indices for sparse fixed-slot reductions (`None` when dense or hash-keyed). When `Some(slots)`,
+    /// every array in `columns` has length `slots.len()`, and entry `i` belongs to slot `slots[i]`.
+    pub slots: Option<Vec<u32>>,
     /// What was paid for it.
     pub lease: Lease,
 }

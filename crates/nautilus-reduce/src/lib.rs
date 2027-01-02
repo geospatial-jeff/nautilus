@@ -61,6 +61,9 @@ pub fn result_type(function: Function, value: Option<ValueType>) -> Result<Value
     }
 }
 
+/// Minimum slot count at which sparse `State` compaction is considered. Below this, dense arrays are already a few KiB.
+const SPARSE_MIN_SLOTS: usize = 256;
+
 /// Builds the reduction for one place. `closes` are the closing ranks of the groups there.
 pub fn build(spec: &Arc<ReductionSpec>, place: Place, closes: Arc<[Rank]>) -> Result<Box<dyn Reduction>> {
     if closes.len() != spec.groups as usize {
@@ -427,12 +430,63 @@ impl Fold {
     }
 
     fn check_state(&self, state: &State) -> Result<usize> {
+        let expected_len = match &state.slots {
+            None => self.layout.slots,
+            Some(indices) => {
+                if !matches!(self.layout.mode, Mode::Table { .. })
+                    || indices.iter().any(|&slot| slot as usize >= self.layout.slots)
+                {
+                    return Err(Error::internal("a sparse state of another reduction"));
+                }
+                indices.len()
+            }
+        };
         let types = state.columns.iter().map(|part| (part.value_type(), part.len()));
-        let own = self.layout.parts.iter().map(|part| (part.value_type, self.layout.slots));
+        let own = self.layout.parts.iter().map(|part| (part.value_type, expected_len));
         if state.block != self.block() || state.group as usize >= self.groups.len() || !types.eq(own) {
             return Err(Error::internal("a state of another reduction"));
         }
         Ok(state.group as usize)
+    }
+
+    /// Indices of slots that have received at least one row (in ascending slot order).
+    fn active_slots(&self, parts: &[Values<'static>]) -> Vec<u32> {
+        let mut mark_parts = self
+            .layout
+            .parts
+            .iter()
+            .zip(parts)
+            .filter(|(part, _)| matches!(part.kind, Kind::Count | Kind::Seen | Kind::WelfordCount));
+        let Some((_, first)) = mark_parts.next() else {
+            return vec![];
+        };
+        if let Some((_, second)) = mark_parts.next() {
+            let mut seen = vec![0u8; self.layout.slots];
+            kernels::mark(first, &mut seen);
+            kernels::mark(second, &mut seen);
+            for (_, state) in mark_parts {
+                kernels::mark(state, &mut seen);
+            }
+            (0..seen.len() as u32).filter(|&slot| seen[slot as usize] != 0).collect()
+        } else {
+            let mut active = Vec::new();
+            kernels::collect_nonzero(first, &mut active);
+            active
+        }
+    }
+
+    /// Compacts a table state to only its non-empty slots when fewer than half of the slots are occupied.
+    /// Avoids shipping hundreds of megabytes of empty slots (e.g. 4M-span Range keys) across workers and mergers.
+    fn compact_if_sparse(&self, columns: Vec<Values<'static>>) -> (Vec<Values<'static>>, Option<Vec<u32>>) {
+        if !matches!(self.layout.mode, Mode::Table { .. }) || self.layout.slots < SPARSE_MIN_SLOTS {
+            return (columns, None);
+        }
+        let active = self.active_slots(&columns);
+        if active.len().saturating_mul(2) >= self.layout.slots {
+            return (columns, None);
+        }
+        let compacted = columns.iter().map(|col| kernels::gather(col, &active)).collect();
+        (compacted, Some(active))
     }
 
     /// What [`State::block`] is for the states of this place.
@@ -444,14 +498,22 @@ impl Fold {
     }
 
     /// The rows of one group: its slots that have any, with their keys.
-    fn table(&self, schema: &SchemaRef, group: u32, parts: Vec<Values<'static>>) -> Result<RecordBatch> {
-        let mut seen = vec![0; self.layout.slots];
-        for (part, state) in self.layout.parts.iter().zip(&parts) {
-            if matches!(part.kind, Kind::Count | Kind::Seen | Kind::WelfordCount) {
-                kernels::mark(state, &mut seen);
+    fn table(
+        &self,
+        schema: &SchemaRef,
+        group: u32,
+        parts: Vec<Values<'static>>,
+        slots: Option<Vec<u32>>,
+    ) -> Result<RecordBatch> {
+        let (rows, is_sparse) = match slots {
+            Some(indices) => {
+                if indices.is_empty() {
+                    return Ok(RecordBatch::new_empty(schema.clone()));
+                }
+                (UInt32Array::from(indices), true)
             }
-        }
-        let rows = UInt32Array::from_iter_values((0..seen.len() as u32).filter(|&slot| seen[slot as usize] != 0));
+            None => (UInt32Array::from(self.active_slots(&parts)), false),
+        };
         let of_group = UInt32Array::from(vec![group; rows.len()]);
         let mut columns: Vec<ArrayRef> = vec![];
         for (_, values) in &self.spec.group_keys {
@@ -478,19 +540,21 @@ impl Fold {
             });
         }
         for column in self.results(parts)? {
-            columns.push(take(&column.values.into_arrow(column.valid.as_deref()), &rows, None)?);
+            let array = column.values.into_arrow(column.valid.as_deref());
+            columns.push(if is_sparse { array } else { take(&array, &rows, None)? });
         }
         Ok(RecordBatch::try_new(schema.clone(), columns)?)
     }
 
     /// One column per aggregate and one value per slot. [`state_bytes`] counts what is allocated here.
     fn results(&self, parts: Vec<Values<'static>>) -> Result<Vec<Column<'static>>> {
+        let len = parts.first().map_or(self.layout.slots, Values::len);
         let mut parts: Vec<_> = parts.into_iter().map(Some).collect();
         let mut results: Vec<_> = self.spec.aggregates.iter().map(|_| None).collect();
         for at in finishing_order(&self.spec) {
             let (aggregate, Source { values, marks, last }) = (&self.spec.aggregates[at], self.layout.sources[at]);
             let valid = (aggregate.function != Function::Count).then(|| {
-                let mut valid = vec![0; self.layout.slots];
+                let mut valid = vec![0; len];
                 match aggregate.function {
                     Function::Var | Function::Std => {
                         if let Some(counts) = &parts[marks] {
@@ -618,6 +682,38 @@ impl Reduction for Fold {
 
     fn merge(&mut self, state: State) -> Result<()> {
         let group = self.check_state(&state)?;
+        if let Some(indices) = state.slots {
+            if indices.is_empty() {
+                return Ok(());
+            }
+            let parts = self.groups[group].get_or_insert_with(|| {
+                self.open += 1;
+                self.layout.empty()
+            });
+            let mut iter = self.layout.parts.iter().zip(parts).zip(&state.columns).enumerate();
+            while let Some((at, ((part, into), from))) = iter.next() {
+                match part.kind {
+                    Kind::Sum | Kind::Count => {
+                        if !kernels::add_indexed(into, from, &indices) {
+                            return Err(self.does_not_fit(at));
+                        }
+                    }
+                    Kind::Min => kernels::extreme::<false>(Slots::Index(&indices), None, from, into),
+                    Kind::Max | Kind::Seen => kernels::extreme::<true>(Slots::Index(&indices), None, from, into),
+                    Kind::WelfordCount => {
+                        let (_, ((_, mean_into), mean_from)) =
+                            iter.next().ok_or_else(|| Error::internal("missing welford mean in merge"))?;
+                        let (_, ((_, m2_into), m2_from)) =
+                            iter.next().ok_or_else(|| Error::internal("missing welford m2 in merge"))?;
+                        kernels::welford_merge_indexed(into, mean_into, m2_into, from, mean_from, m2_from, &indices);
+                    }
+                    Kind::WelfordMean | Kind::WelfordM2 => {
+                        return Err(Error::internal("unexpected standalone welford part in merge"));
+                    }
+                }
+            }
+            return Ok(());
+        }
         let Some(parts) = &mut self.groups[group] else {
             self.groups[group] = Some(state.columns);
             self.open += 1;
@@ -652,18 +748,24 @@ impl Reduction for Fold {
         let block = self.block();
         let closing =
             self.groups.iter_mut().zip(self.closes.iter()).enumerate().filter(|(_, (_, rank))| **rank <= mark);
-        let states = closing.filter_map(|(group, (parts, _))| {
-            parts.take().map(|columns| State { group: group as u32, block, columns, keys: None, lease: Lease::none() })
-        });
-        let states: Vec<_> = states.collect();
-        self.open -= states.len() as u64;
+        let raw: Vec<(u32, Vec<Values<'static>>)> =
+            closing.filter_map(|(group, (parts, _))| parts.take().map(|cols| (group as u32, cols))).collect();
+        self.open -= raw.len() as u64;
+        let states = raw
+            .into_iter()
+            .map(|(group, cols)| {
+                let (columns, slots) = self.compact_if_sparse(cols);
+                State { group, block, columns, keys: None, slots, lease: Lease::none() }
+            })
+            .collect();
         Ok(states)
     }
 
     fn take(&mut self, group: u32) -> Option<State> {
-        let columns = self.groups.get_mut(group as usize)?.take()?;
+        let cols = self.groups.get_mut(group as usize)?.take()?;
         self.open -= 1;
-        Some(State { group, block: self.block(), columns, keys: None, lease: Lease::none() })
+        let (columns, slots) = self.compact_if_sparse(cols);
+        Some(State { group, block: self.block(), columns, keys: None, slots, lease: Lease::none() })
     }
 
     fn finish(&self, state: State) -> Result<ResultPart> {
@@ -675,7 +777,7 @@ impl Reduction for Fold {
                 shape: *shape,
                 columns: self.results(state.columns)?,
             },
-            Mode::Table { schema } => ResultData::Table(self.table(schema, state.group, state.columns)?),
+            Mode::Table { schema } => ResultData::Table(self.table(schema, state.group, state.columns, state.slots)?),
         };
         Ok(ResultPart { data, lease: state.lease })
     }
@@ -826,5 +928,92 @@ mod tests {
         let key = KeyLayout::Range { column: 0, low: 0, len: 1, value_type: ValueType::Float32 };
         refused(&[("key", key)], count(), Place::Whole, "the key key, a range of float32");
         refused(&[], aggregate(Function::Mean, ValueType::Bool), Place::Whole, "found: an aggregate as bool");
+    }
+
+    #[test]
+    fn sparse_range_state_compacts_and_merges_identically() {
+        let key = KeyLayout::Range { column: 1, low: 0, len: 100_000, value_type: ValueType::Int64 };
+        let axes = [2, 4].map(|cells| Axis { starts: vec![0, cells] });
+        let spec = Arc::new(ReductionSpec {
+            group_of_item: vec![0].into(),
+            group_keys: vec![],
+            groups: 1,
+            keys: vec![("k".into(), key)],
+            aggregates: vec![
+                Aggregate { name: "n".into(), function: Function::Count, column: None, result: ValueType::Int64 },
+                Aggregate { name: "s".into(), function: Function::Sum, column: Some(0), result: ValueType::Float64 },
+                Aggregate { name: "m".into(), function: Function::Mean, column: Some(0), result: ValueType::Float64 },
+                Aggregate { name: "lo".into(), function: Function::Min, column: Some(0), result: ValueType::Float64 },
+                Aggregate { name: "hi".into(), function: Function::Max, column: Some(0), result: ValueType::Float64 },
+                Aggregate { name: "sd".into(), function: Function::Std, column: Some(0), result: ValueType::Float64 },
+            ],
+            columns: vec![ValueType::Float64, ValueType::Int64],
+            grid: Arc::new(BlockGrid { axes: axes.into(), item_axis: None }),
+            drop_nulls: true,
+        });
+
+        let mut worker_a = build(&spec, Place::Whole, vec![1].into()).unwrap();
+        let mut worker_b = build(&spec, Place::Whole, vec![1].into()).unwrap();
+        let mut single = build(&spec, Place::Whole, vec![1].into()).unwrap();
+
+        let (shape, offset) = (Shape::new(&[1, 4]), Shape::zeros(2));
+        let chunk = Chunk { item: 0, block: 0, offset, shape, selected: None, columns: vec![], extra: vec![] };
+        // Worker A sees keys 7, 42_000, 99_999 (with one null value on key 99_999).
+        let vals_a = Values::Float64(vec![10.0, 20.0, 30.0, 0.0].into());
+        let valid_a: Vec<u8> = vec![1, 1, 1, 0];
+        let keys_a = Values::Int64(vec![7, 7, 42_000, 99_999].into());
+        let cols_a = [Column { valid: Some(valid_a.into()), ..Column::dense(vals_a, 2) }, Column::dense(keys_a, 2)];
+        let strip_a = Strip { chunk: &chunk, cells: 0..4, selected: None, columns: &cols_a };
+        worker_a.update(&strip_a).unwrap();
+        single.update(&strip_a).unwrap();
+
+        // Worker B sees overlapping key 7 and new key 50_000.
+        let vals_b = Values::Float64(vec![40.0, 50.0, 5.0, 15.0].into());
+        let keys_b = Values::Int64(vec![7, 50_000, 50_000, 42_000].into());
+        let cols_b = [Column::dense(vals_b, 2), Column::dense(keys_b, 2)];
+        let strip_b = Strip { chunk: &chunk, cells: 0..4, selected: None, columns: &cols_b };
+        worker_b.update(&strip_b).unwrap();
+        single.update(&strip_b).unwrap();
+
+        let state_a = worker_a.close(1).unwrap().remove(0);
+        let state_b = worker_b.close(1).unwrap().remove(0);
+        assert_eq!(state_a.slots, Some(vec![7, 42_000, 99_999]), "worker A should compact to 3 slots");
+        assert_eq!(state_b.slots, Some(vec![7, 42_000, 50_000]), "worker B should compact to 3 slots");
+        assert!(state_a.columns.iter().all(|c| c.len() == 3));
+        let col_types: Vec<ValueType> = state_a.columns.iter().map(Values::value_type).collect();
+        let make_cols = |len: usize| col_types.iter().map(|&vt| Values::zeros(vt, len)).collect();
+
+        let mut merger = build(&spec, Place::Whole, vec![NEVER].into()).unwrap();
+        merger.merge(state_a).unwrap();
+        merger.merge(state_b).unwrap();
+        // Empty sparse state must be a no-op.
+        merger
+            .merge(State {
+                group: 0,
+                block: None,
+                columns: make_cols(0),
+                keys: None,
+                slots: Some(vec![]),
+                lease: Lease::none(),
+            })
+            .unwrap();
+        let merged = merger.take(0).unwrap();
+        assert_eq!(merged.slots, Some(vec![7, 42_000, 50_000, 99_999]));
+        let ResultData::Table(got) = merger.finish(merged).unwrap().data else { panic!("expected table") };
+
+        let single_state = single.close(1).unwrap().remove(0);
+        let ResultData::Table(want) = single.finish(single_state).unwrap().data else { panic!("expected table") };
+        assert_eq!(got, want);
+
+        // Out-of-bounds slot index is rejected cleanly.
+        let bad = State {
+            group: 0,
+            block: None,
+            columns: make_cols(1),
+            keys: None,
+            slots: Some(vec![100_000]),
+            lease: Lease::none(),
+        };
+        assert!(merger.merge(bad).is_err());
     }
 }

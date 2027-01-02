@@ -190,7 +190,11 @@ impl Payload {
                 let selected = chunk.selected.as_ref().map_or(0, |selected| selected.len() as u64);
                 selected + chunk.columns.iter().map(of_column).sum::<u64>()
             }
-            Payload::State(state) => state.columns.iter().map(|part| part.bytes()).sum(),
+            Payload::State(state) => {
+                state.columns.iter().map(|part| part.bytes()).sum::<u64>()
+                    + state.slots.as_ref().map_or(0, |s| (s.len() * size_of::<u32>()) as u64)
+                    + state.keys.as_ref().map_or(0, |b| b.get_array_memory_size() as u64)
+            }
             Payload::NoState { .. } => 0,
             Payload::Result(ResultPart { data: ResultData::Block { columns, .. }, .. }) => {
                 columns.iter().map(of_column).sum()

@@ -311,6 +311,7 @@ fn an_operator_cannot_send_after_the_run_has_failed() {
                 group: 0,
                 block: None,
                 keys: None,
+                slots: None,
                 columns: vec![],
                 lease: nautilus_core::Lease::none(),
             };
